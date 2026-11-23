@@ -18,7 +18,13 @@ from train.network_graph import (
 from train.network_transformer import TransformerActor
 
 SEED = 42
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = (
+    "cuda"
+    if torch.cuda.is_available()
+    else "mps"
+    if torch.backends.mps.is_available()
+    else "cpu"
+)
 # Let float32 matmuls use TF32 tensor cores: float32's range with about 10
 # mantissa bits. Several times faster on matmul-heavy networks (the transformer
 # actor), and the rounding is far below minibatch gradient noise. Runs from
@@ -82,9 +88,8 @@ def scale_vp_rewards(
     change on it, and games only end with a winner."""
     if scale == 1.0:
         return rewards
-    return np.where(game_ended[:, None], rewards, rewards * scale).astype(
-        rewards.dtype
-    )
+    return np.where(game_ended[:, None], rewards, rewards * scale).astype(rewards.dtype)
+
 
 # How advantages and critic targets are computed: "gae" (GAE(lambda), see
 # `compute_gae`) or "mc" (Monte Carlo discounted returns).
@@ -372,7 +377,9 @@ class PPO:
         max_grad_norm: float | None = MAX_GRAD_NORM,
     ):
         if advantage not in ADVANTAGES:
-            raise ValueError(f"unknown advantage: {advantage!r} (expected {ADVANTAGES})")
+            raise ValueError(
+                f"unknown advantage: {advantage!r} (expected {ADVANTAGES})"
+            )
         if critic_passes is None:
             critic_passes = min(CRITIC_PASSES[network], actor_passes)
         if actor_passes < 1:
@@ -384,7 +391,9 @@ class PPO:
                 f"({actor_passes}), got {critic_passes}"
             )
         if max_grad_norm is not None and max_grad_norm <= 0:
-            raise ValueError(f"max_grad_norm must be positive or None, got {max_grad_norm}")
+            raise ValueError(
+                f"max_grad_norm must be positive or None, got {max_grad_norm}"
+            )
         self.actor_passes = actor_passes
         self.critic_passes = critic_passes
         self.max_grad_norm = max_grad_norm
@@ -394,9 +403,7 @@ class PPO:
         self.actor_layers = actor_layers
         # The feed-forward actor has a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
-        self.actor = build_actor(
-            network, actor_layers, self.actor_head
-        ).to(DEVICE)
+        self.actor = build_actor(network, actor_layers, self.actor_head).to(DEVICE)
         self.critic = build_critic(network).to(DEVICE)
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
@@ -682,9 +689,7 @@ class PPO:
                     # wait on the GPU to count the masked entries. Argument
                     # validation would too (it checks values on the CPU);
                     # collection keeps it.
-                    logits = self._actor(mb_states).masked_fill(
-                        ~mb_mask, -float("inf")
-                    )
+                    logits = self._actor(mb_states).masked_fill(~mb_mask, -float("inf"))
                     dist = Categorical(logits=logits, validate_args=False)
                     logp_new = dist.log_prob(mb_actions)
 
@@ -727,8 +732,8 @@ class PPO:
                         log_ratio = logp_new - mb_log_probs_old
                         sum_approx_kl += ((ratio - 1) - log_ratio).mean() * weight
                         sum_clip_frac += (
-                            ((ratio - 1).abs() > EPSILON).float().mean() * weight
-                        )
+                            (ratio - 1).abs() > EPSILON
+                        ).float().mean() * weight
 
                 # The gradient of the whole minibatch is complete here (all
                 # micro-batches added up), so the norm is the minibatch's, the
@@ -737,7 +742,9 @@ class PPO:
                 # and would otherwise dominate a joint norm.
                 actor_grad_norm = self._clip_gradients(self.actor)
                 sum_actor_grad_norm += actor_grad_norm
-                max_actor_grad_norm = torch.maximum(max_actor_grad_norm, actor_grad_norm)
+                max_actor_grad_norm = torch.maximum(
+                    max_actor_grad_norm, actor_grad_norm
+                )
                 if self.max_grad_norm is not None:
                     sum_actor_clipped += (actor_grad_norm > self.max_grad_norm).float()
                 self.actor_optimizer.step()
