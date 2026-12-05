@@ -37,8 +37,15 @@ Global fusion (pooling the board into every node after each convolution,
 2026-11-03) was removed on 2026-11-05: it didn't beat the plain encoder.
 Checkpoints trained with it no longer load; the others do.
 
+Since 2026-12-04 a player can play a dev card before rolling (the BeforeRoll
+phase and the RollDice action, index 300). The state grew from 2031 to 2033
+floats and the action space from 300 to 301. Older actors still load for
+play and comparison: they read only the floats they were trained on, and
+`load_actor` wraps them in `RollFirstActor`, which always rolls first,
+exactly as they played before. They can't be resumed for training.
+
 `--actor-head` picks how the graph actor turns the encoder's output into the
-300 action logits (default `entity-robber`):
+301 action logits (default `entity-robber`):
 
 - `entity-robber`: a road is scored from its two end nodes, a settlement or
   city from its node, a robber move from the six corner nodes of its tile,
@@ -49,7 +56,7 @@ Checkpoints trained with it no longer load; the others do.
   20261103-115058) used it, and checkpoints that don't record a head load as
   `entity`.
 - `transformer`: a 2-layer transformer lets the 54 node, 72 road and one
-  global token attend to each other. Then 300 learned action tokens go
+  global token attend to each other. Then 301 learned action tokens go
   through 2 cross-attention layers: they read the board tokens but not each
   other. Each logit is read from its action token, so each action learns
   where on the board to look (`train/network_transformer.py`). On the GPU
@@ -258,8 +265,9 @@ board matched to our node, road and tile ids (`board_map.py`), and plays the
 legal catanatron action our actor scores highest. Moves the two engines split
 differently (robber + steal, year of plenty, monopoly) are picked one step at
 a time as in our engine. The card estimates come from our engine's estimator,
-fed the hand changes a real player could see. It always rolls first (no dev
-cards before rolling, as in our engine) and rejects player trades.
+fed the hand changes a real player could see. Before the roll it weighs
+rolling against playing a dev card first, as in our engine (actors from
+before RollDice always roll first), and it rejects player trades.
 
 Running the tests.
 

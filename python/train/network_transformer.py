@@ -5,7 +5,7 @@ embedding per node. Together with the roads and the globals, those become 127
 board tokens. Then:
 
 - a board transformer (encoder) lets the board tokens attend to each other;
-- an action reader runs 300 learned action tokens, one per action index.
+- an action reader runs 301 learned action tokens, one per action index.
   Each layer, every action token reads the board (cross-attention) and then
   goes through a feed-forward network. Action tokens never attend to each
   other, and the board never reads the actions.
@@ -30,14 +30,14 @@ the network still learns what matters around each action, but no longer has
 to find its own spot first. This is what the entity heads get from their
 per-road and per-node readouts.
 
-    state (B, 2031)
+    state (B, 2033)
       -> GraphEncoder                    h (B, 54, H), roads (B, 72, 4), globals (B, 123)
       -> board tokens                    (B, 127, H)  + pos_emb
       -> TransformerEncoder (2 layers)   (B, 127, H)  board <-> board
-      -> action tokens                   (B, 300, H)  action_emb
+      -> action tokens                   (B, 301, H)  action_emb
                                                       (+ own board tokens if wired)
-      -> CrossAttentionLayer x 2         (B, 300, H)  action -> board only
-      -> readout                         (B, 300) logits
+      -> CrossAttentionLayer x 2         (B, 301, H)  action -> board only
+      -> readout                         (B, 301) logits
 
 Speed and memory (see the notes on each piece below):
 
@@ -62,7 +62,8 @@ from train.network_graph import (
     NUM_HEADS,
     NUM_LAYERS,
     NUM_NODES,
-    NUM_OTHER_ACTIONS,
+    NUM_ACTIONS,
+    OTHER_ACTIONS_START,
     NUM_ROADS,
     NUM_TILES,
     ROAD_DIM,
@@ -70,8 +71,6 @@ from train.network_graph import (
     GraphEncoder,
 )
 
-# Number of actions.
-NUM_ACTIONS = NUM_ROADS + 2 * NUM_NODES + NUM_OTHER_ACTIONS
 # 127: one token per node, one per road, and one for the globals.
 NUM_BOARD_TOKENS = NUM_NODES + NUM_ROADS + 1
 # Layers in the board transformer (encoder) and the action reader.
@@ -118,14 +117,15 @@ GLOBAL_TOKEN = NUM_NODES + NUM_ROADS
 # Action index layout (see `action_to_index` in crates/engine_py/src/lib.rs).
 SETTLEMENT_ACTIONS_START = NUM_ROADS
 CITY_ACTIONS_START = NUM_ROADS + NUM_NODES
-OTHER_ACTIONS_START = NUM_ROADS + 2 * NUM_NODES
 ROBBER_ACTIONS_START = OTHER_ACTIONS_START + 5  # after the 5 discards
 
 
 def wired_action_sources(
-    road_endpoints: torch.Tensor, tile_nodes: torch.Tensor
+    road_endpoints: torch.Tensor,
+    tile_nodes: torch.Tensor,
+    num_actions: int = NUM_ACTIONS,
 ) -> torch.Tensor:
-    """(300, 127) matrix: row a holds the weights of the board tokens action a
+    """(num_actions, 127) matrix: row a holds the weights of the board tokens action a
     starts from, summing to 1. The wired head's action tokens are
     `action_emb + sources @ board`."""
     endpoints = torch.as_tensor(road_endpoints, dtype=torch.long)
@@ -133,7 +133,7 @@ def wired_action_sources(
     assert endpoints.shape == (NUM_ROADS, 2)
     assert corners.shape == (NUM_TILES, 6)
 
-    sources = torch.zeros(NUM_ACTIONS, NUM_BOARD_TOKENS)
+    sources = torch.zeros(num_actions, NUM_BOARD_TOKENS)
     for r, (u, v) in enumerate(endpoints.tolist()):
         for token in (ROAD_TOKENS_START + r, u, v):
             sources[r, token] += 1 / 3
@@ -141,7 +141,7 @@ def wired_action_sources(
         sources[SETTLEMENT_ACTIONS_START + n, n] = 1.0
         sources[CITY_ACTIONS_START + n, n] = 1.0
     robber = range(ROBBER_ACTIONS_START, ROBBER_ACTIONS_START + NUM_TILES)
-    for a in range(OTHER_ACTIONS_START, NUM_ACTIONS):
+    for a in range(OTHER_ACTIONS_START, num_actions):
         if a in robber:
             for node in corners[a - ROBBER_ACTIONS_START].tolist():
                 sources[a, node] += 1 / 6
@@ -194,11 +194,11 @@ class CrossAttentionLayer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, board: torch.Tensor) -> torch.Tensor:
-        """x: (B, 300, H) action tokens; board: (B, 127, H). Returns (B, 300, H)."""
+        """x: (B, 301, H) action tokens; board: (B, 127, H). Returns (B, 301, H)."""
         q = self.norm1(x)
         # need_weights=False lets PyTorch use its fused attention kernels
         # (scaled_dot_product_attention), which never store the full
-        # (B, heads, 300, 127) attention matrix. With True, it computes and
+        # (B, heads, 301, 127) attention matrix. With True, it computes and
         # returns the head-averaged weights, which we never use.
         attended, _ = self.cross_attn(q, key=board, value=board, need_weights=False)
         x = x + attended
@@ -206,7 +206,7 @@ class CrossAttentionLayer(nn.Module):
 
 
 class TransformerActor(nn.Module):
-    """Policy over the 300 actions, scored from learned action tokens that
+    """Policy over the 301 actions, scored from learned action tokens that
     attend over the node, road and global tokens.
 
     With `tile_nodes` (the "transformer-wired" head), each action token also
@@ -218,8 +218,10 @@ class TransformerActor(nn.Module):
         num_layers: int = NUM_LAYERS,
         state_len: int = STATE_LEN,
         tile_nodes: torch.Tensor | None = None,
+        num_actions: int = NUM_ACTIONS,
     ):
         super().__init__()
+        self.num_actions = num_actions
         # Same encoder as GraphActor: h is (B, 54, HIDDEN_SIZE).
         self.encoder = GraphEncoder(road_endpoints, num_layers, state_len)
 
@@ -229,7 +231,7 @@ class TransformerActor(nn.Module):
         # Specific embedding to indicate position in the board and action
         # index.
         self.pos_emb = nn.Embedding(NUM_BOARD_TOKENS, HIDDEN_SIZE)
-        self.action_emb = nn.Embedding(NUM_ACTIONS, HIDDEN_SIZE)
+        self.action_emb = nn.Embedding(num_actions, HIDDEN_SIZE)
 
         board_transformer_layer = nn.TransformerEncoderLayer(
             d_model=HIDDEN_SIZE,
@@ -264,7 +266,7 @@ class TransformerActor(nn.Module):
             # Not persistent: board data, like the encoder's road_endpoints.
             self.register_buffer(
                 "action_sources",
-                wired_action_sources(road_endpoints, tile_nodes),
+                wired_action_sources(road_endpoints, tile_nodes, num_actions),
                 persistent=False,
             )
 
@@ -277,7 +279,8 @@ class TransformerActor(nn.Module):
         nn.init.zeros_(self.readout.bias)
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """(B, 2031) states -> (B, 300) logits, in action-index order."""
+        """(B, 2033) states -> (B, num_actions) logits, in action-index
+        order."""
         # The graph encoder stays in float32: it is a small share of the
         # actor's compute, and this keeps it identical to GraphActor's.
         h, roads, globals_ = self.encoder(state)
@@ -307,21 +310,21 @@ class TransformerActor(nn.Module):
             # (B, 127, H)
             board = self.board_transformer(board_tokens)
 
-            # (300, H) -> (B, 300, H)
-            x = self.action_emb.weight.expand(b, NUM_ACTIONS, HIDDEN_SIZE)
+            # (A, H) -> (B, A, H)
+            x = self.action_emb.weight.expand(b, self.num_actions, HIDDEN_SIZE)
             if self.wired:
                 # Each action's own board tokens, after the board transformer.
                 x = x + torch.einsum("at,bth->bah", self.action_sources, board)
 
-            # (B, 300, H)
+            # (B, 301, H)
             for layer in self.action_layers:
                 x = layer(x, board)
             out = self.action_norm(x)
 
-        # Outside autocast, in float32 (see AUTOCAST_DTYPE). (B, 300, 1)
+        # Outside autocast, in float32 (see AUTOCAST_DTYPE). (B, 301, 1)
         logits = self.readout(out.float())
 
-        # (B, 300)
+        # (B, 301)
         logits = logits.squeeze(-1)
 
         return logits

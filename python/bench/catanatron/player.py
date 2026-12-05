@@ -7,9 +7,10 @@ as in our validation games).
 
 The two engines split some moves differently:
 
-- Rolling: our engine rolls on its own, so the bot always rolls when it can.
-  It never plays a dev card before rolling (catanatron allows that; our
-  engine doesn't).
+- Rolling: both engines let a dev card be played before the roll. Before
+  the roll the bot scores ROLL (our RollDice) against the dev cards, on the
+  BeforeRoll state. Actors from before RollDice always roll
+  (`RollFirstActor`).
 - Robber: catanatron moves it and picks the victim in one action; our engine
   takes two. The bot picks the tile, then scores the victims on the state
   our engine would show next (robber moved, "steal" phase).
@@ -30,12 +31,14 @@ import torch
 from catan_engine import CardEstimator, Engine
 from catanatron import ActionType, Color, Player
 from catanatron.models.enums import ActionPrompt
+from catanatron.state_functions import player_has_rolled
 
 from bench.catanatron.board_map import RESOURCE_INDEX, build_board_map
 from bench.catanatron.encode import (
     PENDING_MONOPOLY,
     PENDING_ROAD_BUILDING,
     PENDING_YEAR_OF_PLENTY,
+    PHASE_BEFORE_ROLL,
     PHASE_CONTINUE,
     PHASE_DISCARD,
     PHASE_INITIAL_ROAD,
@@ -55,6 +58,7 @@ DEV_CARDS = ["KNIGHT", "VICTORY_POINT", "ROAD_BUILDING", "YEAR_OF_PLENTY", "MONO
 # Action indices (see `action_to_index` in crates/engine_py/src/lib.rs).
 SETTLEMENT, CITY, DISCARD, ROBBER, STEAL, TRADE = 72, 126, 180, 185, 204, 208
 END_TURN, BUY_DEV, USE_DEV, YEAR_OF_PLENTY, MONOPOLY = 283, 284, 285, 290, 295
+ROLL_DICE = 300
 USE_KNIGHT = USE_DEV + DEV_CARDS.index("KNIGHT")
 USE_ROAD_BUILDING = USE_DEV + DEV_CARDS.index("ROAD_BUILDING")
 USE_YEAR_OF_PLENTY = USE_DEV + DEV_CARDS.index("YEAR_OF_PLENTY")
@@ -152,8 +156,6 @@ class RcatanPlayer(Player):
         for a in actions:
             by_type.setdefault(a.action_type, []).append(a)
         # Moves our engine doesn't have.
-        if ActionType.ROLL in by_type:
-            return by_type[ActionType.ROLL][0]
         for answer in (ActionType.REJECT_TRADE, ActionType.CANCEL_TRADE):
             if answer in by_type:
                 return by_type[answer][0]
@@ -205,6 +207,7 @@ class RcatanPlayer(Player):
             amount = sum(x is not None for x in v[:4])
             return TRADE + give * 15 + (amount - 2) * 5 + RESOURCE_INDEX[v[4]]
         return {
+            ActionType.ROLL: ROLL_DICE,
             ActionType.END_TURN: END_TURN,
             ActionType.BUY_DEVELOPMENT_CARD: BUY_DEV,
             ActionType.PLAY_KNIGHT_CARD: USE_KNIGHT,
@@ -300,6 +303,20 @@ class RcatanPlayer(Player):
             ActionPrompt.DISCARD: PHASE_DISCARD,
             ActionPrompt.MOVE_ROBBER: PHASE_MOVE_ROBBER,
         }.get(prompt, PHASE_CONTINUE)
+        # Whether the turn's dice are still to roll, read from the turn owner,
+        # not from us: after a seven we may be discarding on another player's
+        # turn, where our own flag is false although the dice were rolled.
+        # A robber move before the roll comes from a knight played first.
+        turn_owner = state.colors[state.current_turn_index]
+        awaiting_roll = not state.is_initial_build_phase and not player_has_rolled(
+            state, turn_owner
+        )
+        if (
+            awaiting_roll
+            and prompt == ActionPrompt.PLAY_TURN
+            and not state.is_road_building
+        ):
+            phase = PHASE_BEFORE_ROLL
 
         devs = self._my_devs(state)
         if self.bought_turn != state.num_turns:
@@ -332,6 +349,7 @@ class RcatanPlayer(Player):
                 sum(key(p, f"{d}_IN_HAND") for d in DEV_CARDS) for p in range(4)
             ],
             estimates=self.estimator.expected_cards(me),
+            awaiting_roll=awaiting_roll,
         )
 
 

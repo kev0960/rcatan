@@ -279,6 +279,34 @@ impl Player {
             .collect()
     }
 
+    // Dev cards the player can play right now: not one bought this turn, no
+    // second card in the same turn, and never a VP card (it is not played).
+    // Shared by the post-roll action list and the before-roll phase.
+    pub fn playable_dev_cards<'a>(
+        &'a self,
+        board: &'a Board,
+        bank: &'a [u8; 5],
+    ) -> impl Iterator<Item = DevCard> + 'a {
+        DevCard::ALL.into_iter().filter(move |&dev_card| {
+            if self.used_dev_card_current_turn
+                || dev_card == DevCard::VictoryPoint
+                || self.cards[dev_card as usize] == 0
+            {
+                return false;
+            }
+            match dev_card {
+                // Road Building is only useful if the player can build a road.
+                DevCard::RoadBuilding => {
+                    self.num_road < 15
+                        && !self.get_available_roads(board).is_empty()
+                }
+                // Year of Plenty needs something in the bank to take.
+                DevCard::YearOfPlenty => bank.iter().any(|c| *c != 0),
+                _ => true,
+            }
+        })
+    }
+
     pub fn get_available_actions(
         &self,
         board: &Board,
@@ -335,36 +363,9 @@ impl Player {
             actions.push(Action::BuyDevCard);
         }
 
-        // Check usable dev cards. Do not count VP as it is not playable.
-        if !self.used_dev_card_current_turn {
-            for (i, card) in self.cards[5..10].iter().enumerate() {
-                if i == DevCard::VictoryPoint as usize - 5 {
-                    continue;
-                }
-
-                if *card == 0 {
-                    continue;
-                }
-
-                let dev_card = DevCard::from_array_index(i);
-                // Road Building is only useful if the player can build a road.
-                if dev_card == DevCard::RoadBuilding
-                    && (self.get_available_roads(board).is_empty()
-                        || self.num_road >= 15)
-                {
-                    continue;
-                }
-
-                // Year of Plenty needs something in the bank to take.
-                if dev_card == DevCard::YearOfPlenty
-                    && bank.iter().all(|c| *c == 0)
-                {
-                    continue;
-                }
-
-                actions.push(Action::UseDevCard(dev_card));
-            }
-        }
+        actions.extend(
+            self.playable_dev_cards(board, bank).map(Action::UseDevCard),
+        );
 
         for i in 0..5 {
             if self.cards[i] >= 4 {

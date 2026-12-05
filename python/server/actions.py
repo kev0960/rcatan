@@ -15,11 +15,12 @@ Mirrors the layout in `crates/engine_py/src/lib.rs`:
   [285, 290)  play_dev_card (DevCard::ALL order: knight, vp, road_building, yop, monopoly)
   [290, 295)  year_of_plenty_select(resource)
   [295, 300)  monopoly_select(resource)
+  300         roll_dice
 """
 
 from typing import TypedDict
 
-NUM_ACTIONS = 300
+NUM_ACTIONS = 301
 
 RESOURCES = ["brick", "lumber", "ore", "grain", "wool"]
 
@@ -154,6 +155,8 @@ def decode_action(index: int, current_player: int) -> DecodedAction:
             "resource": resource,
             "label": f"Take 1 {resource}",
         }
+    if index == 300:
+        return {"index": 300, "kind": "roll_dice", "label": "Roll dice"}
     resource = RESOURCES[index - 295]
     return {
         "index": index,

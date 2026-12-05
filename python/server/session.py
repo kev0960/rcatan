@@ -88,6 +88,7 @@ class GameSession:
         on EndTurn)."""
         seat = self._current_player()
         was_setup = self._in_setup()
+        dice_before = self.engine.full_state(0).get("last_dice_roll")
         _, ended, _ = self.engine.step([action_index])
         decoded = decode_action(action_index, seat)
         entry: dict[str, Any] = {
@@ -96,19 +97,43 @@ class GameSession:
             "action": decoded,
         }
         self.history.append(entry)
-        # The engine rolls dice automatically for the next player when a turn
-        # ends (and for the first player once setup finishes); there is no
-        # roll action, so log the roll as its own entry. Skip on game end:
-        # the engine auto-resets, so its state no longer reflects this game.
+        # An explicit roll (when a dev card could have been played first)
+        # becomes the roll entry itself. Otherwise the engine rolls on its
+        # own: for the next player when a turn ends, for the first player
+        # once setup finishes, and once a dev card played before the roll has
+        # resolved. Log those rolls as their own entry. Skip on game end: the
+        # engine auto-resets, so its state no longer reflects this game.
         if not ended[0]:
             fs = self.engine.full_state(0)
-            rolled = decoded["kind"] == "end_turn" or was_setup
             dice = fs.get("last_dice_roll")
+            if decoded["kind"] == "roll_dice":
+                # A bot's explicit roll is logged exactly like an automatic
+                # one: the engine only stops before the roll when the player
+                # holds a playable dev card, so index 300 would tell the
+                # human that a hidden card isn't a VP card. The human's own
+                # rolls reveal nothing they don't know.
+                index = decoded["index"] if seat == self.human_seat else -1
+                entry["action"] = {
+                    "index": index,
+                    "kind": "roll_dice",
+                    "label": f"Rolled {dice}",
+                }
+                entry["dice"] = dice
+                return entry, False
+            rolled = (
+                decoded["kind"] == "end_turn" or was_setup or dice_before is None
+            )
+            # The roller, captured from this step: after a seven,
+            # `current_player` may already point at a discarder. EndTurn
+            # rolls for the next seat; setup ends with player 0 placing the
+            # last road and rolling; a dev card played before the roll rolls
+            # for the seat that played it.
+            roller = (seat + 1) % 4 if decoded["kind"] == "end_turn" else seat
             if rolled and dice is not None and not self._in_setup(fs):
                 self.history.append(
                     {
                         "seq": len(self.history),
-                        "seat": int(fs["current_player"]),
+                        "seat": roller,
                         "action": {
                             "index": -1,
                             "kind": "roll_dice",

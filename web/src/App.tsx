@@ -5,6 +5,7 @@ import { listCheckpoints, newGame, postAction } from "./api";
 import type { DecodedAction, GameView } from "./types";
 
 const NON_BOARD_KINDS = new Set([
+  "roll_dice",
   "discard_resource",
   "steal_card",
   "maritime_trade",

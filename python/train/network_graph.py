@@ -18,7 +18,11 @@ from train.dense_conv import DenseTransformerConv
 
 NUM_NODES = 54
 NUM_ROADS = 72
-STATE_LEN = 2031
+STATE_LEN = 2033
+# The state before the before-roll phase and flag were appended (2026-12-04).
+# Checkpoints trained on it (155220, 091805, ...) still load: their networks
+# read only the first 2031 floats.
+CARD_ESTIMATE_STATE_LEN = 2031
 # The state before the card estimates were appended (2026-11-07). Checkpoints
 # trained on it (230211, 115058, 221927, ...) still load: their networks read
 # only the first 2016 floats.
@@ -29,7 +33,8 @@ SETTLEMENTS = slice(288, 504)  # 54 * owner one-hot[4]
 CITIES = slice(504, 720)  # 54 * owner one-hot[4]
 NODE_FEATURES = slice(732, 1920)  # 54 * [22]: production, robber, port
 # Per-game values: 12, then everything from 1920 to the end of the state
-# (96, plus 15 card estimates on the current state).
+# (96, plus 15 card estimates and 2 before-roll features on the current
+# state).
 GLOBALS_HEAD = slice(720, 732)
 GLOBALS_TAIL_START = 1920
 
@@ -38,17 +43,24 @@ NODE_DIM = 4 + 4 + 22
 
 
 def global_dim(state_len: int = STATE_LEN) -> int:
-    """Global features per game: 123 on the current state, 108 on the
-    legacy one."""
+    """Global features per game: 125 on the current state, 123 on the
+    2031-float one, 108 on the legacy one."""
     return GLOBALS_HEAD.stop - GLOBALS_HEAD.start + state_len - GLOBALS_TAIL_START
 
 
 GLOBAL_DIM = global_dim()
 
 # Action space layout (see `action_to_index` in crates/engine_py/src/lib.rs).
-NUM_OTHER_ACTIONS = 120  # [180, 300): everything that isn't a road or building
+NUM_ACTIONS = 301
+# The action space before RollDice (300) was added on 2026-12-04. Actors
+# trained on it still load; see `train.ppo.RollFirstActor`.
+LEGACY_NUM_ACTIONS = 300
+# Roads, then settlements and cities: everything else starts here.
+OTHER_ACTIONS_START = 180
+NUM_OTHER_ACTIONS = NUM_ACTIONS - OTHER_ACTIONS_START  # [180, 301)
 # Inside those: [180, 185) discard, then [185, 204) move the robber to tile
-# 0-18, then [204, 300) the rest (steal, trades, end turn, dev cards, ...).
+# 0-18, then [204, 301) the rest (steal, trades, end turn, dev cards, roll).
+ROLL_DICE = 300
 NUM_TILES = 19
 NUM_DISCARD_ACTIONS = 5
 
@@ -148,7 +160,7 @@ def pooled_dim(state_len: int = STATE_LEN) -> int:
 
 
 class GraphActor(nn.Module):
-    """Policy over the 300 actions. Each action is scored by the part of the
+    """Policy over the 301 actions. Each action is scored by the part of the
     board it acts on: a road by its two end nodes, a settlement or city by its
     node, and everything else by a pooled summary of the whole board.
 
@@ -167,6 +179,7 @@ class GraphActor(nn.Module):
         num_layers: int = NUM_LAYERS,
         tile_nodes: torch.Tensor | None = None,
         state_len: int = STATE_LEN,
+        num_actions: int = NUM_ACTIONS,
     ):
         super().__init__()
         self.encoder = GraphEncoder(road_endpoints, num_layers, state_len)
@@ -182,7 +195,7 @@ class GraphActor(nn.Module):
         # Per node: [settlement, city].
         self.node_head = nn.Linear(HIDDEN_SIZE, 2)
 
-        num_pooled = NUM_OTHER_ACTIONS
+        num_pooled = num_actions - OTHER_ACTIONS_START
         self.robber_head = None
         if tile_nodes is not None:
             corners = torch.as_tensor(tile_nodes, dtype=torch.long)
@@ -246,7 +259,8 @@ class GraphActor(nn.Module):
             )
 
         # Concatenated in action-index order:
-        #   [0, 72) roads, [72, 126) settlements, [126, 180) cities, [180, 300).
+        #   [0, 72) roads, [72, 126) settlements, [126, 180) cities,
+        #   [180, num_actions).
         return torch.cat(
             [road_logits, node_logits[..., 0], node_logits[..., 1], other_logits],
             dim=-1,

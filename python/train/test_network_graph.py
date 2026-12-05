@@ -6,8 +6,12 @@ import torch
 from catan_engine import Engine
 
 from train.network_graph import (
+    CARD_ESTIMATE_STATE_LEN,
     CITIES,
+    LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
+    NUM_ACTIONS,
+    ROLL_DICE,
     NODE_FEATURES,
     NUM_NODES,
     NUM_ROADS,
@@ -23,6 +27,7 @@ from train.ppo import (
     ACTOR_INPUT_SIZE,
     PPO,
     TRAINING_STATE,
+    RollFirstActor,
     find_resume_checkpoint,
     load_actor,
 )
@@ -62,7 +67,7 @@ def test_card_estimates_add_up_to_the_public_hand_sizes():
     same rotated order."""
     states = _real_states(16, steps=300)
     totals = states[:, 725:728] * 20
-    estimates = states[:, LEGACY_STATE_LEN:STATE_LEN].view(-1, 3, 5) * 10
+    estimates = states[:, LEGACY_STATE_LEN:CARD_ESTIMATE_STATE_LEN].view(-1, 3, 5) * 10
     # Both are clipped (20 cards in total, 10 of one resource); skip those.
     unclipped = (totals < 20).all(-1) & (estimates < 10).all(-1).all(-1)
     assert unclipped.sum() > 8
@@ -74,9 +79,15 @@ def test_card_estimates_add_up_to_the_public_hand_sizes():
 
 def test_legacy_actors_ignore_the_card_estimates(tmp_path, endpoints, tile_nodes):
     """Actors trained on the 2016-float state (230211, 115058, ...) still
-    load, and run on the current state by reading only its first 2016 floats."""
+    load, and run on the current state by reading only its first 2016 floats.
+    They predate RollDice too, so they come back wrapped in RollFirstActor."""
     torch.manual_seed(0)
-    actor = GraphActor(endpoints, tile_nodes=tile_nodes, state_len=LEGACY_STATE_LEN)
+    actor = GraphActor(
+        endpoints,
+        tile_nodes=tile_nodes,
+        state_len=LEGACY_STATE_LEN,
+        num_actions=LEGACY_NUM_ACTIONS,
+    )
     path = tmp_path / "legacy.pt"
     torch.save(
         {
@@ -89,6 +100,7 @@ def test_legacy_actors_ignore_the_card_estimates(tmp_path, endpoints, tile_nodes
         path,
     )
     loaded = load_actor(path, device="cpu")
+    assert isinstance(loaded, RollFirstActor)
 
     states = _real_states(4)
     noisy = states.clone()
@@ -96,12 +108,95 @@ def test_legacy_actors_ignore_the_card_estimates(tmp_path, endpoints, tile_nodes
     with torch.no_grad():
         out = loaded(states)
         torch.testing.assert_close(loaded(noisy), out)
-        torch.testing.assert_close(actor.eval()(states[:, :LEGACY_STATE_LEN]), out)
+        torch.testing.assert_close(
+            actor.eval()(states[:, :LEGACY_STATE_LEN]), out[:, :LEGACY_NUM_ACTIONS]
+        )
+
+
+def _states_before_the_roll(batch_size: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
+    """(states, masks) from random games, keeping only the BeforeRoll ones:
+    the turn has started, a dev card is playable, and the dice aren't rolled."""
+    engine = Engine(batch_size=batch_size, seed=1)
+    gen = torch.Generator().manual_seed(1)
+    found_states, found_masks = [], []
+    for _ in range(3000):
+        states, _ = engine.state()
+        masks = torch.from_numpy(engine.get_action_mask())
+        before = masks[:, ROLL_DICE]
+        if before.any():
+            found_states.append(torch.from_numpy(states)[before])
+            found_masks.append(masks[before])
+        actions = torch.multinomial(masks.float(), 1, generator=gen).squeeze(-1)
+        engine.step(actions.tolist())
+    return torch.cat(found_states), torch.cat(found_masks)
+
+
+def test_before_roll_state_features():
+    """RollDice is legal exactly in BeforeRoll, which the state flags at
+    2031 (with the rest of the phase one-hot zero), and a turn that hasn't
+    rolled yet is flagged at 2032."""
+    states, masks = _states_before_the_roll()
+    assert len(states) > 0
+    assert torch.all(states[:, 2031] == 1.0)
+    assert torch.all(states[:, 2032] == 1.0)
+    assert torch.all(states[:, 1976:1982] == 0.0)
+    # The rest of the mask is the playable dev cards, never a VP card.
+    others = masks.clone()
+    others[:, ROLL_DICE] = False
+    assert others.any(-1).all()
+    assert not others[:, 285 + 1].any()
+    others[:, 285:290] = False
+    assert not others.any()
+
+    # Elsewhere RollDice is never legal and 2031 is never set.
+    after = _real_states(32, steps=400)
+    assert torch.all((after[:, 2031] == 1.0) <= (after[:, 2032] == 1.0))
+
+
+def test_roll_first_actor_always_rolls_before_the_roll(endpoints, tile_nodes):
+    """An actor from before RollDice plays exactly as when the engine rolled
+    on its own: it rolls whenever it can, and never plays a dev card first."""
+    torch.manual_seed(0)
+    legacy = GraphActor(
+        endpoints,
+        tile_nodes=tile_nodes,
+        state_len=CARD_ESTIMATE_STATE_LEN,
+        num_actions=LEGACY_NUM_ACTIONS,
+    ).eval()
+    # Make the dev card logits large, to show RollDice still wins.
+    with torch.no_grad():
+        legacy.pooled_head[-1].bias[285 - 180 - NUM_TILES : 290 - 180 - NUM_TILES] = 100.0
+    actor = RollFirstActor(legacy)
+    states, masks = _states_before_the_roll()
+    with torch.no_grad():
+        logits = actor(states)
+    assert logits.shape == (len(states), NUM_ACTIONS)
+    logits[~masks] = -float("inf")
+    assert torch.all(logits.argmax(-1) == ROLL_DICE)
+
+
+def test_current_actors_load_unwrapped(tmp_path, endpoints, tile_nodes):
+    actor = GraphActor(endpoints, tile_nodes=tile_nodes)
+    path = tmp_path / "current.pt"
+    torch.save(
+        {
+            "network": "graph",
+            "num_layers": 3,
+            "actor_head": "entity-robber",
+            "state_len": STATE_LEN,
+            "num_actions": NUM_ACTIONS,
+            "state_dict": actor.state_dict(),
+        },
+        path,
+    )
+    loaded = load_actor(path, device="cpu")
+    assert isinstance(loaded, GraphActor)
+    assert loaded(_real_states(2)).shape == (2, NUM_ACTIONS)
 
 
 def test_output_shapes(endpoints):
     states = _real_states(5)
-    assert GraphActor(endpoints)(states).shape == (5, 300)
+    assert GraphActor(endpoints)(states).shape == (5, NUM_ACTIONS)
     assert GraphCritic(endpoints)(states).shape == (5, 1)
 
 
@@ -126,7 +221,7 @@ def test_heads_land_at_their_action_indices(endpoints, tile_nodes, robber_head):
     assert torch.all(logits[:, 180:185] == 4.0)  # DiscardResource
     robber = 5.0 if robber_head else 4.0
     assert torch.all(logits[:, 185:204] == robber)  # MoveRobber(tile 0-18)
-    assert torch.all(logits[:, 204:300] == 4.0)  # everything else
+    assert torch.all(logits[:, 204:301] == 4.0)  # everything else, RollDice last
 
 
 def test_tile_nodes_match_the_board(endpoints, tile_nodes):

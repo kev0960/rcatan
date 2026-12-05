@@ -42,7 +42,7 @@ def states() -> torch.Tensor:
 
 
 def test_sizes_match_the_engine():
-    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 300
+    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 301
     assert NUM_BOARD_TOKENS == 54 + 72 + 1
 
 
@@ -136,7 +136,7 @@ def test_wired_sources_point_at_what_each_action_acts_on(endpoints, tile_nodes):
     assert tokens(72 + 17) == {17}  # settlement at node 17
     assert tokens(126 + 17) == {17}  # city at node 17
     assert tokens(185 + 4) == set(tile_nodes[4].tolist())  # robber to tile 4
-    for other in [180, 204, 208, 283, 284, 299]:  # discard, steal, trade, ...
+    for other in [180, 204, 208, 283, 284, 299, 300]:  # discard, ..., roll
         assert tokens(other) == {GLOBAL_TOKEN}
 
 

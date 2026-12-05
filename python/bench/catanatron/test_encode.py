@@ -14,6 +14,7 @@ import pytest
 from catan_engine import Engine
 
 from bench.catanatron.encode import (
+    PHASE_BEFORE_ROLL,
     PHASE_CONTINUE,
     PHASE_DISCARD,
     PHASE_INITIAL_ROAD,
@@ -33,6 +34,7 @@ PHASES = {
     "discard": PHASE_DISCARD,
     "move_robber": PHASE_MOVE_ROBBER,
     "steal_resource": PHASE_STEAL,
+    "before_roll": PHASE_BEFORE_ROLL,
     "continue_action": PHASE_CONTINUE,
     "game_ended": None,
 }
@@ -90,6 +92,9 @@ def snapshot_from_engine(fs: dict) -> Snapshot:
         road_lengths=[p["road_length"] for p in players],
         dev_counts=[p["dev_cards"] for p in players],
         estimates=np.zeros((3, 5), dtype=np.float32),
+        awaiting_roll=fs["last_dice_roll"] is None
+        and not fs["phase"].startswith("initial")
+        and fs["phase"] != "game_ended",
     )
 
 
@@ -99,10 +104,12 @@ def test_python_encoder_matches_the_engine(seed):
     engine = Engine(batch, seed)
     rng = np.random.default_rng(seed)
     checked = 0
+    seen = set()
     for _ in range(600):
         states, _ = engine.state()
         for b in range(batch):
             fs = engine.full_state(b)
+            seen.add(fs["phase"])
             ours = encode(snapshot_from_engine(fs))
             diff = np.flatnonzero(
                 ~UNCHECKED & ~np.isclose(ours, states[b], atol=1e-6)
@@ -116,3 +123,4 @@ def test_python_encoder_matches_the_engine(seed):
         actions = [int(rng.choice(np.flatnonzero(m))) for m in masks]
         engine.step(actions)
     assert checked == 600 * batch
+    assert "before_roll" in seen

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-STATE_LEN = 2031
+STATE_LEN = 2033
 
 # Resource::ALL order.
 NUM_RESOURCES = 5
@@ -22,6 +22,8 @@ PHASE_DISCARD = 2
 PHASE_MOVE_ROBBER = 3
 PHASE_STEAL = 4
 PHASE_CONTINUE = 5
+# Not in the one-hot: flagged at 2031, with the one-hot all zero.
+PHASE_BEFORE_ROLL = 6
 # Dev card being resolved.
 PENDING_ROAD_BUILDING = 0
 PENDING_YEAR_OF_PLENTY = 1
@@ -85,13 +87,16 @@ class Snapshot:
     dev_counts: list[int]  # held + bought this turn
     # (3, 5): expected cards of the others, next player first.
     estimates: np.ndarray
+    # A regular turn whose dice haven't been rolled yet (BeforeRoll, or a dev
+    # card played in it still resolving).
+    awaiting_roll: bool = False
 
     def with_changes(self, **changes) -> "Snapshot":
         return replace(self, **changes)
 
 
 def encode(s: Snapshot) -> np.ndarray:
-    """(2031,) float32 state vector, as the engine's `state_to_vec`."""
+    """(2033,) float32 state vector, as the engine's `state_to_vec`."""
     v = np.zeros(STATE_LEN, dtype=np.float32)
     cur = s.current
 
@@ -151,7 +156,7 @@ def encode(s: Snapshot) -> np.ndarray:
             v[1970 + port] = 1.0
 
     # [1976, 1982) phase, [1982, 1985) dev card being resolved.
-    if s.phase is not None:
+    if s.phase is not None and s.phase != PHASE_BEFORE_ROLL:
         v[1976 + s.phase] = 1.0
     if s.pending_dev is not None:
         v[1982 + s.pending_dev] = 1.0
@@ -180,4 +185,8 @@ def encode(s: Snapshot) -> np.ndarray:
 
     # [2016, 2031) others' estimated hands.
     v[2016:2031] = np.minimum(np.asarray(s.estimates).reshape(15) / 10, 1.0)
+
+    # 2031 the BeforeRoll phase, 2032 the dice still to roll this turn.
+    v[2031] = 1.0 if s.phase == PHASE_BEFORE_ROLL else 0.0
+    v[2032] = 1.0 if s.awaiting_roll else 0.0
     return v

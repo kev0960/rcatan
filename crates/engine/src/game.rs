@@ -126,6 +126,11 @@ enum GameState {
     // structure. The current player chooses whom to steal from.
     StealResourceAfterRobber,
 
+    // Start of a turn, before the dice are rolled: the current player may
+    // play a dev card first. Only entered when one is playable (see
+    // `start_turn`).
+    BeforeRoll,
+
     // current player should continue action.
     ContinueAction,
 
@@ -155,7 +160,8 @@ pub struct Game {
 
     state: GameState,
 
-    // Most recent dice roll for the current turn. Reset to None on EndTurn.
+    // Most recent dice roll for the current turn. Reset to None on EndTurn,
+    // so None means the current turn hasn't rolled yet.
     last_dice_roll: Option<u8>,
 
     rng: ChaCha8Rng,
@@ -248,6 +254,11 @@ impl Game {
             used_dev_card_this_turn: self.players
                 [usize::from(self.current_player_id())]
             .used_dev_card_current_turn(),
+            awaiting_roll: self.last_dice_roll.is_none()
+                && !matches!(
+                    self.state,
+                    GameState::InitialBoardSetup(_) | GameState::GameEnded(_)
+                ),
             vps,
             public_vps,
             knights_played,
@@ -300,6 +311,7 @@ impl Game {
             }
             GameState::AwaitingMoveRobber => Phase::MoveRobber,
             GameState::StealResourceAfterRobber => Phase::StealResource,
+            GameState::BeforeRoll => Phase::BeforeRoll,
             GameState::ContinueAction => Phase::ContinueAction,
             GameState::GameEnded(_) => Phase::GameEnded,
             GameState::UsedDevCard((dev_card, _)) => match dev_card {
@@ -407,6 +419,15 @@ impl Game {
                     .map(|r| Action::MonopolyGetResource(*r))
                     .collect(),
             },
+            GameState::BeforeRoll => {
+                let mut actions = vec![Action::RollDice];
+                actions.extend(
+                    self.current_player_ref()
+                        .playable_dev_cards(&self.board, &self.bank)
+                        .map(Action::UseDevCard),
+                );
+                actions
+            }
             GameState::ContinueAction => {
                 let current_player = self.current_player_ref();
                 current_player.get_available_actions(
@@ -442,12 +463,10 @@ impl Game {
                 {
                     // Resources are not consumed during initial board setup.
                     if current_order == 15 {
-                        // Last initial-setup road. Roll for player 0's
-                        // first regular turn here so that get_actions
-                        // never has to handle the transient RollDice
-                        // state externally. (current_player is already 0
-                        // at this point.)
-                        self.roll_dice_for_current_player();
+                        // Last initial-setup road: start player 0's first
+                        // regular turn. (current_player is already 0 at
+                        // this point.)
+                        self.start_turn();
                     } else {
                         self.state =
                             GameState::InitialBoardSetup(current_order + 1);
@@ -458,7 +477,7 @@ impl Game {
                 )) = game_state
                 {
                     if processed_once {
-                        self.state = GameState::ContinueAction;
+                        self.resume_turn();
                     } else {
                         // Borrow as a ref to pass self.board as ref.
                         let current_player_ref = self.current_player_ref();
@@ -474,7 +493,7 @@ impl Game {
                                 true,
                             ));
                         } else {
-                            self.state = GameState::ContinueAction;
+                            self.resume_turn();
                         }
                     }
                 } else {
@@ -573,7 +592,7 @@ impl Game {
                 // Decide the next decision point now (and not on the next
                 // get_actions call) so get_actions stays idempotent.
                 if self.compute_robber_victims().is_empty() {
-                    self.state = GameState::ContinueAction;
+                    self.resume_turn();
                 } else {
                     self.state = GameState::StealResourceAfterRobber;
                 }
@@ -590,17 +609,21 @@ impl Game {
                         Resource::ALL[r],
                     );
                 }
-                self.state = GameState::ContinueAction;
+                self.resume_turn();
             }
             Action::EndTurn => {
                 self.current_player_mut().end_player_turn();
                 self.current_player = (self.current_player + 1) % 4;
                 self.game_detail.total_turns += 1;
 
-                // Roll a dice for the next player to move forward with the
-                // next steps.
+                // Start the next player's turn: roll for them, or let them
+                // play a dev card first.
                 // NOTE: the winning condition or the rewards computed won't be
                 // affected by this.
+                self.start_turn();
+            }
+            Action::RollDice => {
+                debug_assert!(matches!(self.state, GameState::BeforeRoll));
                 self.roll_dice_for_current_player();
             }
             Action::BuyDevCard => {
@@ -647,7 +670,7 @@ impl Game {
                         }
                     }
                     DevCard::VictoryPoint => {
-                        self.state = GameState::ContinueAction;
+                        self.resume_turn();
                         should_recompute_vp = true;
                     }
                     DevCard::RoadBuilding => {
@@ -680,7 +703,7 @@ impl Game {
                     // left to give.
                     let bank_is_empty = self.bank.iter().all(|c| *c == 0);
                     if processed_once || bank_is_empty {
-                        self.state = GameState::ContinueAction;
+                        self.resume_turn();
                     } else {
                         self.state = GameState::UsedDevCard((
                             DevCard::YearOfPlenty,
@@ -696,7 +719,7 @@ impl Game {
             Action::MonopolyGetResource(resource) => {
                 self.monopolize(self.current_player_id(), resource);
 
-                self.state = GameState::ContinueAction;
+                self.resume_turn();
             }
         }
 
@@ -758,14 +781,42 @@ impl Game {
         player_set
     }
 
+    // Begin `self.current_player`'s turn. If they hold a dev card they can
+    // play, stop in BeforeRoll so they can play it before the dice; else
+    // roll right away, so turns without a choice cost no extra step.
+    fn start_turn(&mut self) {
+        self.last_dice_roll = None;
+        let player = self.current_player_ref();
+        if player
+            .playable_dev_cards(&self.board, &self.bank)
+            .next()
+            .is_some()
+        {
+            self.state = GameState::BeforeRoll;
+        } else {
+            self.roll_dice_for_current_player();
+        }
+    }
+
+    // Return control to the current player once a robber move or dev card
+    // has resolved: back to the main phase after the roll, or back to the
+    // start of the turn if the card was played before it. One dev card per
+    // turn, so start_turn then rolls right away.
+    fn resume_turn(&mut self) {
+        if self.last_dice_roll.is_some() {
+            self.state = GameState::ContinueAction;
+        } else {
+            self.start_turn();
+        }
+    }
+
     // Roll 2d6 for whoever `self.current_player` currently points at, set
     // `last_dice_roll`, and put the engine in the right post-roll state:
     //   - 7  → Dice7Rolled with per-player target hand sizes for discards
     //   - !7 → distribute resources, then ContinueAction
     //
-    // Called when control naturally hands off to the next decision point —
-    // i.e. inside run_action(EndTurn) and at the end of the initial setup —
-    // so get_actions stays a pure projection of state.
+    // Called from start_turn (EndTurn and the end of the initial setup) or
+    // run_action(RollDice), so get_actions stays a pure projection of state.
     fn roll_dice_for_current_player(&mut self) {
         let dice = self.rng.random_range(1..=6) + self.rng.random_range(1..=6);
         self.last_dice_roll = Some(dice);
@@ -998,7 +1049,8 @@ mod tests {
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
-            last_dice_roll: None,
+            // Mid-turn, after the roll.
+            last_dice_roll: Some(8),
             rng,
         }
     }
@@ -1569,7 +1621,8 @@ mod tests {
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
-            last_dice_roll: None,
+            // Mid-turn, after the roll.
+            last_dice_roll: Some(8),
             rng,
         };
 
@@ -1594,7 +1647,8 @@ mod tests {
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
-            last_dice_roll: None,
+            // Mid-turn, after the roll.
+            last_dice_roll: Some(8),
             rng,
         };
 
@@ -1806,7 +1860,8 @@ mod tests {
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
-            last_dice_roll: None,
+            // Mid-turn, after the roll.
+            last_dice_roll: Some(8),
             rng,
         };
         game.players[0].cards[DevCard::Knight as usize] = 1;
@@ -1831,7 +1886,8 @@ mod tests {
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
-            last_dice_roll: None,
+            // Mid-turn, after the roll.
+            last_dice_roll: Some(8),
             rng,
         };
         game.players[0].cards[DevCard::Knight as usize] = 1;
@@ -2233,5 +2289,208 @@ mod tests {
             );
             assert!(matches!(game.state, GameState::AwaitingMoveRobber));
         }
+    }
+
+    // ---- Playing a dev card before the roll ----
+
+    /// Player 0 is mid-turn (rolled 8), about to end it. Tile 0 is the desert
+    /// with the robber, tile 1 a forest where player 2 has a settlement.
+    fn game_before_player_1_turn() -> Game {
+        let mut game = game_in_continue_action();
+        game.board =
+            Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]);
+        game.board
+            .build_structure(NodeId::new(1), p(2), Building::Settlement);
+        game.players[2].add_resource_card(Resource::Lumber, 1);
+        game.bank[Resource::Lumber as usize] -= 1;
+        game
+    }
+
+    #[test]
+    fn end_turn_rolls_when_next_player_has_no_playable_dev_card() {
+        let mut game = game_before_player_1_turn();
+        // A VP card is never played, so it doesn't stop the roll.
+        game.players[1].cards[DevCard::VictoryPoint as usize] = 1;
+
+        game.run_action(Action::EndTurn);
+
+        assert_eq!(game.current_player, 1);
+        assert!(game.last_dice_roll.is_some());
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+    }
+
+    #[test]
+    fn end_turn_waits_for_roll_when_next_player_can_play_dev_card() {
+        let mut game = game_before_player_1_turn();
+        game.players[1].cards[DevCard::Knight as usize] = 1;
+
+        game.run_action(Action::EndTurn);
+
+        assert_eq!(game.current_player, 1);
+        assert!(matches!(game.state, GameState::BeforeRoll));
+        assert_eq!(game.state().phase, Phase::BeforeRoll);
+        assert_eq!(game.last_dice_roll, None);
+        assert_eq!(
+            game.get_actions(),
+            vec![Action::RollDice, Action::UseDevCard(DevCard::Knight)]
+        );
+    }
+
+    #[test]
+    fn dev_card_bought_last_turn_can_be_played_before_the_roll() {
+        let mut game = game_before_player_1_turn();
+        game.players[0].add_dev_card(DevCard::Monopoly);
+
+        // Player 0's card becomes playable at the end of their turn; walk
+        // the turn back round to them.
+        game.run_action(Action::EndTurn);
+        game.current_player = 3;
+        game.state = GameState::ContinueAction;
+        game.last_dice_roll = Some(8);
+        game.run_action(Action::EndTurn);
+
+        assert_eq!(game.current_player, 0);
+        assert!(matches!(game.state, GameState::BeforeRoll));
+        assert!(
+            game.get_actions()
+                .contains(&Action::UseDevCard(DevCard::Monopoly))
+        );
+    }
+
+    #[test]
+    fn roll_dice_from_before_roll_rolls() {
+        let mut game = game_before_player_1_turn();
+        game.players[1].cards[DevCard::Knight as usize] = 1;
+        game.run_action(Action::EndTurn);
+
+        game.run_action(Action::RollDice);
+
+        assert!(game.last_dice_roll.is_some());
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+        // The card is still in hand and playable after the roll (unless a 7
+        // left the player discarding or moving the robber first).
+        assert_eq!(game.players[1].cards[DevCard::Knight as usize], 1);
+        if matches!(game.state, GameState::ContinueAction) {
+            assert!(
+                game.get_actions()
+                    .contains(&Action::UseDevCard(DevCard::Knight))
+            );
+        }
+    }
+
+    #[test]
+    fn knight_before_roll_moves_robber_steals_then_rolls() {
+        let mut game = game_before_player_1_turn();
+        game.players[1].cards[DevCard::Knight as usize] = 1;
+        game.run_action(Action::EndTurn);
+
+        game.run_action(Action::UseDevCard(DevCard::Knight));
+        assert!(matches!(game.state, GameState::AwaitingMoveRobber));
+        assert_eq!(game.last_dice_roll, None);
+
+        game.run_action(Action::MoveRobber(TileId::from(1usize)));
+        assert!(matches!(game.state, GameState::StealResourceAfterRobber));
+        assert_eq!(game.last_dice_roll, None);
+
+        game.run_action(Action::StealCard(RelativePlayerId::from(p(1), p(2))));
+
+        // The steal happened before the roll, so the forest's production
+        // can't have reached player 2's hand before it.
+        assert_eq!(game.players[1].cards[Resource::Lumber as usize], 1);
+        assert_eq!(game.players[2].cards[Resource::Lumber as usize], 0);
+        // Only one dev card per turn, so the dice roll straight away.
+        assert!(game.last_dice_roll.is_some());
+        assert_eq!(game.current_player, 1);
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+    }
+
+    #[test]
+    fn knight_before_roll_with_no_victim_rolls() {
+        let mut game = game_before_player_1_turn();
+        game.players[1].cards[DevCard::Knight as usize] = 1;
+        game.run_action(Action::EndTurn);
+
+        game.run_action(Action::UseDevCard(DevCard::Knight));
+        // Back onto the desert: nobody to steal from.
+        game.board.move_robber_to(TileId::from(1usize));
+        game.run_action(Action::MoveRobber(TileId::from(0usize)));
+
+        assert!(game.last_dice_roll.is_some());
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+    }
+
+    #[test]
+    fn monopoly_before_roll_then_rolls() {
+        let mut game = game_before_player_1_turn();
+        game.players[1].cards[DevCard::Monopoly as usize] = 1;
+        game.players[1].cards[DevCard::Knight as usize] = 1;
+        game.run_action(Action::EndTurn);
+
+        game.run_action(Action::UseDevCard(DevCard::Monopoly));
+        assert_eq!(game.last_dice_roll, None);
+        game.run_action(Action::MonopolyGetResource(Resource::Lumber));
+
+        assert_eq!(game.players[1].cards[Resource::Lumber as usize], 1);
+        // The Knight is still in hand, but a second card isn't allowed, so
+        // the turn doesn't stop in BeforeRoll again.
+        assert!(game.last_dice_roll.is_some());
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+    }
+
+    #[test]
+    fn road_building_before_roll_then_rolls() {
+        let mut game = game_before_player_1_turn();
+        game.board.build_road(RoadId::new(0), p(1));
+        game.players[1].num_road = 1;
+        game.players[1].cards[DevCard::RoadBuilding as usize] = 1;
+        game.run_action(Action::EndTurn);
+        assert!(matches!(game.state, GameState::BeforeRoll));
+
+        game.run_action(Action::UseDevCard(DevCard::RoadBuilding));
+        let first = game.get_actions()[0];
+        game.run_action(first);
+        assert_eq!(game.last_dice_roll, None);
+        let second = game.get_actions()[0];
+        game.run_action(second);
+
+        assert_eq!(game.players[1].num_road, 3);
+        assert!(game.last_dice_roll.is_some());
+        assert!(!matches!(game.state, GameState::BeforeRoll));
+    }
+
+    #[test]
+    fn random_games_reach_before_roll_and_finish() {
+        // Over many random games the new phase must come up, and every game
+        // must still end with a winner.
+        let mut seen_before_roll = false;
+        let mut seen_pre_roll_dev_card = false;
+        for seed in 0..20 {
+            let mut game = Game::new(seed);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            loop {
+                if game.is_game_ended().is_some() {
+                    break;
+                }
+                let actions = game.get_actions();
+                if matches!(game.state, GameState::BeforeRoll) {
+                    seen_before_roll = true;
+                    assert_eq!(actions[0], Action::RollDice);
+                    assert!(actions.len() > 1);
+                    assert!(actions[1..].iter().all(|a| matches!(
+                        a,
+                        Action::UseDevCard(d) if *d != DevCard::VictoryPoint
+                    )));
+                }
+                let action = actions[rng.random_range(0..actions.len())];
+                if matches!(game.state, GameState::BeforeRoll)
+                    && matches!(action, Action::UseDevCard(_))
+                {
+                    seen_pre_roll_dev_card = true;
+                }
+                game.run_action(action);
+            }
+        }
+        assert!(seen_before_roll);
+        assert!(seen_pre_roll_dev_card);
     }
 }

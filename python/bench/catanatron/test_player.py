@@ -23,6 +23,7 @@ class CheckedPlayer(RcatanPlayer):
     action types it plays."""
 
     played = Counter()
+    discard_snapshots = 0
 
     def _snapshot(self, game):
         snap = super()._snapshot(game)
@@ -37,6 +38,11 @@ class CheckedPlayer(RcatanPlayer):
             # Every hand change was fed to the estimator, so each estimate
             # adds up to the opponent's (public) hand size.
             assert snap.estimates[k - 1].sum() == pytest.approx(size, abs=1e-3)
+        # A discard always follows a roll, even when it falls on another
+        # player's turn (the Rust engine encodes 0 there too).
+        if state.is_discarding:
+            assert not snap.awaiting_roll
+            CheckedPlayer.discard_snapshots += 1
         assert sum(snap.hands[me]) == sum(
             state.player_state[f"P{me}_{r}_IN_HAND"]
             for r in ("WOOD", "BRICK", "SHEEP", "WHEAT", "ORE")
@@ -83,6 +89,7 @@ def test_every_kind_of_move_was_played():
         ActionType.DISCARD_RESOURCE,
         ActionType.MARITIME_TRADE,
     }
+    assert CheckedPlayer.discard_snapshots > 0
     missing = expected - set(CheckedPlayer.played)
     assert not missing, f"never played: {missing}; played {CheckedPlayer.played}"
     np.testing.assert_array_less(0, [CheckedPlayer.played[t] for t in expected])

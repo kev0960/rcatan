@@ -74,4 +74,9 @@ pub enum Action {
     // Trades *not* between the player.
     MaritimeTrade((Resource, u8), Resource),
     EndTurn,
+
+    // Roll the dice to start the turn. Only offered before the roll, when the
+    // player could also play a dev card instead; otherwise the engine rolls
+    // on its own.
+    RollDice,
 }

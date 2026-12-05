@@ -19,6 +19,10 @@ pub struct State {
     pub dev_cards_bought: [[u8; 5]; 4],
     // Whether the current player already played a dev card this turn.
     pub used_dev_card_this_turn: bool,
+    // A regular turn whose dice haven't been rolled yet: the BeforeRoll
+    // phase, or a dev card played in it (and its robber move) still
+    // resolving. False during the initial setup.
+    pub awaiting_roll: bool,
     // Full VPs, including hidden VP cards. Only the current player's own
     // entry is public; use `public_vps` for everyone else.
     pub vps: [u8; 4],
@@ -52,6 +56,10 @@ pub enum Phase {
     MoveRobber,
     // Robber has been moved; choose a player to steal from.
     StealResource,
+    // Start of a turn, before the dice are rolled. The current player can
+    // play a dev card or roll. Only entered when a dev card is playable;
+    // otherwise the dice are rolled straight away.
+    BeforeRoll,
     // Normal turn after dice roll: build / trade / end turn.
     ContinueAction,
     GameEnded,

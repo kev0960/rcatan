@@ -9,8 +9,12 @@ from tqdm import tqdm
 
 from train.network_ff import FeedForwardNN
 from train.network_graph import (
+    CARD_ESTIMATE_STATE_LEN,
+    LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
+    NUM_ACTIONS,
     NUM_LAYERS,
+    ROLL_DICE,
     STATE_LEN,
     GraphActor,
     GraphCritic,
@@ -101,16 +105,20 @@ DEFAULT_ADVANTAGE = "gae"
 TRAINING_STATE = "train_latest.pt"
 
 ACTOR_INPUT_SIZE = STATE_LEN
-# State sizes `load_actor` accepts: the current one, and the one before the
-# card estimates were appended (actors trained on it read only its floats).
-LOADABLE_STATE_LENS = (STATE_LEN, LEGACY_STATE_LEN)
-ACTOR_OUTPUT_SIZE = 300
+# State sizes `load_actor` accepts: the current one, the one before the
+# before-roll features were appended, and the one before the card estimates
+# were appended (actors trained on an older state read only its floats).
+LOADABLE_STATE_LENS = (STATE_LEN, CARD_ESTIMATE_STATE_LEN, LEGACY_STATE_LEN)
+ACTOR_OUTPUT_SIZE = NUM_ACTIONS
+# Action space sizes `load_actor` accepts: the current one, and the one
+# before RollDice (see RollFirstActor).
+LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, LEGACY_NUM_ACTIONS)
 
 # Network architectures for actor and critic: "graph" or "ff" (feed-forward).
 NETWORKS = ("graph", "ff")
 DEFAULT_NETWORK = "graph"
 
-# How the graph actor turns the encoder's output into the 300 logits:
+# How the graph actor turns the encoder's output into the 301 logits:
 # - "entity-robber" (GraphActor with tile_nodes): per-road, per-node and
 #   per-tile (robber) heads, plus a pooled head for the rest. Added 2026-11-06.
 # - "entity" (GraphActor): the same, but the robber moves come from the
@@ -144,10 +152,12 @@ def build_actor(
     num_layers: int = NUM_LAYERS,
     actor_head: str = DEFAULT_ACTOR_HEAD,
     state_len: int = ACTOR_INPUT_SIZE,
+    num_actions: int = ACTOR_OUTPUT_SIZE,
 ) -> nn.Module:
     """Build the actor; layer count and the actor head apply only to graph.
     `state_len` is the state the actor was trained on (see
-    LOADABLE_STATE_LENS); it always runs on the current state."""
+    LOADABLE_STATE_LENS); it always runs on the current state. `num_actions`
+    is the action space it outputs logits for (see LOADABLE_NUM_ACTIONS)."""
     if network == "graph":
         if actor_head not in ACTOR_HEADS:
             raise ValueError(
@@ -160,10 +170,12 @@ def build_actor(
             else None
         )
         if actor_head.startswith("transformer"):
-            return TransformerActor(road_endpoints, num_layers, state_len, tile_nodes)
-        return GraphActor(road_endpoints, num_layers, tile_nodes, state_len)
+            return TransformerActor(
+                road_endpoints, num_layers, state_len, tile_nodes, num_actions
+            )
+        return GraphActor(road_endpoints, num_layers, tile_nodes, state_len, num_actions)
     if network == "ff":
-        return FeedForwardNN(input_size=state_len, output_size=ACTOR_OUTPUT_SIZE)
+        return FeedForwardNN(input_size=state_len, output_size=num_actions)
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
 
@@ -175,13 +187,36 @@ def build_critic(network: str) -> nn.Module:
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
 
+class RollFirstActor(nn.Module):
+    """Runs an actor trained before RollDice existed (300 actions) in the
+    current action space. Its RollDice logit is far above any other, so
+    before the roll it always rolls: exactly how it played when the engine
+    rolled on its own. RollDice is never legal after the roll, so the other
+    300 logits are used unchanged there."""
+
+    # Far above any trained logit, and finite so that log-softmax stays
+    # finite.
+    ROLL_LOGIT = 1e4
+
+    def __init__(self, actor: nn.Module):
+        super().__init__()
+        assert ROLL_DICE == LEGACY_NUM_ACTIONS
+        self.actor = actor
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        logits = self.actor(state)
+        roll = logits.new_full((*logits.shape[:-1], 1), self.ROLL_LOGIT)
+        return torch.cat([logits, roll], dim=-1)
+
+
 def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Module:
     """Load a trained actor from `path` for inference (sets eval mode).
 
     Checkpoints record their network and state size. Older checkpoints are a
-    bare feed-forward state dict. Actors trained on the legacy 2016-float
-    state (before the card estimates) load too and ignore the estimates.
-    Raises ValueError for any other state size."""
+    bare feed-forward state dict. Actors trained on an older state (see
+    LOADABLE_STATE_LENS) load too and read only the floats they knew.
+    Actors trained on the 300-action space (before RollDice) come back
+    wrapped in RollFirstActor. Raises ValueError for any other size."""
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if "state_dict" in checkpoint:
         network = checkpoint["network"]
@@ -191,11 +226,18 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
     else:
         network, state_dict, num_layers = "ff", checkpoint, NUM_LAYERS
         state_len = state_dict["fc1.weight"].shape[1]
+    # Checkpoints from before RollDice don't record it.
+    num_actions = checkpoint.get("num_actions", LEGACY_NUM_ACTIONS)
 
     if state_len not in LOADABLE_STATE_LENS:
         raise ValueError(
             f"{path} was trained on a {state_len}-float state, but the engine "
             f"now produces {ACTOR_INPUT_SIZE}; retrain it"
+        )
+    if num_actions not in LOADABLE_NUM_ACTIONS:
+        raise ValueError(
+            f"{path} outputs {num_actions} actions, but the engine now has "
+            f"{ACTOR_OUTPUT_SIZE}; retrain it"
         )
 
     _reject_global_fusion(checkpoint, path)
@@ -204,8 +246,11 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         num_layers,
         checkpoint.get("actor_head", LEGACY_ACTOR_HEAD),
         state_len,
+        num_actions,
     )
     actor.load_state_dict(state_dict)
+    if num_actions == LEGACY_NUM_ACTIONS:
+        actor = RollFirstActor(actor)
     actor.to(device)
     actor.eval()
     return actor
@@ -451,6 +496,7 @@ class PPO:
                 "num_layers": self.actor_layers,
                 "actor_head": self.actor_head,
                 "state_len": ACTOR_INPUT_SIZE,
+                "num_actions": ACTOR_OUTPUT_SIZE,
                 "config": self.config,
                 "state_dict": self.actor.state_dict(),
             },
@@ -484,6 +530,7 @@ class PPO:
                 "num_layers": self.actor_layers,
                 "actor_head": self.actor_head,
                 "state_len": ACTOR_INPUT_SIZE,
+                "num_actions": ACTOR_OUTPUT_SIZE,
                 "iteration": iteration,
                 "config": self.config,
                 "actor": self.actor.state_dict(),
@@ -526,6 +573,12 @@ class PPO:
             raise ValueError(
                 f"{path} was trained on a {checkpoint['state_len']}-float "
                 f"state, but the engine now produces {ACTOR_INPUT_SIZE}"
+            )
+        saved_actions = checkpoint.get("num_actions", LEGACY_NUM_ACTIONS)
+        if saved_actions != ACTOR_OUTPUT_SIZE:
+            raise ValueError(
+                f"{path} outputs {saved_actions} actions, but the engine now "
+                f"has {ACTOR_OUTPUT_SIZE}; start a new run"
             )
 
         if "critic" in checkpoint:

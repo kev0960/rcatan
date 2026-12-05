@@ -41,6 +41,7 @@ export type Phase =
   | "discard"
   | "move_robber"
   | "steal_resource"
+  | "before_roll"
   | "continue_action"
   | "game_ended";
 
@@ -85,7 +86,8 @@ export interface HistoryEntry {
   seq: number;
   seat: number;
   action: DecodedAction;
-  // Present on synthetic "Rolled N" entries (dice are rolled automatically).
+  // Present on "Rolled N" entries: rolls the engine made on its own, and
+  // explicit roll_dice actions.
   dice?: number;
 }
 

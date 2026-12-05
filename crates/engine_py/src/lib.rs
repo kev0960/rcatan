@@ -20,7 +20,7 @@ use rcatan::TILE_TO_NODE;
 use rcatan::TileType;
 use rcatan::port_at_node;
 
-// Action space layout (300 total):
+// Action space layout (301 total):
 //   [  0,  72)  BuildRoad(road_id)
 //   [ 72, 126)  BuildStructure(Settlement, node_id)
 //   [126, 180)  BuildStructure(City, node_id)
@@ -36,7 +36,9 @@ use rcatan::port_at_node;
 //   [285, 290)  UseDevCard(dev_card)               (DevCard::ALL order)
 //   [290, 295)  YearOfPlentyGetResource(resource)
 //   [295, 300)  MonopolyGetResource(resource)
-const NUM_ACTIONS: usize = 300;
+//   300         RollDice (added 2026-12-04, at the end so that every older
+//               index keeps its meaning)
+const NUM_ACTIONS: usize = 301;
 
 fn dev_card_index(d: DevCard) -> usize {
     d as usize - 5
@@ -63,6 +65,7 @@ fn action_to_index(action: &Action) -> usize {
         Action::UseDevCard(d) => 285 + dev_card_index(*d),
         Action::YearOfPlentyGetResource(r) => 290 + *r as usize,
         Action::MonopolyGetResource(r) => 295 + *r as usize,
+        Action::RollDice => 300,
     }
 }
 
@@ -93,11 +96,12 @@ fn index_to_action(index: usize) -> Action {
         285..290 => Action::UseDevCard(DevCard::from_array_index(index - 285)),
         290..295 => Action::YearOfPlentyGetResource(Resource::ALL[index - 290]),
         295..300 => Action::MonopolyGetResource(Resource::ALL[index - 295]),
+        300 => Action::RollDice,
         _ => panic!("invalid action index: {index}"),
     }
 }
 
-// State vector layout (2031 floats), encoded from the current player's perspective.
+// State vector layout (2033 floats), encoded from the current player's perspective.
 // "Rotated player index" = (player_id - current_player + 4) % 4, so index 0 is
 // always the current player, index 1 is the next player to act, etc.
 //
@@ -123,7 +127,8 @@ fn index_to_action(index: usize) -> Action {
 //                so it shows what the player is paid in on each roll.
 //   [1970, 1976) Ports the current player owns: multi-hot, same port order.
 //   [1976, 1982) Phase: one-hot over initial settlement, initial road,
-//                discard, move robber, steal, normal turn
+//                discard, move robber, steal, normal turn (the seventh
+//                phase, before the roll, is at 2031)
 //   [1982, 1985) Dev card being resolved: one-hot over road building, year of
 //                plenty, monopoly (all zero if none)
 //   1985         Cards the current player still has to discard / 10, clipped
@@ -147,7 +152,14 @@ fn index_to_action(index: usize) -> Action {
 //                from public information only (see bayesian_estimate.rs).
 //                Added 2026-11-07: checkpoints trained on the 2016-float
 //                state read only the first 2016 floats.
-const STATE_VEC_LEN: usize = 2031;
+//   2031         1 in the BeforeRoll phase: the turn has started, the dice
+//                haven't been rolled, and the player may play a dev card
+//                first. The rest of the phase one-hot is zero then.
+//   2032         1 while the current turn hasn't rolled yet: BeforeRoll, or a
+//                dev card played in it (and its robber move) still resolving
+//   Added 2026-12-04, at the end so that checkpoints trained on the
+//   2031-float state can read only the first 2031 floats.
+const STATE_VEC_LEN: usize = 2033;
 
 // Pips for dice numbers 2..=12: the number of two-dice combinations that roll
 // each number.
@@ -273,7 +285,8 @@ fn state_to_vec(state: State) -> Vec<f32> {
         Phase::MoveRobber => Some(3),
         Phase::StealResource => Some(4),
         Phase::ContinueAction => Some(5),
-        Phase::GameEnded => None,
+        // Encoded at the end of the state (2031); see the layout.
+        Phase::BeforeRoll | Phase::GameEnded => None,
     };
     let start = v.len();
     v.extend([0.0f32; 6]);
@@ -357,6 +370,15 @@ fn state_to_vec(state: State) -> Vec<f32> {
             v.push((count / 10.0).min(1.0));
         }
     }
+
+    // Before the roll: the BeforeRoll phase, then whether the dice are
+    // still to be rolled this turn.
+    v.push(if state.phase == Phase::BeforeRoll {
+        1.0
+    } else {
+        0.0
+    });
+    v.push(if state.awaiting_roll { 1.0 } else { 0.0 });
 
     debug_assert_eq!(v.len(), STATE_VEC_LEN);
     v
@@ -625,6 +647,7 @@ fn full_state_to_dict<'py>(
             }
             Phase::MoveRobber => ("move_robber", None),
             Phase::StealResource => ("steal_resource", None),
+            Phase::BeforeRoll => ("before_roll", None),
             Phase::ContinueAction => ("continue_action", None),
             Phase::GameEnded => ("game_ended", None),
         };
