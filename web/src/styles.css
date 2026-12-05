@@ -402,3 +402,269 @@ header h1 { margin: 0; font-size: 22px; }
 .winner-title { font-size: 18px; font-weight: 700; color: #222; }
 .winner-sub { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #4a5568; }
 .winner-sub .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+
+/* ---------- playback animations ---------- */
+/* Durations divide by the replay speed (--fx-speed, set on .layout); each
+   stays under 0.8s at 1x. */
+.board-stage { position: relative; align-self: flex-start; }
+.board-svg { display: block; }
+
+.playback-controls { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; }
+.playback-controls button {
+  padding: 2px 8px;
+  border: 1px solid #cfd6e0;
+  background: #fff;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.playback-controls button:hover { background: #eef2f7; }
+.playback-controls .speed { display: inline-flex; }
+.playback-controls .speed button { border-radius: 0; margin-left: -1px; }
+.playback-controls .speed button:first-child { border-radius: 4px 0 0 4px; }
+.playback-controls .speed button:last-child { border-radius: 0 4px 4px 0; }
+.playback-controls .speed button.active { background: #24456e; border-color: #24456e; color: #fff; }
+
+.status .dice { animation: dice-chip-pop calc(400ms / var(--fx-speed, 1)) ease-out; }
+@keyframes dice-chip-pop {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+
+/* Road: drawn from one end to the other. */
+.fx-road {
+  stroke-dasharray: var(--len) var(--len);
+  animation: road-draw calc(500ms / var(--fx-speed, 1)) cubic-bezier(.4,0,.2,1) both;
+}
+@keyframes road-draw {
+  from { stroke-dashoffset: var(--len); }
+  to { stroke-dashoffset: 0; }
+}
+
+/* Settlement: dropped onto the corner with a bounce. */
+.fx-settlement, .fx-city, .fx-robber {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+.fx-settlement { animation: piece-drop calc(550ms / var(--fx-speed, 1)) cubic-bezier(.3,1.5,.5,1) both; }
+@keyframes piece-drop {
+  0% { transform: translateY(-28px) scale(1.3); opacity: 0; }
+  50% { opacity: 1; }
+  100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+
+/* City: grows out of the settlement with a flash. */
+.fx-city {
+  transform-origin: 50% 50%;
+  animation: city-grow calc(650ms / var(--fx-speed, 1)) cubic-bezier(.3,1.6,.5,1) both;
+}
+@keyframes city-grow {
+  0% { transform: scale(0.5) rotate(-12deg); filter: brightness(2); }
+  60% { transform: scale(1.25) rotate(4deg); filter: brightness(1.4); }
+  100% { transform: scale(1) rotate(0); filter: brightness(1); }
+}
+
+/* Robber: drops from above and thuds. */
+.fx-robber { animation: robber-drop calc(500ms / var(--fx-speed, 1)) cubic-bezier(.5,0,.6,1.6) both; }
+@keyframes robber-drop {
+  0% { transform: translateY(-60px); opacity: 0; }
+  40% { opacity: 1; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+
+.fx-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ripple calc(700ms / var(--fx-speed, 1)) ease-out both;
+}
+@keyframes ripple {
+  from { transform: scale(0.4); opacity: 0.9; }
+  to { transform: scale(3); opacity: 0; }
+}
+
+/* Opponent card counts pop when they change. */
+.card-count { display: inline-block; animation: count-pop 300ms ease-out; }
+@keyframes count-pop {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.2); color: #b7791f; }
+  100% { transform: scale(1); }
+}
+
+/* Dice in the middle of the board. */
+.dice-overlay {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 22px 12px;
+  background: rgba(15, 30, 48, 0.78);
+  border: 2px solid var(--seat);
+  border-radius: 14px;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.35);
+  pointer-events: none;
+  animation: overlay-in calc(200ms / var(--fx-speed, 1)) ease-out both;
+}
+@keyframes overlay-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.8); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+.dice-pair { display: flex; gap: 14px; }
+.die {
+  width: 46px;
+  height: 46px;
+  background: #fdfbf5;
+  border-radius: 9px;
+  box-shadow: inset 0 -3px 0 rgba(0,0,0,0.15), 0 3px 6px rgba(0,0,0,0.3);
+  display: grid;
+  grid-template: repeat(3, 1fr) / repeat(3, 1fr);
+  padding: 6px;
+}
+.die span { display: block; }
+.die .pip { width: 9px; height: 9px; border-radius: 50%; background: #222; place-self: center; }
+.die-a { animation: tumble-a calc(600ms / var(--fx-speed, 1)) cubic-bezier(.2,.6,.4,1) both; }
+.die-b { animation: tumble-b calc(600ms / var(--fx-speed, 1)) cubic-bezier(.2,.6,.4,1) both; }
+@keyframes tumble-a {
+  0% { transform: translate(-60px, -40px) rotate(-200deg); }
+  70% { transform: translate(4px, 3px) rotate(15deg); }
+  100% { transform: none; }
+}
+@keyframes tumble-b {
+  0% { transform: translate(60px, -50px) rotate(240deg); }
+  70% { transform: translate(-3px, 4px) rotate(-12deg); }
+  100% { transform: none; }
+}
+.dice-overlay.landed .die { animation: die-land 180ms ease-out; }
+@keyframes die-land {
+  0% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+.dice-overlay.seven .die { background: #ffe3e0; }
+.dice-caption {
+  color: #fff;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dice-caption strong { font-size: 18px; }
+.dice-overlay.seven .dice-caption strong { color: #ff8a80; }
+.dice-caption .dot, .fx-toast .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+
+/* Announcements across the top of the board. */
+.fx-toast {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: rgba(255,255,255,0.95);
+  border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.25);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: toast-in 250ms cubic-bezier(.3,1.4,.5,1) both;
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translate(-50%, -14px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* Flying cards (fx/flights.ts). */
+.fx-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1000;
+  overflow: hidden;
+}
+.fx-card {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 22px;
+  height: 30px;
+  border-radius: 4px;
+  border: 2px solid #fff;
+  box-shadow: 0 3px 8px rgba(0,0,0,0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #fff;
+  font-weight: 700;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-road, .fx-settlement, .fx-city, .fx-robber, .fx-ripple,
+  .die-a, .die-b, .dice-overlay, .fx-toast { animation: none; }
+}
+
+/* ---------- bank ---------- */
+.bank {
+  background: #fff;
+  border: 1px solid #e0e3e8;
+  border-radius: 4px;
+  padding: 10px;
+}
+.bank-stacks { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.bank-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  border-radius: 6px;
+  padding: 4px 0 2px;
+}
+.bank-card {
+  position: relative;
+  width: 30px;
+  height: 40px;
+  border-radius: 5px;
+  border: 2px solid #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #fff;
+  font-weight: 700;
+  /* A small stack: two cards peeking out behind the top one. */
+  box-shadow:
+    2px 2px 0 -1px #fff, 2px 2px 0 0 rgba(0,0,0,0.18),
+    4px 4px 0 -1px #fff, 4px 4px 0 0 rgba(0,0,0,0.18),
+    0 1px 3px rgba(0,0,0,0.25);
+}
+.bank-card-brick { background: #c0392b; }
+.bank-card-lumber { background: #1e8449; }
+.bank-card-ore { background: #7f8c8d; }
+.bank-card-grain { background: #f4c542; }
+.bank-card-wool { background: #a9dfbf; }
+.bank-card-dev { background: #6c3fb5; }
+.bank-count {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #222;
+  animation: count-pop 300ms ease-out;
+}
+.bank-stack.low .bank-count { color: #b7791f; }
+.bank-stack.empty .bank-card { opacity: 0.3; box-shadow: none; }
+.bank-stack.empty .bank-count { color: #b03030; }
+
+/* Tiles that just paid out on a roll. */
+.fx-produce { animation: tile-glow calc(750ms / var(--fx-speed, 1)) ease-out; }
+@keyframes tile-glow {
+  0%, 100% { filter: brightness(1); stroke: #163b5a; }
+  30% { filter: brightness(1.45) drop-shadow(0 0 6px #fff6b0); stroke: #fff6b0; }
+}

@@ -576,6 +576,8 @@ impl PyEngine {
     ///     "structures": list of {node_id, building, player},
     ///     "players": list of {id, vp, public_vp, knights_played, road_length,
     ///                         dev_cards, cards: {brick, lumber, ore, grain, wool}},
+    ///     "bank": {brick, lumber, ore, grain, wool},
+    ///     "dev_cards_left": int,
     ///   }
     fn full_state<'py>(
         &self,
@@ -744,6 +746,13 @@ fn full_state_to_dict<'py>(
         players.push(p);
     }
     d.set_item("players", players)?;
+
+    let bank = PyDict::new(py);
+    for r in Resource::ALL {
+        bank.set_item(resource_name(r), fs.bank[r as usize])?;
+    }
+    d.set_item("bank", bank)?;
+    d.set_item("dev_cards_left", fs.dev_cards_left)?;
 
     Ok(d)
 }

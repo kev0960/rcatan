@@ -290,6 +290,8 @@ impl Game {
             largest_army: s.largest_army,
             road_lengths: s.road_lengths,
             dev_card_counts,
+            bank: s.bank,
+            dev_cards_left: self.dev_cards.iter().sum(),
             last_dice_roll: self.last_dice_roll,
             phase: self.phase(),
             winner: self.is_game_ended(),

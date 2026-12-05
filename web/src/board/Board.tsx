@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useMemo, type CSSProperties, type Ref } from "react";
+import type { BoardFx } from "../fx/playback";
 import type { DecodedAction, FullState } from "../types";
 import {
   BOARD_HEIGHT,
@@ -18,6 +19,9 @@ interface Props {
   topAiMoves: DecodedAction[];
   isHumanTurn: boolean;
   onAction: (index: number) => void;
+  svgRef?: Ref<SVGSVGElement>;
+  /** The piece the step on screen just placed, to animate. */
+  fx?: BoardFx;
 }
 
 interface ClickableSets {
@@ -89,6 +93,8 @@ export function Board({
   topAiMoves,
   isHumanTurn,
   onAction,
+  svgRef,
+  fx,
 }: Props) {
   const tiles = useMemo(() => tilePositions(), []);
   const nodes = useMemo(() => nodePositions(), []);
@@ -122,8 +128,22 @@ export function Board({
     return m;
   }, [state.structures]);
 
+  // A ripple in the mover's colour under whatever was just placed.
+  let ripple: { x: number; y: number } | null = null;
+  if (fx?.newRoad !== undefined) {
+    const r = roads[fx.newRoad];
+    ripple = { x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 };
+  } else if (fx?.newNode !== undefined) {
+    ripple = nodes[fx.newNode];
+  } else if (fx?.robberTile !== undefined) {
+    const t = tiles[fx.robberTile];
+    ripple = { x: t.cx, y: t.cy };
+  }
+
   return (
     <svg
+      ref={svgRef}
+      className="board-svg"
       width={BOARD_WIDTH}
       height={BOARD_HEIGHT}
       viewBox={`0 0 ${BOARD_WIDTH} ${BOARD_HEIGHT}`}
@@ -135,12 +155,15 @@ export function Board({
         const fill = RESOURCE_COLORS[tileData?.resource ?? "desert"];
         const robberSuggestionRank = suggestions.tiles.get(t.tileId);
         const isClickableTile = clickable.tiles.has(t.tileId);
+        const producing = fx?.producing?.includes(t.tileId);
         const onClick = isClickableTile
           ? () => onAction(clickable.tiles.get(t.tileId)!)
           : undefined;
         return (
           <g key={`tile-${t.tileId}`}>
             <polygon
+              key={producing ? `tile-${t.tileId}-${fx!.key}` : "tile"}
+              className={producing ? "fx-produce" : undefined}
               points={t.polygon}
               fill={fill}
               stroke={
@@ -157,7 +180,8 @@ export function Board({
               onClick={onClick}
             />
             {tileData && tileData.resource !== "desert" && (
-              <>
+              // Click-through, so the whole hex picks the robber's tile.
+              <g pointerEvents="none">
                 <circle
                   cx={t.cx}
                   cy={t.cy}
@@ -180,10 +204,13 @@ export function Board({
                 >
                   {tileData.dice}
                 </text>
-              </>
+              </g>
             )}
             {tileData?.has_robber && (
               <circle
+                key={fx?.robberTile === t.tileId ? `robber-${fx.key}` : "robber"}
+                pointerEvents="none"
+                className={fx?.robberTile === t.tileId ? "fx-robber" : undefined}
                 cx={t.cx}
                 cy={t.cy - HEX_RADIUS * 0.55}
                 r={HEX_RADIUS * 0.18}
@@ -263,9 +290,11 @@ export function Board({
             : clickIdx !== undefined || suggestionRank !== undefined
               ? 6
               : 3;
+        const isNew = fx?.newRoad === r.roadId && owner !== undefined;
         return (
           <line
-            key={`road-${r.roadId}`}
+            key={isNew ? `road-${r.roadId}-${fx!.key}` : `road-${r.roadId}`}
+            className={isNew ? "fx-road" : undefined}
             x1={r.x1}
             y1={r.y1}
             x2={r.x2}
@@ -278,9 +307,12 @@ export function Board({
                 ? SUGGESTION_OPACITY[suggestionRank]
                 : 1
             }
-            style={{
-              cursor: clickIdx !== undefined ? "pointer" : "default",
-            }}
+            style={
+              {
+                cursor: clickIdx !== undefined ? "pointer" : "default",
+                "--len": Math.hypot(r.x2 - r.x1, r.y2 - r.y1),
+              } as CSSProperties
+            }
             onClick={
               clickIdx !== undefined ? () => onAction(clickIdx) : undefined
             }
@@ -311,10 +343,20 @@ export function Board({
           const strokeWidth = upgradable || citySuggest !== undefined ? 3 : 1.5;
           const cursor = upgradable ? "pointer" : "default";
           const onClick = upgradable ? () => onAction(cityClick!) : undefined;
+          const isNew = fx?.newNode === n.nodeId;
+          const nodeKey = isNew
+            ? `node-${n.nodeId}-${fx!.key}`
+            : `node-${n.nodeId}-${struct.building}`;
+          const fxClass = isNew
+            ? struct.building === "city"
+              ? "fx-city"
+              : "fx-settlement"
+            : undefined;
           if (struct.building === "settlement") {
             return (
               <polygon
-                key={`node-${n.nodeId}`}
+                key={nodeKey}
+                className={fxClass}
                 points={`${n.x},${n.y - 11} ${n.x + 9},${n.y - 2} ${n.x + 9},${n.y + 9} ${n.x - 9},${n.y + 9} ${n.x - 9},${n.y - 2}`}
                 fill={color}
                 stroke={stroke}
@@ -326,7 +368,8 @@ export function Board({
           }
           return (
             <rect
-              key={`node-${n.nodeId}`}
+              key={nodeKey}
+              className={fxClass}
               x={n.x - 11}
               y={n.y - 11}
               width={22}
@@ -380,6 +423,20 @@ export function Board({
           />
         );
       })}
+
+      {ripple && (
+        <circle
+          key={`ripple-${fx!.key}`}
+          className="fx-ripple"
+          cx={ripple.x}
+          cy={ripple.y}
+          r={14}
+          fill="none"
+          stroke={fx!.seat !== undefined ? PLAYER_COLORS[fx!.seat] : "#fff"}
+          strokeWidth={4}
+          pointerEvents="none"
+        />
+      )}
 
       {/* Node id labels (debug annotation, matches engine game_viewer.rs) */}
       {nodes.map((n) => (

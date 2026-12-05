@@ -57,6 +57,10 @@ export interface FullState {
   roads: RoadOnBoard[];
   structures: StructureOnBoard[];
   players: PlayerInfo[];
+  // Resource cards left in the bank, and dev cards left in the deck.
+  // Missing from servers built before the engine exported them.
+  bank?: Record<"brick" | "lumber" | "ore" | "grain" | "wool", number>;
+  dev_cards_left?: number;
 }
 
 export interface DecodedAction {
@@ -91,6 +95,12 @@ export interface HistoryEntry {
   dice?: number;
 }
 
+/** A board snapshot: the state once history reached `seq_end` entries. */
+export interface Frame {
+  seq_end: number;
+  state: FullState;
+}
+
 export interface GameView {
   game_id: string;
   human_seat: number;
@@ -102,4 +112,7 @@ export interface GameView {
   top_ai_moves: DecodedAction[];
   last_ai_actions: AIActionLog[];
   history?: HistoryEntry[];
+  // The last request's steps, for replay: frames[0] is the board before its
+  // first step, each later frame the board after one step.
+  frames?: Frame[];
 }

@@ -40,6 +40,11 @@ class GameSession:
     # Snapshot of the finished game. The engine resets to a fresh game as soon
     # as one ends, so the live `full_state` no longer shows this game.
     final_state: dict[str, Any] | None = None
+    # Board snapshots for the client to replay the steps of the last request
+    # one at a time: frames[0] is the state before the first step, and each
+    # later frame is the state after a step, with `seq_end` the history
+    # length at that point (the step's entries end there).
+    frames: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def new(
@@ -55,6 +60,7 @@ class GameSession:
             engine=engine,
             bot=bot,
         )
+        session.frames = [session._frame()]
         session._advance_until_human_or_end()
         return session
 
@@ -79,7 +85,6 @@ class GameSession:
             entry, ended = self._step(action_index)
             self.last_ai_actions.append(entry)
             if ended:
-                self._finalize()
                 return
 
     def _step(self, action_index: int) -> tuple[dict[str, Any], bool]:
@@ -97,13 +102,32 @@ class GameSession:
             "action": decoded,
         }
         self.history.append(entry)
+        result = self._log_roll(
+            entry, decoded, seat, was_setup, dice_before, bool(ended[0])
+        )
+        # Finalize before the frame so the game's last frame shows its final
+        # board, not the fresh game the engine has already reset to.
+        if ended[0]:
+            self._finalize()
+        self.frames.append(self._frame())
+        return result
+
+    def _log_roll(
+        self,
+        entry: dict[str, Any],
+        decoded: dict[str, Any],
+        seat: int,
+        was_setup: bool,
+        dice_before: int | None,
+        ended: bool,
+    ) -> tuple[dict[str, Any], bool]:
         # An explicit roll (when a dev card could have been played first)
         # becomes the roll entry itself. Otherwise the engine rolls on its
         # own: for the next player when a turn ends, for the first player
         # once setup finishes, and once a dev card played before the roll has
         # resolved. Log those rolls as their own entry. Skip on game end: the
         # engine auto-resets, so its state no longer reflects this game.
-        if not ended[0]:
+        if not ended:
             fs = self.engine.full_state(0)
             dice = fs.get("last_dice_roll")
             if decoded["kind"] == "roll_dice":
@@ -142,7 +166,7 @@ class GameSession:
                         "dice": dice,
                     }
                 )
-        return entry, bool(ended[0])
+        return entry, ended
 
     def _in_setup(self, fs: dict[str, Any] | None = None) -> bool:
         fs = fs if fs is not None else self.engine.full_state(0)
@@ -163,9 +187,9 @@ class GameSession:
         _, mask = self._state_and_mask()
         if not mask[action_index]:
             raise ValueError(f"action {action_index} is not legal in current state")
+        self.frames = [self._frame()]
         _, ended = self._step(action_index)
         if ended:
-            self._finalize()
             return
         self._advance_until_human_or_end()
 
@@ -176,8 +200,7 @@ class GameSession:
             return p
         return {**p, "vp": p["public_vp"]}
 
-    def view(self) -> dict[str, Any]:
-        """Snapshot the session for the client."""
+    def _masked_state(self) -> dict[str, Any]:
         if self.finished and self.final_state is not None:
             full_state = dict(self.final_state)
         else:
@@ -185,6 +208,14 @@ class GameSession:
         full_state["players"] = [
             self._mask_player(p) for p in full_state["players"]
         ]
+        return full_state
+
+    def _frame(self) -> dict[str, Any]:
+        return {"seq_end": len(self.history), "state": self._masked_state()}
+
+    def view(self) -> dict[str, Any]:
+        """Snapshot the session for the client."""
+        full_state = self._masked_state()
         is_human_turn = (not self.finished) and self._current_player() == self.human_seat
         legal_actions: list[dict[str, Any]] = []
         top_ai_moves: list[dict[str, Any]] = []
@@ -208,4 +239,5 @@ class GameSession:
             "top_ai_moves": top_ai_moves,
             "last_ai_actions": self.last_ai_actions,
             "history": self.history,
+            "frames": self.frames,
         }

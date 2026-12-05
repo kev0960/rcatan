@@ -90,3 +90,44 @@ def test_bot_explicit_rolls_look_like_automatic_ones():
             assert {k: action[k] for k in automatic} == automatic, entry
             assert action["label"] == f"Rolled {entry['dice']}"
     assert bot_explicit_rolls > 0
+
+
+def test_frames_replay_each_step():
+    """Each request's frames start at the state before its first step and
+    hold one snapshot per step, whose seq_end splits the new history."""
+    seed = 3
+    rng = np.random.default_rng(seed)
+    session = GameSession.new(RandomBot(seed), human_seat=0, seed=seed)
+    assert session.frames[0]["seq_end"] == 0
+    assert session.frames[0]["state"]["roads"] == []
+    while not session.finished:
+        _, mask = session._state_and_mask()
+        before = len(session.history)
+        session.apply_human_action(int(rng.choice(np.flatnonzero(mask))))
+        frames = session.view()["frames"]
+        assert frames[0]["seq_end"] == before
+        ends = [f["seq_end"] for f in frames]
+        assert ends == sorted(ends) and ends[-1] == len(session.history)
+        # One frame per step, and every step logs at least one entry.
+        assert all(b > a for a, b in zip(ends, ends[1:]))
+    # The last frame shows the finished game, not the engine's reset board.
+    assert frames[-1]["state"]["winner"] is not None
+    assert frames[-1]["state"] == session.view()["state"]
+
+
+def test_bank_and_hands_hold_every_card():
+    """The bank sent to the client plus every hand is the full 19 of each
+    resource, and the dev deck only shrinks."""
+    seed = 4
+    rng = np.random.default_rng(seed)
+    session = GameSession.new(RandomBot(seed), human_seat=0, seed=seed)
+    deck = 25
+    while not session.finished:
+        state = session.view()["state"]
+        for r, left in state["bank"].items():
+            assert left + sum(p["cards"][r] for p in state["players"]) == 19
+        assert state["dev_cards_left"] <= deck
+        deck = state["dev_cards_left"]
+        _, mask = session._state_and_mask()
+        session.apply_human_action(int(rng.choice(np.flatnonzero(mask))))
+    assert deck < 25

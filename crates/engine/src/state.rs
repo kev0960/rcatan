@@ -84,6 +84,11 @@ pub struct FullState {
     pub road_lengths: [u8; 4],
     // Dev cards held per player (playable + bought this turn).
     pub dev_card_counts: [u8; 4],
+    // Resource cards left in the bank, indexed like `Resource::ALL`.
+    pub bank: [u8; 5],
+    // Dev cards left in the deck (the total only: which kinds remain is
+    // hidden information).
+    pub dev_cards_left: u8,
     pub last_dice_roll: Option<u8>,
     pub phase: Phase,
     pub winner: Option<PlayerId>,
