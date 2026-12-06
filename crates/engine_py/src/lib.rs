@@ -384,10 +384,78 @@ fn state_to_vec(state: State) -> Vec<f32> {
     v
 }
 
+// Privileged features for the critic only: hidden information the actor must
+// not see, so it can't be in `state_to_vec`. Training-time critics may use it
+// (asymmetric actor-critic); the policy never does. Per other player, rotated
+// so index 0 is the next player after current (the same order as the state's
+// opponent features), 11 floats each:
+//   [0, 5)   true resource counts / 10, clipped at 1, in Resource::ALL order
+//            (compare the state's estimates at [2016, 2031))
+//   [5, 10)  dev cards held, playable plus bought this turn, / 5, clipped, in
+//            DevCard::ALL order (knight, VP, road building, year of plenty,
+//            monopoly)
+//   10       full VPs / 10, including hidden VP cards
+const PRIVILEGED_VEC_LEN: usize = 33;
+
+fn privileged_to_vec(state: &State) -> Vec<f32> {
+    let current_idx = u8::from(state.current_player) as usize;
+    let mut v = Vec::with_capacity(PRIVILEGED_VEC_LEN);
+    for offset in 1..4 {
+        let p_idx = (current_idx + offset) % 4;
+        for &count in &state.player_cards[p_idx] {
+            v.push((count as f32 / 10.0).min(1.0));
+        }
+        for card in 0..5 {
+            let held =
+                state.dev_cards[p_idx][card] + state.dev_cards_bought[p_idx][card];
+            v.push((held as f32 / 5.0).min(1.0));
+        }
+        v.push(state.vps[p_idx] as f32 / 10.0);
+    }
+    debug_assert_eq!(v.len(), PRIVILEGED_VEC_LEN);
+    v
+}
+
+fn to_array2<T>(rows: usize, cols: usize, flat: Vec<T>) -> PyResult<Array2<T>> {
+    Array2::from_shape_vec((rows, cols), flat)
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+}
+
 #[pyclass(name = "Engine")]
 struct PyEngine {
     inner: Engine,
     batch_size: usize,
+}
+
+impl PyEngine {
+    /// Each game's state vector and current player, and with `privileged`
+    /// the critic's privileged features (empty otherwise). Builds each
+    /// game's `State` once.
+    fn collect_state(
+        &self,
+        privileged: bool,
+    ) -> PyResult<(Array2<f32>, Vec<u32>, Array2<f32>)> {
+        let mut players = Vec::with_capacity(self.batch_size);
+        let mut states = Vec::with_capacity(self.batch_size * STATE_VEC_LEN);
+        let mut extra = Vec::with_capacity(if privileged {
+            self.batch_size * PRIVILEGED_VEC_LEN
+        } else {
+            0
+        });
+        for state in self.inner.state() {
+            players.push(u8::from(state.current_player) as u32);
+            if privileged {
+                extra.extend(privileged_to_vec(&state));
+            }
+            states.extend(state_to_vec(state));
+        }
+        let extra_cols = if privileged { PRIVILEGED_VEC_LEN } else { 0 };
+        Ok((
+            to_array2(self.batch_size, STATE_VEC_LEN, states)?,
+            players,
+            to_array2(self.batch_size, extra_cols, extra)?,
+        ))
+    }
 }
 
 #[pymethods]
@@ -442,34 +510,34 @@ impl PyEngine {
         ports.into_pyarray(py)
     }
 
+    #[classattr]
+    const PRIVILEGED_LEN: usize = PRIVILEGED_VEC_LEN;
+
     fn state<'py>(
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u32>>)> {
-        let current_players: Vec<u32> = self
-            .inner
-            .state()
-            .iter()
-            .map(|s| u8::from(s.current_player) as u32)
-            .collect();
+        let (states, players, _) = self.collect_state(false)?;
+        Ok((states.into_pyarray(py), players.into_pyarray(py)))
+    }
 
-        let states: Vec<f32> = self
-            .inner
-            .state()
-            .into_iter()
-            .map(state_to_vec)
-            .flatten()
-            .collect();
-
-        let states_array =
-            Array2::from_shape_vec((self.batch_size, STATE_VEC_LEN), states)
-                .map_err(|err| {
-                    pyo3::exceptions::PyValueError::new_err(err.to_string())
-                })?;
-
+    /// `state()` plus the critic's privileged features, as ndarray
+    /// (batch_size, PRIVILEGED_LEN) f32: hidden information (opponents' true
+    /// hands, dev cards and VPs) that only a training critic may see. See
+    /// `privileged_to_vec` for the layout.
+    fn state_with_privileged<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Bound<'py, PyArray2<f32>>,
+        Bound<'py, PyArray1<u32>>,
+        Bound<'py, PyArray2<f32>>,
+    )> {
+        let (states, players, privileged) = self.collect_state(true)?;
         Ok((
-            states_array.into_pyarray(py),
-            current_players.into_pyarray(py),
+            states.into_pyarray(py),
+            players.into_pyarray(py),
+            privileged.into_pyarray(py),
         ))
     }
 

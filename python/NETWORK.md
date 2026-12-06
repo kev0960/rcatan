@@ -132,7 +132,144 @@ actor head scores roads from their two end nodes, settlements and cities from
 their node, and the other actions from a summary of the board. The actor and
 critic are separate networks.
 
-### 20261108-091805: VP reward fade-out, extended to 900 iterations (current best)
+### 20261205-222940: actor weight decay (current best: iteration 900)
+
+- **Tests:** whether decoupled weight decay on the actor stops the weight
+  growth seen in every run (41.7 to 53.6 in 234940), keeps entropy up and
+  plays better.
+- **Changes from 102239:**
+  - `--actor-weight-decay 0.01`: after each actor optimizer step, the
+    actor's weight matrices (not biases or LayerNorm gains) are multiplied
+    by `1 - lr * 0.01`, outside Adam (AdamW-style).
+  - Baseline: 102239's final actor, played 2 vs 2.
+  - Everything else the same as 102239 for iterations 1-900: privileged
+    critic, 128 games, 2 actor passes and 1 critic pass, linear decay from
+    1e-4 to 3e-5, VP fade 150:450.
+  - Resumed at 900 for 300 more iterations at 3e-5. The resume didn't keep
+    the run's settings: it used the defaults of 64 games, 4 actor passes
+    and 2 critic passes. The validation opponents also moved, from
+    iterations 450/675 to 600/900, so `vs_50` and `vs_75` don't compare
+    across iteration 900.
+  - Run from `348b0b6` with the privileged-critic and weight-decay changes
+    not yet committed.
+- **Result (1-900):**
+  - The weight norm stopped growing: 37.0 at the start, about 43.4 from
+    iteration 500 on (102239 kept growing). The encoder's weight matrices
+    stayed at about 28, against 30 to 38 without decay.
+  - Entropy stayed higher in every block: 0.297 vs 0.268 over 801-900.
+  - The actor gradient norm and the share of steps clipped went up, not
+    down: 1.42 vs 1.21 and 2.8% vs 0.69% over 801-900. With the same
+    positions and advantages, the encoder's gradient was 0.774 with decay
+    and 0.656 without, at smaller weights. So weight growth was not what
+    raised the gradient in 234940. Likely cause: the encoder's layers feed
+    LayerNorms, which are scale-invariant, so their gradients scale with
+    1/‖W‖ and decay raises them. Not verified. KL stayed normal (max
+    0.0078).
+  - `ev_mc` 0.260 vs 0.263, the same.
+  - vs baseline (2 vs 2), by 100-iteration block from 601: 49.7%, 52.9%,
+    53.8%. Steps to beat random bots 153.6 vs 157.4.
+  - About 19 s per iteration.
+- **Head-to-head at 900 vs 102239** (2 vs 2, 1000 games each on the
+  validation boards and seeds 777, 1234, 4321): 51.2%, 55.1%, 52.1%,
+  53.2%, so 52.9% ± 0.8% over 4000 games. VP margin +0.08 ± 0.04 per game.
+- **Result (resume, 901-1200):**
+  - vs baseline by block: 53.2%, 50.7%, 52.5%, no gain. vs iteration 900
+    (now the `vs_75` opponent, parity 25%): 27.3%, 26.2%, 23.9%.
+  - With 4 passes, KL rose from 0.0032 to 0.0050 and the share of steps
+    clipped from 2.8% to 17% (1101-1200). `ev_mc` fell from 0.260 to 0.237
+    with half the games per buffer. Entropy level at about 0.29.
+- **Head-to-head at 1200** (2 vs 2, 1000 games each on the same four board
+  sets):
+  - vs iteration 900: 49.4%, 48.2%, 46.5%, 51.2%, so 48.8% ± 0.8%. VP
+    margin -0.07 ± 0.04.
+  - vs 102239: 51.5%, 51.8%, 49.6%, 50.6%, so 50.9% ± 0.8%, against 52.9%
+    for iteration 900. VP margin -0.01 ± 0.04.
+- **Verdict:** the first measurable gain in this series: about +3 points
+  against 102239. Keep `--actor-weight-decay 0.01` for the next run.
+  The resume gained nothing and probably lost a little, so the best
+  checkpoint is `actor_iter_900.pt`, not `actor_latest.pt` (iteration
+  1200). Resuming at the minimum learning rate didn't help, though the
+  change to 64 games and 4/2 passes is mixed into that result.
+
+### 20261205-102239: privileged critic (asymmetric actor-critic)
+
+- **Tests:** whether the critic predicts outcomes better, and the policy
+  plays better, when the critic also sees hidden information the actor
+  can't: each opponent's true resource counts, dev cards by type (VP cards
+  included) and full VPs.
+- **Changes from 234940:**
+  - `--critic-privileged` (now the default): the critic reads the state plus
+    33 floats from `Engine.state_with_privileged`. It keeps the card
+    estimates too, since a critic of the hidden state alone can bias the
+    policy gradient (Baisero & Amato, 2022). The actor is unchanged.
+  - Baseline: 234940's final actor, played 2 vs 2.
+  - Everything else the same: `entity-robber`, 128 games, 2 actor passes and
+    1 critic pass, linear decay from 1e-4 to 3e-5 over 900 iterations, VP
+    fade 150:450.
+  - Run from `348b0b6` with the privileged-critic changes not yet committed.
+- **Result:**
+  - `ev_mc` was the same as 234940's until about iteration 200, then higher
+    in every 100-iteration block by 0.01-0.016 (0.263 vs 0.254 over
+    801-900). The gap didn't grow after the VP fade ended at 450.
+  - Slightly smoother updates: the actor gradient norm was a little lower
+    throughout, and the share of steps clipped ended at 0.69% vs 0.95%.
+    Entropy ended the same (0.268 vs 0.269).
+  - vs baseline (2 vs 2), by 100-iteration block from 401: 43.8%, 45.9%,
+    47.8%, 49.8%, 51.6% (801-900).
+  - Same speed as 234940: about 19 s per iteration, 4 h 45 min in all.
+- **Head-to-head vs 234940** (2 vs 2, 1000 games on the validation boards
+  and 1000 on others): 51.9% ± 1.6% and 50.4% ± 1.6%, so 51.1% ± 1.1% over
+  2000 games. VP margin +0.06 ± 0.05 per game.
+- **Verdict:** no measurable gain in play. The hidden information helps the
+  critic only a little; most of what it can't predict is dice and future
+  play. The flag stays on, since it costs nothing and the updates are
+  slightly smoother. The policy side looks like the limit now: entropy
+  falls to about 0.27 and the weights keep growing in every run.
+
+### 20261204-234940: retrain on the dev-card-before-roll rules
+
+- **Tests:** the 091805 setup on the current engine. Since 091805's commit
+  (`657d9b4`) the engine gained a bank resource limit, a fix for a win
+  during the discard phase, a legal-road fix and, in `1d4971e`, playing a
+  dev card before rolling (the `RollDice` action, index 300).
+- **Changes from 091805:**
+  - The new engine rules and the 2033-float state (the before-roll phase
+    and flag).
+  - One linear decay from 1e-4 to 3e-5 over all 900 iterations, instead of
+    600 iterations of decay plus 300 at 3e-5.
+  - Baseline: 091805's final actor, played 2 vs 2. It predates `RollDice`,
+    so `RollFirstActor` makes it always roll first.
+- **Result:**
+  - vs baseline (2 vs 2), by 100-iteration block: 18.0%, 30.4%, 36.6%,
+    39.9%, 43.3%, 45.1%, 47.3%, 50.2%, 47.9%. Flat from about iteration 700.
+    The best single evaluation (57% at 770) was noise.
+  - Learned to play dev cards before rolling, with sensible choices (200
+    self-play games): it plays a card instead of rolling at 41% of
+    before-roll decisions. A knight 55% of the times one is playable and
+    road building 64%, but never year of plenty or monopoly, which it plays
+    after the roll.
+  - Entropy fell from 0.68 to 0.27. KL went from 0.006 to 0.003 and
+    `clip_frac` from 7% to 3% as the learning rate decayed.
+  - The actor gradient norm crept up from 0.76 to 1.24 and the share of
+    steps clipped at 2.0 from 0.2% to 1%, while KL fell, so the updates
+    did not get larger. The actor's weight norm rose from 41.7 (iteration
+    90) to 53.6 (900), and the median gap between the top two logits
+    doubled (1.55 to 2.94). With the same positions and advantages, the
+    iteration-900 actor's gradient is 22% larger than iteration 90's.
+    Weight growth was first taken as the cause, but 222940 stopped the
+    growth and its gradient rose more, so the cause is still unknown.
+  - `ev_mc` about 0.25, the same as 091805. `explained_var` about 0.63.
+  - 4 h 46 min.
+- **Head-to-head vs 091805** (2 vs 2, 1000 games): 49.7% ± 1.6%, VP margin
+  -0.07 ± 0.08. The per-seat VP standard deviation (2.17) was the same at
+  iterations 300 and 900, so it measures the game's spread, not the
+  policy. VP margin was no more sensitive than win rate (z -7.9 vs -7.6 for
+  iteration 300 against 091805).
+- **Verdict:** as strong as 091805, even though 091805 never plays a dev
+  card before rolling, so the new rules gained nothing in this matchup.
+  Baseline for 102239.
+
+### 20261108-091805: VP reward fade-out, extended to 900 iterations
 
 - **Tests:** whether the bot plays better when the +0.1 per VP reward fades
   out during training, so the late policy is trained only on winning or
@@ -381,6 +518,21 @@ Slightly better than previous runs
 
 `--network ff` (`train/network_ff.py`): an MLP over the flat 2016-float
 state.
+
+### 20261204-221724: FF with the entity head label, 600 iterations
+
+- **Tests:** not recorded. Run from `1612995` with uncommitted changes, so
+  before the dev-card-before-roll rules.
+- **Setup:** `--network ff`, 128 games, 2 actor passes and 1 critic pass,
+  linear decay from 1e-4 to 3e-5 over 600 iterations, no VP fade.
+  Baseline: 20261107-101800 (FF, 600 iterations), played 2 vs 2.
+- **Result:**
+  - vs baseline (2 vs 2), by 100-iteration block: 16.0%, 34.1%, 40.4%,
+    44.7%, 49.6%, 53.0%; still rising at the end.
+  - `ev_mc` rose from 0.24 to 0.30, higher than any graph run's (about
+    0.25). Entropy ended at 0.28.
+  - 55 min.
+- **Verdict:** none yet; no head-to-head was played.
 
 ### 20261102-203517: potential-based reward shaping (PBRS)
 

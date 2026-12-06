@@ -487,6 +487,47 @@ def test_cli_resume_continues_the_run(flags, tmp_path, monkeypatch):
     assert saved["iteration"] == 2
 
 
+def test_cli_resume_keeps_the_runs_training_settings(tmp_path, monkeypatch):
+    """A resume without the flags trains as the run did, not with the
+    defaults; a flag given on the resume still wins."""
+    from train import __main__ as cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "NUM_STEPS", 6)
+    monkeypatch.setattr(cli, "BASELINE_CHECKPOINT", None)
+    settings = {
+        "batch_size": 3,
+        "mini_batch_size": 8,
+        "micro_batch_size": 4,
+        "max_grad_norm": 1.5,
+        "actor_passes": 2,
+        "critic_passes": 1,
+        "gae_lambda": 0.9,
+    }
+    flags = [f"--{k.replace('_', '-')}={v}" for k, v in settings.items()]
+    monkeypatch.setattr(
+        sys, "argv", ["train", "--iterations", "1", "--no-compile", *flags]
+    )
+    cli.main()
+    run_dir = cli.CHECKPOINT_ROOT / cli.RUN_TIMESTAMP
+    config_path = run_dir / cli.RUN_CONFIG
+
+    resume = ["train", "--iterations", "1", "--no-compile", "--resume", str(run_dir)]
+    monkeypatch.setattr(sys, "argv", resume)
+    cli.main()
+    config = json.loads(config_path.read_text())
+    assert {k: config[k] for k in settings} == settings
+    assert config["resumes"][-1]["changed"] == {}
+
+    monkeypatch.setattr(sys, "argv", [*resume, "--actor-passes", "1"])
+    cli.main()
+    config = json.loads(config_path.read_text())
+    assert config["actor_passes"] == 1
+    assert config["critic_passes"] == 1
+    assert config["batch_size"] == 3
+    assert config["resumes"][-1]["changed"] == {"actor_passes": [2, 1]}
+
+
 def test_load_actor_rejects_a_different_state_size(tmp_path):
     from train.network_ff import FeedForwardNN
 

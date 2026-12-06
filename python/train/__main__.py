@@ -16,6 +16,8 @@ from train.ppo import (
     ADVANTAGES,
     CRITIC_LR_SCALE,
     CRITIC_PASSES,
+    CRITIC_PRIVILEGED,
+    ACTOR_WEIGHT_DECAY,
     DEFAULT_ACTOR_HEAD,
     DEFAULT_ADVANTAGE,
     DEFAULT_NETWORK,
@@ -106,9 +108,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=BATCH_SIZE,
         help="games played in parallel while collecting; each iteration "
-        f"collects --batch-size x {NUM_STEPS} decisions (default: %(default)s)",
+        f"collects --batch-size x {NUM_STEPS} decisions (default: {BATCH_SIZE}, "
+        "or the resumed run's)",
     )
     parser.add_argument(
         "--mini-batch-size",
@@ -116,7 +118,7 @@ def parse_args() -> argparse.Namespace:
         help="samples per optimizer step. Bigger means fewer, less noisy "
         "updates per iteration, so the policy drifts less from the one that "
         "collected the data. Doesn't need to fit in GPU memory: see "
-        f"--micro-batch-size (default: {MINI_BATCH_SIZE})",
+        f"--micro-batch-size (default: {MINI_BATCH_SIZE}, or the resumed run's)",
     )
     parser.add_argument(
         "--micro-batch-size",
@@ -126,30 +128,29 @@ def parse_args() -> argparse.Namespace:
         "their gradients before one optimizer step (gradient accumulation): "
         "the same update with less GPU memory. E.g. --mini-batch-size 4096 "
         "--micro-batch-size 1024 updates on 4096 samples with the memory of "
-        "1024 (default: --mini-batch-size, i.e. no accumulation)",
+        "1024 (default: the resumed run's, or --mini-batch-size, i.e. no "
+        "accumulation)",
     )
     parser.add_argument(
         "--max-grad-norm",
         type=float,
-        default=MAX_GRAD_NORM,
         help="before each optimizer step, scale the actor's and the critic's "
         "gradients (separately) down to this total norm if they are above it; "
         "caps the size of any single update. 0 turns it off. Runs from before "
-        "2026-11-05 had none (default: %(default)s)",
+        f"2026-11-05 had none (default: {MAX_GRAD_NORM:g}, or the resumed run's)",
     )
     parser.add_argument(
         "--actor-passes",
         type=int,
-        default=ACTOR_PASSES,
         help="passes over each iteration's buffer for the actor "
-        "(default: %(default)s)",
+        f"(default: {ACTOR_PASSES}, or the resumed run's)",
     )
     parser.add_argument(
         "--critic-passes",
         type=int,
         help="passes for the critic, at most --actor-passes (default: "
         + ", ".join(f"{n} {p}" for n, p in CRITIC_PASSES.items())
-        + ", capped at --actor-passes)",
+        + ", capped at --actor-passes; or the resumed run's)",
     )
     parser.add_argument(
         "--lr-decay",
@@ -173,6 +174,22 @@ def parse_args() -> argparse.Namespace:
         help="the critic's learning rate as a multiple of the actor's; it "
         f"follows the same decay (default: {CRITIC_LR_SCALE:g}, or the resumed "
         "run's)",
+    )
+    parser.add_argument(
+        "--critic-privileged",
+        action=argparse.BooleanOptionalAction,
+        help="give the critic hidden information the actor doesn't see "
+        "(opponents' true hands, dev cards and VPs); the policy still plays "
+        "from public information only. Changing it on a resumed run starts "
+        "the critic fresh (default: on for a new run, or the resumed run's)",
+    )
+    parser.add_argument(
+        "--actor-weight-decay",
+        type=float,
+        help="decoupled weight decay on the actor's weight matrices: each step "
+        "scales them by (1 - lr * decay), as AdamW does. Holds back the "
+        "weight growth of a sharpening policy; 0 is off (default: "
+        f"{ACTOR_WEIGHT_DECAY:g}, or the resumed run's)",
     )
     parser.add_argument(
         "--vp-reward-fade",
@@ -200,23 +217,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--advantage",
         choices=ADVANTAGES,
-        default=DEFAULT_ADVANTAGE,
         help="how advantages and critic targets are computed: gae "
         "(generalized advantage estimation) or mc (Monte Carlo discounted "
-        "returns) (default: %(default)s)",
+        f"returns) (default: {DEFAULT_ADVANTAGE}, or the resumed run's)",
     )
     parser.add_argument(
         "--gae-lambda",
         type=float,
-        default=GAE_LAMBDA,
         help="GAE lambda: 0 = one-step TD, 1 = Monte Carlo; only used with "
-        "--advantage gae (default: %(default)s)",
+        f"--advantage gae (default: {GAE_LAMBDA:g}, or the resumed run's)",
     )
     args = parser.parse_args()
-    if not 0 <= args.gae_lambda <= 1:
-        parser.error("--gae-lambda must be between 0 and 1")
     if args.actor_layers is not None and args.actor_layers < 1:
         parser.error("--actor-layers must be at least 1")
+    if args.actor_weight_decay is not None and args.actor_weight_decay < 0:
+        parser.error("--actor-weight-decay must be 0 or positive")
     if args.critic_lr_scale is not None and args.critic_lr_scale <= 0:
         parser.error("--critic-lr-scale must be positive")
     if args.actor_lr_min is not None and args.actor_lr_min <= 0:
@@ -225,26 +240,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("--iterations must be at least 1")
     if args.vp_reward_fade is not None:
         args.vp_reward_fade = parse_fade(parser, args.vp_reward_fade)
-    if args.batch_size < 1:
-        parser.error("--batch-size must be at least 1")
-    # Resolved here, not as argparse defaults, so tests can patch
-    # MINI_BATCH_SIZE.
-    if args.mini_batch_size is None:
-        args.mini_batch_size = MINI_BATCH_SIZE
-    if args.micro_batch_size is None:
-        args.micro_batch_size = args.mini_batch_size
-    if args.mini_batch_size < 1:
-        parser.error("--mini-batch-size must be at least 1")
-    if not 1 <= args.micro_batch_size <= args.mini_batch_size:
-        parser.error("--micro-batch-size must be between 1 and --mini-batch-size")
-    if args.max_grad_norm < 0:
-        parser.error("--max-grad-norm must be 0 (off) or positive")
-    if args.actor_passes < 1:
-        parser.error("--actor-passes must be at least 1")
-    if args.critic_passes is not None and not (
-        1 <= args.critic_passes <= args.actor_passes
-    ):
-        parser.error("--critic-passes must be between 1 and --actor-passes")
     return args
 
 
@@ -280,6 +275,53 @@ def read_config(checkpoint_dir: Path) -> dict | None:
     return json.loads(path.read_text()) if path.is_file() else None
 
 
+def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -> None:
+    """Fill in the collection and update flags that weren't given: from the
+    resumed run's config.json, so a resume trains the way the run did, else
+    the defaults. Then check them."""
+    prev = previous or {}
+    if args.batch_size is None:
+        args.batch_size = prev.get("batch_size", BATCH_SIZE)
+    if args.mini_batch_size is None:
+        args.mini_batch_size = prev.get("mini_batch_size", MINI_BATCH_SIZE)
+    if args.micro_batch_size is None:
+        # Runs from before 2026-11-05 had no accumulation.
+        micro = prev.get("micro_batch_size", args.mini_batch_size)
+        args.micro_batch_size = min(micro, args.mini_batch_size)
+    if args.max_grad_norm is None:
+        # The config records an off clip as null; runs from before it was
+        # recorded get the default.
+        if "max_grad_norm" in prev:
+            args.max_grad_norm = prev["max_grad_norm"] or 0.0
+        else:
+            args.max_grad_norm = MAX_GRAD_NORM
+    if args.actor_passes is None:
+        args.actor_passes = prev.get("actor_passes", ACTOR_PASSES)
+    if args.critic_passes is None and "critic_passes" in prev:
+        args.critic_passes = min(prev["critic_passes"], args.actor_passes)
+    if args.advantage is None:
+        args.advantage = prev.get("advantage", DEFAULT_ADVANTAGE)
+    if args.gae_lambda is None:
+        args.gae_lambda = prev.get("gae_lambda", GAE_LAMBDA)
+
+    if args.batch_size < 1:
+        raise SystemExit("--batch-size must be at least 1")
+    if args.mini_batch_size < 1:
+        raise SystemExit("--mini-batch-size must be at least 1")
+    if not 1 <= args.micro_batch_size <= args.mini_batch_size:
+        raise SystemExit("--micro-batch-size must be between 1 and --mini-batch-size")
+    if args.max_grad_norm < 0:
+        raise SystemExit("--max-grad-norm must be 0 (off) or positive")
+    if args.actor_passes < 1:
+        raise SystemExit("--actor-passes must be at least 1")
+    if args.critic_passes is not None and not (
+        1 <= args.critic_passes <= args.actor_passes
+    ):
+        raise SystemExit("--critic-passes must be between 1 and --actor-passes")
+    if not 0 <= args.gae_lambda <= 1:
+        raise SystemExit("--gae-lambda must be between 0 and 1")
+
+
 def resolve_lr_settings(
     args: argparse.Namespace, previous: dict | None, start_iter: int
 ) -> None:
@@ -299,6 +341,9 @@ def resolve_lr_settings(
             if previous
             else CRITIC_LR_SCALE
         )
+    if args.actor_weight_decay is None:
+        # Runs from before --actor-weight-decay had none.
+        args.actor_weight_decay = prev.get("actor_weight_decay", ACTOR_WEIGHT_DECAY)
     if args.vp_reward_fade is None:
         # Runs from before --vp-reward-fade kept the VP reward throughout.
         args.vp_reward_fade = prev.get("vp_reward_fade")
@@ -422,6 +467,11 @@ def main():
         args.actor_layers = resumed_layers
         args.actor_head = resumed_head
         previous_config = read_config(checkpoint_dir)
+        if args.critic_privileged is None:
+            # Runs from before 2026-12-05 had a plain critic.
+            args.critic_privileged = (previous_config or {}).get(
+                "critic_privileged", False
+            )
     else:
         checkpoint_dir = CHECKPOINT_ROOT / RUN_TIMESTAMP
         args.network = args.network or DEFAULT_NETWORK
@@ -431,6 +481,9 @@ def main():
             raise SystemExit("--actor-head only applies to --network graph")
         args.actor_head = args.actor_head or DEFAULT_ACTOR_HEAD
         args.actor_layers = args.actor_layers or NUM_LAYERS
+        if args.critic_privileged is None:
+            args.critic_privileged = CRITIC_PRIVILEGED
+    resolve_training_settings(args, previous_config)
     latest_checkpoint = checkpoint_dir / "actor_latest.pt"
     training_state = checkpoint_dir / TRAINING_STATE
 
@@ -445,6 +498,7 @@ def main():
         critic_passes=args.critic_passes,
         actor_head=args.actor_head,
         max_grad_norm=args.max_grad_norm or None,
+        critic_privileged=args.critic_privileged,
     )
     start_iter = 0
     if resume_path is not None:
@@ -455,6 +509,7 @@ def main():
         )
     resolve_lr_settings(args, previous_config, start_iter)
     ppo.critic_lr_scale = args.critic_lr_scale
+    ppo.actor_weight_decay = args.actor_weight_decay
     schedule = lr_schedule(args, previous_config, start_iter, ppo.actor_lr)
     # Sets the critic's rate from the actor's too, whatever the checkpoint had.
     ppo.set_actor_lr(scheduled_actor_lr(schedule, start_iter, args.actor_lr_min))
@@ -494,6 +549,11 @@ def main():
         # iterations it decays over (lr_decay_from to lr_decay_to).
         **schedule,
         "critic_lr_scale": args.critic_lr_scale,
+        # Whether the critic also sees hidden information (see
+        # CRITIC_PRIVILEGED). Absent: a plain critic.
+        "critic_privileged": ppo.critic_privileged,
+        # Decoupled weight decay on the actor's weight matrices; absent: 0.
+        "actor_weight_decay": args.actor_weight_decay,
         # [start, end] of the VP reward fade-out (0-based iterations), or
         # null: the full +0.1 per VP the whole run.
         "vp_reward_fade": args.vp_reward_fade,
@@ -530,6 +590,10 @@ def main():
             "critic_grad_norm_max",
             # Share of the +0.1 per VP reward this iteration collected with.
             "vp_reward_scale",
+            # L2 norm of all the actor's parameters after the update. Added
+            # 2026-12-06: it grows as the policy sharpens unless the weight
+            # decay holds it back.
+            "actor_weight_norm",
         ],
     )
     val_file, val_writer = _open_csv(
@@ -569,6 +633,10 @@ def main():
             + f", lr: actor {ppo.actor_lr:g} / critic {ppo.critic_lr:g} ({args.lr_decay})"
             + f", games: {args.batch_size} x {NUM_STEPS} steps"
             + f", passes: actor {ppo.actor_passes} / critic {ppo.critic_passes}"
+            + (
+                f", actor weight decay: {args.actor_weight_decay:g}"
+                if args.actor_weight_decay else ""
+            )
             + (
                 ", vp reward fade: {}-{}".format(*args.vp_reward_fade)
                 if args.vp_reward_fade else ""
@@ -626,6 +694,7 @@ def main():
                     f"{metrics['critic_grad_norm']:.6f}",
                     f"{metrics['critic_grad_norm_max']:.6f}",
                     f"{ppo.vp_reward_scale:.4f}",
+                    f"{metrics['actor_weight_norm']:.4f}",
                 ]
             )
             train_file.flush()

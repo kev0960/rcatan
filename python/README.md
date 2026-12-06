@@ -164,7 +164,12 @@ A resume reads the run's `config.json` and keeps its `--lr-decay`,
 `--actor-lr-min` and `--critic-lr-scale` unless you pass them (runs from
 before `--critic-lr-scale` used 1). The rate is computed from the schedule
 for the iteration it resumes at, so an interrupted run continues exactly as
-planned. Iterations past the schedule's end stay at `--actor-lr-min`, and a
+planned. It keeps the run's `--batch-size`, `--mini-batch-size`,
+`--micro-batch-size`, `--max-grad-norm`, `--actor-passes`,
+`--critic-passes`, `--advantage` and `--gae-lambda` the same way, so a resume
+trains as the run did; a flag you pass overrides the saved value, and
+`config.json` records the change under `resumes`. (Before 2026-12-06 these
+fell back to the defaults on a resume.) Iterations past the schedule's end stay at `--actor-lr-min`, and a
 new `--actor-lr-min` moves the end of the decay. Switching to linear on a
 resume starts a new decay from where the run stopped. To continue a finished
 run at a fixed 3e-5:
@@ -191,6 +196,25 @@ uv run python -m train --vp-reward-fade 150:450 --iterations 600
 the run's fade unless you pass `--vp-reward-fade` (`off` turns it off). The
 returns and the critic's values shrink as the VP reward fades, so
 `return_mean` and `value_mean` aren't comparable with runs without it.
+
+The critic is privileged by default (`--critic-privileged`, added
+2026-12-05). Along with the state, it sees what the actor can't: each
+opponent's true resource counts, dev cards by type (VP cards included) and
+full VPs (`Engine.state_with_privileged`, 33 floats). The critic only shapes
+the advantages during training, so the policy still plays from public
+information. It keeps the card estimates too: a critic of the hidden state
+alone can bias the policy gradient. A resume keeps the run's setting, and
+runs from before it had a plain critic. Changing it on a resume keeps the
+actor and starts the critic fresh. Compare `explained_var_mc` with earlier
+runs to see whether the extra information helped the critic.
+
+`--actor-weight-decay D` (default 0, off) shrinks the actor's weight
+matrices after every step by `1 - lr * D`, as AdamW does; biases and
+LayerNorm parameters are left alone. As the policy sharpens its weights keep
+growing (about 30% over a 900-iteration run), and decay holds that back. It
+runs outside Adam, so checkpoints load with or without it, and a resume keeps
+the run's value. The training log's `actor_weight_norm` column tracks the
+weights.
 
 Each iteration collects `--batch-size` games in parallel (default 64) for
 3000 steps, then trains the actor for `--actor-passes` passes over that data

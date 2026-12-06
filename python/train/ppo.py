@@ -105,6 +105,26 @@ DEFAULT_ADVANTAGE = "gae"
 TRAINING_STATE = "train_latest.pt"
 
 ACTOR_INPUT_SIZE = STATE_LEN
+# Hidden information (opponents' true hands, dev cards and VPs) appended to
+# the critic's input when the critic is privileged; the actor never sees it.
+# See `privileged_to_vec` in crates/engine_py/src/lib.rs.
+PRIVILEGED_LEN = Engine.PRIVILEGED_LEN
+# Asymmetric actor-critic: the critic sees the state plus PRIVILEGED_LEN
+# floats of hidden information. It only shapes the advantages during
+# training, so the policy never depends on what a player couldn't know. It
+# gets the actor's observation (with the card estimates) as well as the true
+# values: a critic of the hidden state alone can bias the policy gradient
+# under partial observability (Baisero & Amato, 2022). Added 2026-12-05;
+# checkpoints without a "critic_privileged" entry have a plain critic.
+CRITIC_PRIVILEGED = True
+# Decoupled weight decay on the actor (as in AdamW): after each optimizer
+# step, every weight matrix is scaled by (1 - lr * decay). Biases and
+# LayerNorm parameters (1-D) are left alone. It holds back the weight growth
+# that comes with a sharpening policy (both 900-iteration runs grew their
+# weights about 30% while entropy fell to 0.27). Applied outside Adam, so the
+# optimizer state is the same with or without it and checkpoints load either
+# way. 0 = off, as in every run before 2026-12-06.
+ACTOR_WEIGHT_DECAY = 0.0
 # State sizes `load_actor` accepts: the current one, the one before the
 # before-roll features were appended, and the one before the card estimates
 # were appended (actors trained on an older state read only its floats).
@@ -179,11 +199,20 @@ def build_actor(
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
 
-def build_critic(network: str) -> nn.Module:
+def critic_input_size(privileged: bool) -> int:
+    return ACTOR_INPUT_SIZE + (PRIVILEGED_LEN if privileged else 0)
+
+
+def build_critic(network: str, privileged: bool = False) -> nn.Module:
+    """A critic over the state, plus the privileged features if
+    `privileged` (see CRITIC_PRIVILEGED)."""
+    input_size = critic_input_size(privileged)
     if network == "graph":
-        return GraphCritic(torch.from_numpy(Engine.road_endpoints()))
+        return GraphCritic(
+            torch.from_numpy(Engine.road_endpoints()), state_len=input_size
+        )
     if network == "ff":
-        return FeedForwardNN(input_size=ACTOR_INPUT_SIZE, output_size=1)
+        return FeedForwardNN(input_size=input_size, output_size=1)
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
 
@@ -420,6 +449,8 @@ class PPO:
         critic_lr_scale: float = CRITIC_LR_SCALE,
         actor_head: str = DEFAULT_ACTOR_HEAD,
         max_grad_norm: float | None = MAX_GRAD_NORM,
+        critic_privileged: bool = CRITIC_PRIVILEGED,
+        actor_weight_decay: float = ACTOR_WEIGHT_DECAY,
     ):
         if advantage not in ADVANTAGES:
             raise ValueError(
@@ -435,6 +466,10 @@ class PPO:
                 f"critic_passes must be between 1 and actor_passes "
                 f"({actor_passes}), got {critic_passes}"
             )
+        if actor_weight_decay < 0:
+            raise ValueError(
+                f"actor_weight_decay must be 0 or positive, got {actor_weight_decay}"
+            )
         if max_grad_norm is not None and max_grad_norm <= 0:
             raise ValueError(
                 f"max_grad_norm must be positive or None, got {max_grad_norm}"
@@ -449,7 +484,9 @@ class PPO:
         # The feed-forward actor has a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
         self.actor = build_actor(network, actor_layers, self.actor_head).to(DEVICE)
-        self.critic = build_critic(network).to(DEVICE)
+        self.critic_privileged = critic_privileged
+        self.actor_weight_decay = actor_weight_decay
+        self.critic = build_critic(network, critic_privileged).to(DEVICE)
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
         # plain modules, so saved state dicts keep their usual key names.
@@ -465,6 +502,8 @@ class PPO:
         self.actor_optimizer = torch.optim.Adam(
             self.actor.parameters(), lr=LEARNING_RATE
         )
+        # The actor's weight matrices, which `actor_weight_decay` shrinks.
+        self._decayed_params = [p for p in self.actor.parameters() if p.ndim >= 2]
         self.critic_lr_scale = critic_lr_scale
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(), lr=LEARNING_RATE * critic_lr_scale
@@ -484,6 +523,10 @@ class PPO:
         self.buf_rewards = []
         self.buf_game_ended_mask = []
         self.buf_masks = []
+        # The privileged features per step, (B, PRIVILEGED_LEN), if the critic
+        # is privileged. Kept apart from the states and joined per
+        # micro-batch: storing whole critic inputs would copy every state.
+        self.buf_privileged = []
 
     def save_actor(self, path: str | Path) -> None:
         """Persist the actor's weights to `path` (parent dirs created if needed),
@@ -532,6 +575,7 @@ class PPO:
                 "state_len": ACTOR_INPUT_SIZE,
                 "num_actions": ACTOR_OUTPUT_SIZE,
                 "iteration": iteration,
+                "critic_privileged": self.critic_privileged,
                 "config": self.config,
                 "actor": self.actor.state_dict(),
                 "critic": self.critic.state_dict(),
@@ -581,6 +625,16 @@ class PPO:
                 f"has {ACTOR_OUTPUT_SIZE}; start a new run"
             )
 
+        if (
+            "critic" in checkpoint
+            and checkpoint.get("critic_privileged", False) != self.critic_privileged
+        ):
+            # The critic's input changed size: keep the actor and its
+            # optimizer, and start the critic fresh.
+            self.actor.load_state_dict(checkpoint["actor"])
+            self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
+            return checkpoint["iteration"], False
+
         if "critic" in checkpoint:
             self.actor.load_state_dict(checkpoint["actor"])
             self.critic.load_state_dict(checkpoint["critic"])
@@ -604,9 +658,12 @@ class PPO:
                 rewards,
                 game_ended_mask,
                 masks,
+                privileged,
             ) = self.step()
 
             self.buf_states.append(states)
+            if privileged is not None:
+                self.buf_privileged.append(privileged)
             self.buf_players.append(players)
             self.buf_actions.append(actions)
             self.buf_log_probs.append(log_probs)
@@ -673,6 +730,11 @@ class PPO:
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         flat_states = torch.stack(self.buf_states).flatten(0, 1)
+        flat_privileged = (
+            torch.stack(self.buf_privileged).flatten(0, 1)
+            if self.critic_privileged
+            else None
+        )
         flat_mask = torch.stack(self.buf_masks).flatten(0, 1)
         flat_actions = torch.stack(self.buf_actions).flatten(0, 1)
         flat_log_probs_old = torch.stack(self.buf_log_probs).flatten(0, 1)
@@ -731,6 +793,13 @@ class PPO:
                     weight = micro_idx.shape[0] / mb_len
 
                     mb_states = flat_states[micro_idx]
+                    mb_critic_states = (
+                        mb_states
+                        if flat_privileged is None
+                        else torch.cat(
+                            [mb_states, flat_privileged[micro_idx]], dim=-1
+                        )
+                    )
                     mb_mask = flat_mask[micro_idx]
                     mb_actions = flat_actions[micro_idx]
                     mb_log_probs_old = flat_log_probs_old[micro_idx]
@@ -763,7 +832,8 @@ class PPO:
                     if train_critic:
                         # Value function fitting.
                         critic_loss = (
-                            (self._critic(mb_states).squeeze(-1) - mb_returns) ** 2
+                            (self._critic(mb_critic_states).squeeze(-1) - mb_returns)
+                            ** 2
                         ).mean()
                         loss = loss + 0.5 * critic_loss
 
@@ -801,6 +871,8 @@ class PPO:
                 if self.max_grad_norm is not None:
                     sum_actor_clipped += (actor_grad_norm > self.max_grad_norm).float()
                 self.actor_optimizer.step()
+                if self.actor_weight_decay:
+                    self._decay_actor_weights()
                 if train_critic:
                     critic_grad_norm = self._clip_gradients(self.critic)
                     sum_critic_grad_norm += critic_grad_norm
@@ -812,6 +884,7 @@ class PPO:
                 n_updates += 1
 
         self.buf_states.clear()
+        self.buf_privileged.clear()
         self.buf_players.clear()
         self.buf_actions.clear()
         self.buf_log_probs.clear()
@@ -838,7 +911,22 @@ class PPO:
             "actor_grad_clipped": sum_actor_clipped.item() / n_updates,
             "critic_grad_norm": sum_critic_grad_norm.item() / n_critic_updates,
             "critic_grad_norm_max": max_critic_grad_norm.item(),
+            "actor_weight_norm": self.actor_weight_norm(),
         }
+
+    @torch.no_grad()
+    def _decay_actor_weights(self) -> None:
+        """Scale the actor's weight matrices by (1 - lr * decay)."""
+        torch._foreach_mul_(
+            self._decayed_params, 1 - self.actor_lr * self.actor_weight_decay
+        )
+
+    @torch.no_grad()
+    def actor_weight_norm(self) -> float:
+        """L2 norm of all the actor's parameters together."""
+        return torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(p) for p in self.actor.parameters()])
+        ).item()
 
     def _clip_gradients(self, network: nn.Module) -> torch.Tensor:
         """Scale `network`'s gradients down to `max_grad_norm` if their total
@@ -1208,7 +1296,10 @@ class PPO:
         return out
 
     def step(self):
-        states, players = self.engine.state()
+        if self.critic_privileged:
+            states, players, privileged = self.engine.state_with_privileged()
+        else:
+            states, players = self.engine.state()
 
         # (batch_size, 284) bool
         masks = torch.from_numpy(self.engine.get_action_mask()).bool().to(DEVICE)
@@ -1224,7 +1315,12 @@ class PPO:
         actions = dist.sample()
         log_probs = dist.log_prob(actions)
 
-        value = self._critic(state_tensor)
+        if self.critic_privileged:
+            privileged = torch.from_numpy(privileged).to(DEVICE)
+            value = self._critic(torch.cat([state_tensor, privileged], dim=-1))
+        else:
+            privileged = None
+            value = self._critic(state_tensor)
 
         rewards, game_ended_mask, _ = self.engine.step(actions.cpu().numpy())
         rewards = scale_vp_rewards(rewards, game_ended_mask, self.vp_reward_scale)
@@ -1238,4 +1334,5 @@ class PPO:
             rewards,
             game_ended_mask,
             masks,
+            privileged,
         )
