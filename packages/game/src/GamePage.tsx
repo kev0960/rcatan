@@ -133,9 +133,11 @@ function PlayersPanel({
         const isHuman = view.human_seat === p.id;
         const hasLongestRoad = state.longest_road?.player === p.id;
         const hasLargestArmy = state.largest_army?.player === p.id;
-        // VP cards the viewer can see but aren't public (own hand, or
-        // everyone's once the game is over).
-        const hiddenVp = p.vp - (p.public_vp ?? p.vp);
+        // VP cards that aren't public: the human's own, and everyone's once
+        // the game has visibly ended. Not before: the replay of the winning
+        // step already shows the finished board, which isn't masked.
+        const vp = isHuman || finished ? p.vp : (p.public_vp ?? p.vp);
+        const hiddenVp = vp - (p.public_vp ?? vp);
         return (
           <div
             key={p.id}
@@ -156,7 +158,7 @@ function PlayersPanel({
                     : undefined
                 }
               >
-                {p.vp} VP
+                {vp} VP
                 {hiddenVp > 0 && <span className="vp-hidden"> ({hiddenVp}★)</span>}
               </span>
             </div>
