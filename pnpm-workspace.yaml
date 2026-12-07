@@ -1,5 +1,5 @@
-# JS packages: the internal tool (web/), and the game screen it shares with
-# the in-browser client (packages/game).
+# JS packages: the internal tool (web/), and what it shares with the
+# in-browser client (packages/*).
 packages:
   - web
   - packages/*
