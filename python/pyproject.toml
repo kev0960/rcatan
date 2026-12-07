@@ -43,3 +43,8 @@ venv = ".venv"
 bench = [
     "catanatron",
 ]
+# python -m train.export_onnx: actors for the in-browser client (play/).
+export = [
+    "onnx",
+    "onnxruntime",
+]
