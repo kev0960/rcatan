@@ -22,6 +22,8 @@ interface Props {
   svgRef?: Ref<SVGSVGElement>;
   /** The piece the step on screen just placed, to animate. */
   fx?: BoardFx;
+  /** Node ids next to every corner (a debugging aid). */
+  showNodeLabels?: boolean;
 }
 
 interface ClickableSets {
@@ -95,6 +97,7 @@ export function Board({
   onAction,
   svgRef,
   fx,
+  showNodeLabels = true,
 }: Props) {
   const tiles = useMemo(() => tilePositions(), []);
   const nodes = useMemo(() => nodePositions(), []);
@@ -439,7 +442,7 @@ export function Board({
       )}
 
       {/* Node id labels (debug annotation, matches engine game_viewer.rs) */}
-      {nodes.map((n) => (
+      {showNodeLabels && nodes.map((n) => (
         <text
           key={`node-label-${n.nodeId}`}
           x={n.x + 8}

@@ -6,8 +6,34 @@ settings:
 
 importers:
 
-  .:
+  .: {}
+
+  packages/game:
+    devDependencies:
+      '@types/react':
+        specifier: ^19.2.0
+        version: 19.2.14
+      '@types/react-dom':
+        specifier: ^19.2.0
+        version: 19.2.3(@types/react@19.2.14)
+      react:
+        specifier: ^19.2.0
+        version: 19.2.5
+      react-dom:
+        specifier: ^19.2.0
+        version: 19.2.5(react@19.2.5)
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+      vite:
+        specifier: ^8.0.0
+        version: 8.0.10
+
+  web:
     dependencies:
+      '@rcatan/game':
+        specifier: workspace:*
+        version: link:../packages/game
       react:
         specifier: ^19.2.0
         version: 19.2.5

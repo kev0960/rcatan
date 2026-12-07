@@ -1,3 +1,5 @@
 /target
 .claude
 profile.json.gz
+# JS workspace root (pnpm-workspace.yaml)
+/node_modules

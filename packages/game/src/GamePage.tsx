@@ -1,0 +1,599 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Board } from "./board/Board";
+import { PLAYER_COLORS } from "./board/layout";
+import { RESOURCE_GLYPHS } from "./fx/flights";
+import { DiceOverlay, Toast } from "./fx/Overlay";
+import { usePlayback, type Speed } from "./fx/playback";
+import { isMuted, setMuted } from "./fx/sound";
+import type { DecodedAction, FullState, GameView } from "./types";
+import "./game.css";
+
+/** Where game views come from: the only thing that differs between the
+ * server-backed internal tool and the in-browser client. Both calls return
+ * the view once every bot move up to the human's next decision is made;
+ * its `frames` drive the replay. */
+export interface GameDriver {
+  newGame(opts: { human_seat?: number }): Promise<GameView>;
+  act(view: GameView, actionIndex: number): Promise<GameView>;
+}
+
+export interface GamePageProps {
+  driver: GameDriver;
+  title?: string;
+  /** Extra header controls, before the new-game buttons. */
+  controls?: ReactNode;
+  /** The bot's top picks for the human, in a panel and outlined on the
+   * board. */
+  showBotHints?: boolean;
+  /** Engine phase names and node ids on the board. */
+  showDebug?: boolean;
+}
+
+const NON_BOARD_KINDS = new Set([
+  "roll_dice",
+  "discard_resource",
+  "steal_card",
+  "maritime_trade",
+  "end_turn",
+  "buy_dev_card",
+  "play_knight",
+  "play_victory_point",
+  "play_road_building",
+  "play_year_of_plenty",
+  "play_monopoly",
+  "year_of_plenty_select",
+  "monopoly_select",
+]);
+
+// Kinds with at most one legal instance — render as a single inline button
+// instead of a labelled group with one button inside.
+const SINGLE_BUTTON_KINDS = new Set([
+  "roll_dice",
+  "end_turn",
+  "buy_dev_card",
+  "play_knight",
+  "play_victory_point",
+  "play_road_building",
+  "play_year_of_plenty",
+  "play_monopoly",
+]);
+
+function isBoardAction(a: DecodedAction): boolean {
+  return (
+    a.kind === "build_road" ||
+    a.kind === "build_settlement" ||
+    a.kind === "build_city" ||
+    a.kind === "move_robber"
+  );
+}
+
+function PhaseLabel({ state }: { state: FullState }) {
+  const detail = state.phase_data ? ` ${JSON.stringify(state.phase_data)}` : "";
+  return (
+    <span>
+      <strong>phase:</strong> {state.phase}
+      {detail}
+    </span>
+  );
+}
+
+function WinnerBanner({ view }: { view: GameView }) {
+  const winner = view.winner;
+  const youWon = winner !== null && winner === view.human_seat;
+  const p = winner !== null ? view.state.players[winner] : undefined;
+  return (
+    <div className={`winner-banner${youWon ? " you" : ""}`}>
+      <span className="trophy">🏆</span>
+      <div>
+        <div className="winner-title">
+          {winner === null
+            ? "Game over"
+            : youWon
+              ? "You won!"
+              : `P${winner} wins`}
+        </div>
+        {p && (
+          <div className="winner-sub">
+            <span
+              className="dot"
+              style={{ background: PLAYER_COLORS[p.id] }}
+            />
+            P{p.id} reached {p.vp} VP
+            {youWon ? "" : ` · you finished with ${view.state.players[view.human_seat].vp} VP`}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PlayersPanel({
+  view,
+  state,
+  playing,
+  current,
+}: {
+  view: GameView;
+  state: FullState;
+  playing: boolean;
+  current: number;
+}) {
+  const finished = view.finished && !playing;
+  return (
+    <div className="players">
+      {state.players.map((p) => {
+        const totalCards =
+          p.cards.brick +
+          p.cards.lumber +
+          p.cards.ore +
+          p.cards.grain +
+          p.cards.wool;
+        const isWinner = finished && view.winner === p.id;
+        const isCurrent = !finished && current === p.id;
+        const isHuman = view.human_seat === p.id;
+        const hasLongestRoad = state.longest_road?.player === p.id;
+        const hasLargestArmy = state.largest_army?.player === p.id;
+        // VP cards the viewer can see but aren't public (own hand, or
+        // everyone's once the game is over).
+        const hiddenVp = p.vp - (p.public_vp ?? p.vp);
+        return (
+          <div
+            key={p.id}
+            data-seat={p.id}
+            className={`player${isCurrent ? " current" : ""}${isWinner ? " winner" : ""}`}
+            style={{ borderLeft: `6px solid ${PLAYER_COLORS[p.id]}` }}
+          >
+            <div className="player-header">
+              <strong>P{p.id}</strong>
+              {isHuman && <span className="badge">you</span>}
+              {isCurrent && <span className="badge current-badge">turn</span>}
+              {isWinner && <span className="badge winner-badge">🏆 winner</span>}
+              <span
+                className="vp"
+                title={
+                  hiddenVp > 0
+                    ? `${p.public_vp} public + ${hiddenVp} from VP cards`
+                    : undefined
+                }
+              >
+                {p.vp} VP
+                {hiddenVp > 0 && <span className="vp-hidden"> ({hiddenVp}★)</span>}
+              </span>
+            </div>
+            {(hasLongestRoad || hasLargestArmy) && (
+              <div className="awards">
+                {hasLongestRoad && (
+                  <span className="award" title="Longest road: +2 VP">
+                    🛣️ Longest road · {state.longest_road!.length}
+                  </span>
+                )}
+                {hasLargestArmy && (
+                  <span className="award" title="Largest army: +2 VP">
+                    ⚔️ Largest army · {state.largest_army!.knights}
+                  </span>
+                )}
+              </div>
+            )}
+            <div className="player-stats">
+              <span title="longest continuous road">
+                road {p.road_length ?? 0}
+              </span>
+              <span title="knights played">knights {p.knights_played ?? 0}</span>
+              <span title="development cards held">dev {p.dev_cards ?? 0}</span>
+            </div>
+            <div className="cards">
+              {isHuman ? (
+                <>
+                  <span title="brick">🧱 {p.cards.brick}</span>
+                  <span title="lumber">🌲 {p.cards.lumber}</span>
+                  <span title="ore">⛰️ {p.cards.ore}</span>
+                  <span title="grain">🌾 {p.cards.grain}</span>
+                  <span title="wool">🐑 {p.cards.wool}</span>
+                </>
+              ) : (
+                <span key={totalCards} className="card-count">
+                  cards: {totalCards}
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const BANK_RESOURCES = ["brick", "lumber", "ore", "grain", "wool"] as const;
+const CARDS_PER_RESOURCE = 19;
+
+/** Cards left in the bank, and the development card deck. Card flights
+ * (fx/flights.ts) find each stack by its `data-bank` attribute. */
+function BankPanel({ state }: { state: FullState }) {
+  // Resource cards are never created or destroyed, so a server that doesn't
+  // send the bank yet still gives it away: whatever no player holds.
+  const count = (r: (typeof BANK_RESOURCES)[number]) =>
+    state.bank?.[r] ??
+    CARDS_PER_RESOURCE - state.players.reduce((n, p) => n + p.cards[r], 0);
+  const stacks = [
+    ...BANK_RESOURCES.map((r) => ({
+      kind: r,
+      label: r,
+      glyph: RESOURCE_GLYPHS[r],
+      n: count(r) as number | undefined,
+    })),
+    { kind: "dev", label: "dev cards", glyph: "★", n: state.dev_cards_left },
+  ];
+  return (
+    <div className="bank">
+      <h4>Bank</h4>
+      <div className="bank-stacks">
+        {stacks.map(({ kind, label, glyph, n }) => (
+          <div
+            key={kind}
+            data-bank={kind}
+            className={`bank-stack${n === 0 ? " empty" : n !== undefined && n <= 3 ? " low" : ""}`}
+            title={`${n ?? "?"} ${label} left`}
+          >
+            <div className={`bank-card bank-card-${kind}`}>{glyph}</div>
+            <span key={n} className="bank-count">
+              {n ?? "?"}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const ACTION_KIND_LABELS: Record<string, string> = {
+  roll_dice: "Roll dice",
+  build_road: "Build road",
+  build_settlement: "Build settlement",
+  build_city: "Build city",
+  buy_dev_card: "Buy dev card",
+  play_knight: "Play knight",
+  play_victory_point: "Reveal victory point",
+  play_road_building: "Play road building",
+  play_year_of_plenty: "Play year of plenty",
+  play_monopoly: "Play monopoly",
+  year_of_plenty_select: "Year of plenty: pick a resource",
+  monopoly_select: "Monopoly: pick a resource",
+  move_robber: "Move robber",
+  steal_card: "Steal card",
+  discard_resource: "Discard",
+  maritime_trade: "Maritime trade",
+  end_turn: "End turn",
+};
+
+function LegalActionsPanel({
+  view,
+  onPick,
+}: {
+  view: GameView;
+  onPick: (idx: number) => void;
+}) {
+  if (view.legal_actions.length === 0) return null;
+  const byKind = new Map<string, DecodedAction[]>();
+  for (const a of view.legal_actions) {
+    const list = byKind.get(a.kind) ?? [];
+    list.push(a);
+    byKind.set(a.kind, list);
+  }
+  return (
+    <div className="action-list">
+      <h4>Available actions ({view.legal_actions.length})</h4>
+      {Array.from(byKind.entries()).map(([kind, acts]) => {
+        const label = ACTION_KIND_LABELS[kind] ?? kind;
+        const onBoard = !NON_BOARD_KINDS.has(kind) && isBoardAction(acts[0]);
+        if (SINGLE_BUTTON_KINDS.has(kind) && acts.length === 1) {
+          return (
+            <button key={kind} onClick={() => onPick(acts[0].index)}>
+              {label}
+            </button>
+          );
+        }
+        if (onBoard) {
+          return (
+            <div key={kind} className="action-summary">
+              <span>{label}</span>
+              <span className="count">
+                {acts.length} {acts.length === 1 ? "spot" : "spots"} on board
+              </span>
+            </div>
+          );
+        }
+        return (
+          <div key={kind} className="action-group">
+            <div className="action-group-label">
+              {label} ({acts.length})
+            </div>
+            {acts.map((a) => (
+              <button key={a.index} onClick={() => onPick(a.index)}>
+                {a.label}
+              </button>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function TopAiPanel({ view }: { view: GameView }) {
+  if (!view.is_human_turn || view.top_ai_moves.length === 0) return null;
+  return (
+    <div className="ai-panel">
+      <h4>Bot would pick</h4>
+      <ol>
+        {view.top_ai_moves.map((m, i) => {
+          const onBoard = isBoardAction(m);
+          return (
+            <li key={i}>
+              <span className={`rank rank-${i}`}>#{i + 1}</span>
+              <span>{m.label}</span>
+              {m.logit !== undefined && (
+                <span className="logit">{m.logit.toFixed(2)}</span>
+              )}
+              {!onBoard && (
+                <span className="hint" title="not shown on board">
+                  ◇
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <p className="hint">
+        On-board suggestions are also outlined in yellow on the board.
+      </p>
+    </div>
+  );
+}
+
+function ActionHistory({
+  view,
+  historyLen,
+}: {
+  view: GameView;
+  historyLen: number;
+}) {
+  const { human_seat } = view;
+  if (view.history === undefined) {
+    return (
+      <div className="ai-log">
+        <h4>Action history</h4>
+        <p className="hint">
+          The server didn&apos;t send any history. Restart it to pick up the
+          latest code.
+        </p>
+      </div>
+    );
+  }
+  // Only what the replay has reached so far.
+  const history = view.history.slice(0, historyLen);
+  if (history.length === 0) {
+    return (
+      <div className="ai-log">
+        <h4>Action history</h4>
+        <p className="hint">No actions yet.</p>
+      </div>
+    );
+  }
+  // Everything after the human's most recent action is "new" since their move.
+  let lastHumanSeq = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const e = history[i];
+    if (e.seat === human_seat && e.action.kind !== "roll_dice") {
+      lastHumanSeq = e.seq;
+      break;
+    }
+  }
+  return (
+    <div className="ai-log">
+      <h4>Action history ({history.length})</h4>
+      <ul>
+        {[...history].reverse().map((entry) => {
+          const isRoll = entry.dice !== undefined;
+          const classes = [
+            entry.seq > lastHumanSeq ? "new" : "",
+            entry.seat === human_seat ? "mine" : "",
+            isRoll ? "roll" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return (
+            <li key={entry.seq} className={classes}>
+              <span className="seq">{entry.seq + 1}</span>
+              <span
+                className="dot"
+                style={{ background: PLAYER_COLORS[entry.seat] }}
+              />
+              <span className="who">
+                P{entry.seat}
+                {entry.seat === human_seat && " (you)"}
+              </span>
+              {isRoll ? (
+                <span className={`dice-chip${entry.dice === 7 ? " seven" : ""}`}>
+                  🎲 {entry.dice}
+                </span>
+              ) : (
+                <span>{entry.action.label}</span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+export function GamePage({
+  driver,
+  title = "rcatan",
+  controls,
+  showBotHints = false,
+  showDebug = false,
+}: GamePageProps) {
+  const [view, setView] = useState<GameView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [muted, setMutedState] = useState(isMuted);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const pb = usePlayback(view, svgRef);
+
+  async function start(seat?: number) {
+    setBusy(true);
+    setError(null);
+    try {
+      const v = await driver.newGame(
+        seat !== undefined ? { human_seat: seat } : {},
+      );
+      setView(v);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function act(idx: number) {
+    if (!view || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const v = await driver.act(view, idx);
+      setView(v);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Auto-start a game on first load.
+  useEffect(() => {
+    if (!view) start();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div className="app">
+      <header>
+        <h1>{title}</h1>
+        <div className="controls">
+          {controls}
+          <button onClick={() => start()} disabled={busy}>
+            New game (random seat)
+          </button>
+          {[0, 1, 2, 3].map((s) => (
+            <button key={s} onClick={() => start(s)} disabled={busy}>
+              New as P{s}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {error && <div className="error">error: {error}</div>}
+
+      {view && (() => {
+        const state = pb.shown?.state ?? view.state;
+        const historyLen = pb.shown?.historyLen ?? view.history?.length ?? 0;
+        const playing = pb.playing;
+        const finished = view.finished && !playing;
+        const actor =
+          (playing ? pb.shown?.actor : undefined) ?? state.current_player;
+        // Hold input until the replay has caught up with the server.
+        const humanTurn = view.is_human_turn && !playing;
+        return (
+          <div
+            className="layout"
+            style={{ ["--fx-speed" as string]: pb.speed }}
+          >
+            <div className="board-wrap">
+              <div className="status">
+                {state.last_dice_roll !== null && (
+                  <span
+                    key={`${historyLen}-${state.last_dice_roll}`}
+                    className={`dice${state.last_dice_roll === 7 ? " seven" : ""}`}
+                    title="last dice roll"
+                  >
+                    🎲 {state.last_dice_roll}
+                  </span>
+                )}
+                {!finished && showDebug && <PhaseLabel state={state} />}
+                {finished ? null : playing ? (
+                  <span>
+                    —{" "}
+                    {actor === view.human_seat ? "you" : `P${actor}`}{" "}
+                    playing…
+                  </span>
+                ) : view.is_human_turn ? (
+                  <span className="your-turn">— your turn</span>
+                ) : (
+                  <span>— bot thinking…</span>
+                )}
+                <span className="playback-controls">
+                  {playing && (
+                    <button onClick={pb.skip} title="Jump to the end of the replay">
+                      Skip ⏭
+                    </button>
+                  )}
+                  <span className="speed" title="Replay speed">
+                    {([1, 2, 4] as Speed[]).map((s) => (
+                      <button
+                        key={s}
+                        className={pb.speed === s ? "active" : undefined}
+                        onClick={() => pb.setSpeed(s)}
+                      >
+                        {s}×
+                      </button>
+                    ))}
+                  </span>
+                  <button
+                    onClick={() => {
+                      setMuted(!muted);
+                      setMutedState(!muted);
+                    }}
+                    title={muted ? "Unmute sounds" : "Mute sounds"}
+                  >
+                    {muted ? "🔇" : "🔊"}
+                  </button>
+                </span>
+              </div>
+              {finished && <WinnerBanner view={view} />}
+              <div className="board-stage">
+                <Board
+                  state={state}
+                  legalActions={humanTurn ? view.legal_actions : []}
+                  topAiMoves={humanTurn && showBotHints ? view.top_ai_moves : []}
+                  isHumanTurn={humanTurn}
+                  onAction={act}
+                  svgRef={svgRef}
+                  fx={pb.boardFx}
+                  showNodeLabels={showDebug}
+                />
+                {pb.dice && (
+                  <DiceOverlay key={pb.dice.key} dice={pb.dice} speed={pb.speed} />
+                )}
+                {pb.toast && <Toast key={pb.toast.key} toast={pb.toast} />}
+              </div>
+            </div>
+
+            <aside className="sidebar">
+              <PlayersPanel
+                view={view}
+                state={state}
+                playing={playing}
+                current={actor}
+              />
+              <BankPanel state={state} />
+              {humanTurn && showBotHints && <TopAiPanel view={view} />}
+              {humanTurn && <LegalActionsPanel view={view} onPick={act} />}
+              <ActionHistory view={view} historyLen={historyLen} />
+            </aside>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

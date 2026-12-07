@@ -1,0 +1,8 @@
+node_modules/
+*.tsbuildinfo
+
+# Compiled output should never live next to TS sources.
+src/**/*.js
+src/**/*.jsx
+src/**/*.mjs
+src/**/*.cjs

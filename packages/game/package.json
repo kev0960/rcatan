@@ -1,0 +1,25 @@
+{
+  "name": "@rcatan/game",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Game screen shared by web/ and the in-browser client. Shipped as TypeScript source; each app's Vite compiles it.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.0.0"
+  }
+}

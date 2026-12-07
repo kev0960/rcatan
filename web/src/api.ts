@@ -1,4 +1,4 @@
-import type { GameView } from "./types";
+import type { GameDriver, GameView } from "@rcatan/game";
 
 async function unwrap<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -29,6 +29,16 @@ export async function newGame(opts: {
     body: JSON.stringify(opts),
   });
   return unwrap<GameView>(res);
+}
+
+/** Game views from the Python server, which also plays the bots. An empty
+ * `checkpoint` lets the server pick its default. */
+export function serverDriver(checkpoint: string): GameDriver {
+  return {
+    newGame: (opts) =>
+      newGame({ ...opts, ...(checkpoint ? { checkpoint } : {}) }),
+    act: (view, actionIndex) => postAction(view.game_id, actionIndex),
+  };
 }
 
 export async function getGame(gameId: string): Promise<GameView> {

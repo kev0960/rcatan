@@ -1,0 +1,7 @@
+{
+  "name": "rcatan-workspace",
+  "private": true,
+  "scripts": {
+    "typecheck": "pnpm -r typecheck"
+  }
+}
