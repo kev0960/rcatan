@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Exported by `python -m train.export_onnx`: pick what to publish there.
+public/models/
+
+# Compiled output should never live next to TS sources.
+src/**/*.js
+src/**/*.jsx
+src/**/*.mjs
+src/**/*.cjs

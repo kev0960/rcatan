@@ -1,5 +1,11 @@
-# JS packages: the internal tool (web/), and what it shares with the
-# in-browser client (packages/*).
+# JS packages: the internal tool (web/), the public in-browser client
+# (play/), and what they share (packages/*).
 packages:
   - web
+  - play
   - packages/*
+
+# Install scripts we don't run. protobufjs (via onnxruntime-web) only prints
+# a postinstall notice; the browser bundle doesn't need it.
+allowBuilds:
+  protobufjs: false
