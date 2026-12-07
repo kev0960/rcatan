@@ -86,6 +86,19 @@ function buildSuggestions(top: DecodedAction[]): SuggestionSets {
   return sets;
 }
 
+const TOKEN_RADIUS = HEX_RADIUS * 0.32;
+const PIP_SPACING = 4.2;
+
+/** Ways two dice roll `dice`: 1 for 2 and 12, up to 5 for 6 and 8. */
+function pips(dice: number): number {
+  return 6 - Math.abs(7 - dice);
+}
+
+/** The likeliest numbers, 6 and 8, are red. */
+function tokenColor(dice: number): string {
+  return dice === 6 || dice === 8 ? "#c0392b" : "#222";
+}
+
 const SUGGESTION_STROKE = ["#f1c40f", "#f39c12", "#e67e22"];
 const SUGGESTION_OPACITY = [1.0, 0.8, 0.6];
 
@@ -188,25 +201,32 @@ export function Board({
                 <circle
                   cx={t.cx}
                   cy={t.cy}
-                  r={HEX_RADIUS * 0.28}
+                  r={TOKEN_RADIUS}
                   fill="#f8f4e1"
                   stroke="#222"
                   strokeWidth={1}
                 />
                 <text
                   x={t.cx}
-                  y={t.cy + 5}
+                  y={t.cy + 3}
                   textAnchor="middle"
                   fontSize={16}
                   fontWeight="bold"
-                  fill={
-                    tileData.dice === 6 || tileData.dice === 8
-                      ? "#c0392b"
-                      : "#222"
-                  }
+                  fill={tokenColor(tileData.dice)}
                 >
                   {tileData.dice}
                 </text>
+                {/* One dot per way two dice roll this number, as on the
+                    physical tokens: 6 and 8 get five, 2 and 12 one. */}
+                {Array.from({ length: pips(tileData.dice) }, (_, i) => (
+                  <circle
+                    key={i}
+                    cx={t.cx + (i - (pips(tileData.dice) - 1) / 2) * PIP_SPACING}
+                    cy={t.cy + 9}
+                    r={1.6}
+                    fill={tokenColor(tileData.dice)}
+                  />
+                ))}
               </g>
             )}
             {tileData?.has_robber && (
