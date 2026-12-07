@@ -1,6 +1,7 @@
 mod action;
 mod bayesian_estimate;
 mod board;
+mod encoding;
 mod engine;
 mod game;
 mod game_viewer;
@@ -9,6 +10,8 @@ mod reward;
 mod state;
 mod table;
 mod util;
+#[cfg(feature = "json")]
+pub mod view;
 
 pub use action::Action;
 pub use action::Building;
@@ -16,6 +19,11 @@ pub use action::DevCard;
 pub use action::Resource;
 pub use bayesian_estimate::OtherPlayerCardEstimates;
 pub use board::TileType;
+pub use encoding::NUM_ACTIONS;
+pub use encoding::STATE_VEC_LEN;
+pub use encoding::action_to_index;
+pub use encoding::index_to_action;
+pub use encoding::state_to_vec;
 pub use engine::Engine;
 pub use player::Port;
 pub use player::port_at_node;

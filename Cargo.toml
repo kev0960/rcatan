@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/engine_py"]
+members = ["crates/engine", "crates/engine_py", "crates/engine_wasm"]
 resolver = "2"
 
 [profile.release]

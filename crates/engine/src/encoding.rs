@@ -1,0 +1,378 @@
+//! The numeric interface a policy network sees: the action index space and
+//! the state vector. Shared by the Python bindings (training, the server's
+//! bot) and the WebAssembly bindings (the in-browser bot), so a trained
+//! actor reads the same floats and picks the same indices in both.
+
+use crate::Action;
+use crate::Building;
+use crate::DevCard;
+use crate::Phase;
+use crate::PlayerId;
+use crate::RelativePlayerId;
+use crate::Resource;
+use crate::State;
+use crate::port_at_node;
+
+// Action space layout (301 total):
+//   [  0,  72)  BuildRoad(road_id)
+//   [ 72, 126)  BuildStructure(Settlement, node_id)
+//   [126, 180)  BuildStructure(City, node_id)
+//   [180, 185)  DiscardResource(resource)
+//   [185, 204)  MoveRobber(tile_id)
+//   [204, 208)  StealCard(relative_player_id): victim relative to the current
+//               player (1 = next player, ...), the same order the state uses;
+//               204 (the current player) never occurs
+//   [208, 283)  MaritimeTrade  (give_resource * 15 + amount_idx * 5 + want_resource)
+//               amount_idx: 0 = give 2, 1 = give 3, 2 = give 4
+//   283         EndTurn
+//   284         BuyDevCard
+//   [285, 290)  UseDevCard(dev_card)               (DevCard::ALL order)
+//   [290, 295)  YearOfPlentyGetResource(resource)
+//   [295, 300)  MonopolyGetResource(resource)
+//   300         RollDice (added 2026-12-04, at the end so that every older
+//               index keeps its meaning)
+pub const NUM_ACTIONS: usize = 301;
+
+fn dev_card_index(d: DevCard) -> usize {
+    d as usize - 5
+}
+
+pub fn action_to_index(action: &Action) -> usize {
+    match action {
+        Action::BuildRoad(id) => u8::from(*id) as usize,
+        Action::BuildStructure(Building::Settlement, id) => {
+            72 + u8::from(*id) as usize
+        }
+        Action::BuildStructure(Building::City, id) => {
+            126 + u8::from(*id) as usize
+        }
+        Action::DiscardResource(r) => 180 + *r as usize,
+        Action::MoveRobber(id) => 185 + u8::from(*id) as usize,
+        Action::StealCard(id) => 204 + u8::from(*id) as usize,
+        Action::MaritimeTrade((give_r, give_amt), want_r) => {
+            let amt_idx = (*give_amt - 2) as usize;
+            208 + (*give_r as usize) * 15 + amt_idx * 5 + (*want_r as usize)
+        }
+        Action::EndTurn => 283,
+        Action::BuyDevCard => 284,
+        Action::UseDevCard(d) => 285 + dev_card_index(*d),
+        Action::YearOfPlentyGetResource(r) => 290 + *r as usize,
+        Action::MonopolyGetResource(r) => 295 + *r as usize,
+        Action::RollDice => 300,
+    }
+}
+
+pub fn index_to_action(index: usize) -> Action {
+    match index {
+        0..72 => Action::BuildRoad((index as u8).into()),
+        72..126 => Action::BuildStructure(
+            Building::Settlement,
+            ((index - 72) as u8).into(),
+        ),
+        126..180 => {
+            Action::BuildStructure(Building::City, ((index - 126) as u8).into())
+        }
+        180..185 => Action::DiscardResource(Resource::ALL[index - 180]),
+        185..204 => Action::MoveRobber(((index - 185) as u8).into()),
+        204..208 => {
+            Action::StealCard(RelativePlayerId::from_index((index - 204) as u8))
+        }
+        208..283 => {
+            let offset = index - 208;
+            let give_r = Resource::ALL[offset / 15];
+            let amt_idx = (offset % 15) / 5;
+            let want_r = Resource::ALL[offset % 5];
+            Action::MaritimeTrade((give_r, (amt_idx + 2) as u8), want_r)
+        }
+        283 => Action::EndTurn,
+        284 => Action::BuyDevCard,
+        285..290 => Action::UseDevCard(DevCard::from_array_index(index - 285)),
+        290..295 => Action::YearOfPlentyGetResource(Resource::ALL[index - 290]),
+        295..300 => Action::MonopolyGetResource(Resource::ALL[index - 295]),
+        300 => Action::RollDice,
+        _ => panic!("invalid action index: {index}"),
+    }
+}
+
+// State vector layout (2033 floats), encoded from the current player's perspective.
+// "Rotated player index" = (player_id - current_player + 4) % 4, so index 0 is
+// always the current player, index 1 is the next player to act, etc.
+//
+//   [  0,  288)  Road ownership:        72 * one-hot[4]
+//   [288,  504)  Settlement ownership:  54 * one-hot[4]
+//   [504,  720)  City ownership:        54 * one-hot[4]
+//   [720,  725)  Current player resource counts per resource (count / 10, clipped at 1)
+//   [725,  728)  Other players' total resource counts (count / 20, clipped at 1),
+//                rotated so index 0 is the next player after current
+//   [728,  732)  Longest road holder: one-hot[4] (all zero if nobody holds it)
+//   [732, 1920)  Node features: 54 * [22]. Per node:
+//                  [0, 5)   pips per resource from adjacent tiles / 15, in
+//                           Resource::ALL order (pips = ways two dice roll
+//                           the tile's number: 2 and 12 -> 1, 6 and 8 -> 5)
+//                  [5, 15)  adjacent tiles per dice number / 2, in order
+//                           2, 3, 4, 5, 6, 8, 9, 10, 11, 12
+//                  15       1 if the robber is on an adjacent producing tile
+//                  [16, 22) port at this node: one-hot over brick, lumber,
+//                           ore, grain, wool (2:1) and 3:1; all zero if none
+//   [1920, 1970) Current player's cards received per (resource, dice number):
+//                5 * [10], resource-major in Resource::ALL order, same dice
+//                order as above (count / 4, clipped at 1). Respects the robber,
+//                so it shows what the player is paid in on each roll.
+//   [1970, 1976) Ports the current player owns: multi-hot, same port order.
+//   [1976, 1982) Phase: one-hot over initial settlement, initial road,
+//                discard, move robber, steal, normal turn (the seventh
+//                phase, before the roll, is at 2031)
+//   [1982, 1985) Dev card being resolved: one-hot over road building, year of
+//                plenty, monopoly (all zero if none)
+//   1985         Cards the current player still has to discard / 10, clipped
+//   [1986, 1991) Current player's playable dev cards / 5, clipped, in
+//                DevCard::ALL order (knight, VP, road building, year of
+//                plenty, monopoly)
+//   [1991, 1996) Current player's dev cards bought this turn / 2, clipped
+//   1996         1 if the current player already played a dev card this turn
+//   [1997, 2001) VPs / 10, rotated. Index 0 is the current player's full VP
+//                (including its VP cards); the others are public VPs only
+//                (buildings, longest road, largest army)
+//   [2001, 2005) Knights played / 7, clipped, rotated
+//   [2005, 2009) Largest army holder: one-hot[4], rotated
+//   [2009, 2013) Longest road length / 15, rotated
+//   [2013, 2016) Other players' dev card counts (held + bought this turn) / 5,
+//                clipped, rotated so index 0 is the next player after current
+//   [2016, 2031) Other players' estimated resource counts: 3 * [5], rotated so
+//                index 0 is the next player after current, each in
+//                Resource::ALL order. Expected count / 10, clipped at 1 (the
+//                current player's own counts use the same scale). Estimated
+//                from public information only (see bayesian_estimate.rs).
+//                Added 2026-11-07: checkpoints trained on the 2016-float
+//                state read only the first 2016 floats.
+//   2031         1 in the BeforeRoll phase: the turn has started, the dice
+//                haven't been rolled, and the player may play a dev card
+//                first. The rest of the phase one-hot is zero then.
+//   2032         1 while the current turn hasn't rolled yet: BeforeRoll, or a
+//                dev card played in it (and its robber move) still resolving
+//   Added 2026-12-04, at the end so that checkpoints trained on the
+//   2031-float state can read only the first 2031 floats.
+pub const STATE_VEC_LEN: usize = 2033;
+
+// Pips for dice numbers 2..=12: the number of two-dice combinations that roll
+// each number.
+const PIPS: [f32; 11] = [1., 2., 3., 4., 5., 6., 5., 4., 3., 2., 1.];
+
+// Slot of a dice number in the 10-wide per-number features (7 has none).
+fn dice_slot(dice: u8) -> usize {
+    if dice < 7 {
+        dice as usize - 2
+    } else {
+        dice as usize - 3
+    }
+}
+
+pub fn state_to_vec(state: State) -> Vec<f32> {
+    let current = u8::from(state.current_player);
+    let rotate = |p: PlayerId| ((u8::from(p) + 4 - current) % 4) as usize;
+
+    let mut v = Vec::with_capacity(STATE_VEC_LEN);
+
+    // Roads: 72 * one-hot[4].
+    for road in &state.board.roads {
+        let start = v.len();
+        v.extend([0.0f32; 4]);
+        if let Some(p) = road.get() {
+            v[start + rotate(p)] = 1.0;
+        }
+    }
+
+    // Settlements: 54 * one-hot[4].
+    for structure in &state.board.structures {
+        let start = v.len();
+        v.extend([0.0f32; 4]);
+        if let Some((Building::Settlement, p)) = structure.get() {
+            v[start + rotate(p)] = 1.0;
+        }
+    }
+
+    // Cities: 54 * one-hot[4].
+    for structure in &state.board.structures {
+        let start = v.len();
+        v.extend([0.0f32; 4]);
+        if let Some((Building::City, p)) = structure.get() {
+            v[start + rotate(p)] = 1.0;
+        }
+    }
+
+    // Current player's resource breakdown.
+    let current_idx = current as usize;
+    for i in 0..5 {
+        let count = state.player_cards[current_idx][i] as f32;
+        v.push((count / 10.0).min(1.0));
+    }
+
+    // Other players' total resources, rotated (next player first).
+    for offset in 1..4 {
+        let p_idx = (current_idx + offset) % 4;
+        let total: u8 = state.player_cards[p_idx].iter().sum();
+        v.push((total as f32 / 20.0).min(1.0));
+    }
+
+    // Longest road holder: one-hot[4].
+    let start = v.len();
+    v.extend([0.0f32; 4]);
+    if let Some((p, _)) = state.longest_road {
+        v[start + rotate(p)] = 1.0;
+    }
+
+    // Node features: 54 * [22]. Pips per resource say what a node produces
+    // and how often; the per-number counts say which rolls pay out, so the
+    // agent can tell spreading its numbers from stacking them.
+    for node in 0..54u8 {
+        let start = v.len();
+        v.extend([0.0f32; 22]);
+        if let Some(port) = port_at_node(node.into()) {
+            v[start + 16 + port as usize] = 1.0;
+        }
+        for (dice, resource, has_robber) in
+            state.board.get_tiles_near_node_id(node.into())
+        {
+            v[start + resource as usize] += PIPS[dice as usize - 2] / 15.0;
+            v[start + 5 + dice_slot(dice)] += 0.5;
+            if has_robber {
+                v[start + 15] = 1.0;
+            }
+        }
+    }
+
+    // Current player's cards received per (resource, dice number).
+    let start = v.len();
+    v.extend([0.0f32; 50]);
+    for dice in (2..=12u8).filter(|&d| d != 7) {
+        for (player, resource, cards) in
+            state.board.get_matching_resources(dice)
+        {
+            if player == state.current_player {
+                v[start + resource as usize * 10 + dice_slot(dice)] +=
+                    cards as f32 / 4.0;
+            }
+        }
+    }
+    for x in &mut v[start..] {
+        *x = x.min(1.0);
+    }
+
+    // Ports the current player owns.
+    let start = v.len();
+    v.extend([0.0f32; 6]);
+    for (node, structure) in state.board.structures.iter().enumerate() {
+        if let Some((_, p)) = structure.get()
+            && p == state.current_player
+            && let Some(port) = port_at_node((node as u8).into())
+        {
+            v[start + port as usize] = 1.0;
+        }
+    }
+
+    // Phase: one-hot[6]. All zero once the game has ended.
+    let phase_slot = match state.phase {
+        Phase::InitialSettlementPlacement => Some(0),
+        Phase::InitialRoadPlacement => Some(1),
+        Phase::Discard { .. } => Some(2),
+        Phase::MoveRobber => Some(3),
+        Phase::StealResource => Some(4),
+        Phase::ContinueAction => Some(5),
+        // Encoded at the end of the state (2031); see the layout.
+        Phase::BeforeRoll | Phase::GameEnded => None,
+    };
+    let start = v.len();
+    v.extend([0.0f32; 6]);
+    if let Some(slot) = phase_slot {
+        v[start + slot] = 1.0;
+    }
+
+    // Dev card being resolved: one-hot[3].
+    let start = v.len();
+    v.extend([0.0f32; 3]);
+    match state.pending_dev_card {
+        Some(DevCard::RoadBuilding) => v[start] = 1.0,
+        Some(DevCard::YearOfPlenty) => v[start + 1] = 1.0,
+        Some(DevCard::Monopoly) => v[start + 2] = 1.0,
+        _ => {}
+    }
+
+    // Cards the current player still has to discard.
+    let to_discard = match state.phase {
+        Phase::Discard { target_counts } => {
+            let hand: u8 = state.player_cards[current_idx].iter().sum();
+            hand.saturating_sub(target_counts[current_idx])
+        }
+        _ => 0,
+    };
+    v.push((to_discard as f32 / 10.0).min(1.0));
+
+    // Current player's dev cards: playable, then bought this turn.
+    for &count in &state.dev_cards[current_idx] {
+        v.push((count as f32 / 5.0).min(1.0));
+    }
+    for &count in &state.dev_cards_bought[current_idx] {
+        v.push((count as f32 / 2.0).min(1.0));
+    }
+    v.push(if state.used_dev_card_this_turn {
+        1.0
+    } else {
+        0.0
+    });
+
+    // VPs, rotated. Only the current player's own VP cards are visible.
+    for offset in 0..4 {
+        let p_idx = (current_idx + offset) % 4;
+        let vp = match offset {
+            0 => state.vps[p_idx],
+            _ => state.public_vps[p_idx],
+        };
+        v.push(vp as f32 / 10.0);
+    }
+
+    // Knights played, rotated.
+    for offset in 0..4 {
+        let p_idx = (current_idx + offset) % 4;
+        v.push((state.knights_played[p_idx] as f32 / 7.0).min(1.0));
+    }
+
+    // Largest army holder: one-hot[4].
+    let start = v.len();
+    v.extend([0.0f32; 4]);
+    if let Some((p, _)) = state.largest_army {
+        v[start + rotate(p)] = 1.0;
+    }
+
+    // Longest road length per player, rotated.
+    for offset in 0..4 {
+        let p_idx = (current_idx + offset) % 4;
+        v.push(state.road_lengths[p_idx] as f32 / 15.0);
+    }
+
+    // Other players' dev card counts, rotated (next player first).
+    for offset in 1..4 {
+        let p_idx = (current_idx + offset) % 4;
+        let held: u8 = state.dev_cards[p_idx].iter().sum();
+        let bought: u8 = state.dev_cards_bought[p_idx].iter().sum();
+        v.push(((held + bought) as f32 / 5.0).min(1.0));
+    }
+
+    // Other players' estimated resource counts, rotated (next player first).
+    for row in &state.card_estimates {
+        for &count in row {
+            v.push((count / 10.0).min(1.0));
+        }
+    }
+
+    // Before the roll: the BeforeRoll phase, then whether the dice are
+    // still to be rolled this turn.
+    v.push(if state.phase == Phase::BeforeRoll {
+        1.0
+    } else {
+        0.0
+    });
+    v.push(if state.awaiting_roll { 1.0 } else { 0.0 });
+
+    debug_assert_eq!(v.len(), STATE_VEC_LEN);
+    v
+}

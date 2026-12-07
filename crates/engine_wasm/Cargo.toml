@@ -1,0 +1,14 @@
+[package]
+name = "engine_wasm"
+version = "0.1.0"
+edition = "2024"
+description = "WebAssembly bindings for the in-browser game client (play/)."
+
+[lib]
+name = "catan_engine_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rcatan = { path = "../engine", features = ["json"] }
+# Pinned to the installed wasm-bindgen CLI: the two must match exactly.
+wasm-bindgen = "=0.2.127"

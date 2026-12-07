@@ -1,0 +1,17 @@
+{
+  "name": "@rcatan/engine-wasm",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "The game engine as WebAssembly (crates/engine_wasm). `pnpm build` generates pkg/.",
+  "exports": {
+    ".": {
+      "types": "./pkg/catan_engine_wasm.d.ts",
+      "default": "./pkg/catan_engine_wasm.js"
+    },
+    "./engine.wasm": "./pkg/catan_engine_wasm_bg.wasm"
+  },
+  "scripts": {
+    "build": "cargo build --release -p engine_wasm --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg ../../target/wasm32-unknown-unknown/release/catan_engine_wasm.wasm"
+  }
+}
