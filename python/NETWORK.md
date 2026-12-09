@@ -132,7 +132,75 @@ actor head scores roads from their two end nodes, settlements and cities from
 their node, and the other actions from a summary of the board. The actor and
 critic are separate networks.
 
-### 20261205-222940: actor weight decay (current best: iteration 900)
+### 20261206-215919: 1500 iterations (current best)
+
+- **Tests:** whether a longer run with a slower learning-rate decay keeps
+  improving. In 222940, resuming at the minimum learning rate didn't.
+- **Changes from 222940:** 1500 iterations in one run, with linear decay
+  from 1e-4 to 3e-5 spread over 1500 instead of 900. Baseline: 222940's
+  `actor_iter_900.pt`, played 2 vs 2. Everything else the same as 222940's
+  iterations 1-900: actor weight decay 0.01, privileged critic, 128 games,
+  2 actor passes and 1 critic pass, VP fade 150:450. No resume. Run from
+  `26a850b` with uncommitted changes.
+- **Result:**
+  - vs baseline (2 vs 2), by 100-iteration block: 15.5%, 30.8%, 34.2%,
+    37.8%, 40.8%, 45.1%, 45.3%, 45.5%, 48.1%, 47.9%, 48.0%, 50.1%, 50.0%,
+    49.6%, 50.3%. Level at about 50% from iteration 1100 on.
+  - Entropy came down more slowly with the slower decay (0.354 vs 0.297
+    over 801-900) and reached 0.294 by 1401-1500.
+  - The weight norm levelled at about 45.3 from iteration 700, a little above
+    222940's 43.4. As in 222940, the actor gradient norm and the share of
+    steps clipped rose as the learning rate fell: 1.49 and 5.0% over
+    1401-1500. KL fell from 0.0075 to 0.0031 (max 0.0080).
+  - `ev_mc` 0.253 over 1401-1500, against 0.260 for 222940 over 801-900.
+    Steps to beat random bots 156.5 vs 153.6.
+  - About 7 h 42 min, 18.5 s per iteration.
+- **Head-to-head at 1500 vs 222940 iteration 900** (`train.compare`, 5000
+  games per matchup):
+  - 1 215919 vs 3 222940: 26.7% ± 1.2% (parity 25%).
+  - 1 222940 vs 3 215919: 21.6% ± 1.1% (parity 25%).
+  - 2 vs 2: 53.6% ± 1.4% (parity 50%). VP per seat 7.17 vs 7.01.
+  - The new run wins all three matchups, and none of the intervals includes
+    parity. The validation curve put it at only about 50% against the same
+    opponent. That evaluation uses fewer games on fixed boards.
+- **Verdict:** about +3.6 points over 222940 iteration 900 in 2 vs 2, the
+  second measurable gain in this series. The best checkpoint is now
+  `actor_latest.pt` (iteration 1500). Still open: how much of the gain comes
+  from the extra iterations and how much from the slower decay. To find
+  out, compare `actor_iter_900.pt` from this run against 222940 iteration
+  900.
+
+### 20261206-150746: stronger actor weight decay (0.03)
+
+- **Tests:** whether more decay than 222940's 0.01 helps more.
+- **Changes from 222940:** `--actor-weight-decay 0.03`. Baseline: 222940's
+  `actor_iter_900.pt`, played 2 vs 2. Everything else the same: privileged
+  critic, 128 games, 2 actor passes and 1 critic pass, linear decay from
+  1e-4 to 3e-5 over 900 iterations, VP fade 150:450. Run from `348b0b6`
+  with the privileged-critic, weight-decay and resume changes not yet
+  committed.
+- **Result:**
+  - The weight norm fell throughout (37.5 to 34.5) instead of levelling
+    off. Entropy stayed higher: 0.347 vs 0.297 over 801-900.
+  - The gradient rose as the weights shrank, as the LayerNorm explanation
+    in 222940 predicts: actor gradient norm 0.86 to 1.88, and the share of
+    steps clipped at 2.0 rose to 30% over 801-900 (41% by iteration 900).
+    The clip was then cutting the learning rate, not trimming outliers.
+    Single-batch spikes reached 42 (iteration 530); KL stayed under
+    0.0087.
+  - `ev_mc` 0.265 vs 0.260, the same.
+  - vs baseline (2 vs 2), by 100-iteration block: 14.1%, 28.8%, 33.3%,
+    35.5%, 37.6%, 45.0%, 46.1%, 47.6%, 49.5%. Behind 222940 against its own
+    baseline in every block from 101. Steps to beat random bots 156.9 vs
+    153.6.
+- **Head-to-head vs 222940 iteration 900** (2 vs 2, 1000 games each on the
+  validation boards and seeds 777, 1234, 4321): 49.2%, 49.0%, 51.3%, 50.7%,
+  so 50.1% ± 0.8% over 4000 games. VP margin -0.05 ± 0.04.
+- **Verdict:** no better than 0.01, and it learned more slowly. 0.01 stays
+  the setting; more decay mostly turns into gradient clipping. 222940
+  iteration 900 is still the best.
+
+### 20261205-222940: actor weight decay (best until 215919: iteration 900)
 
 - **Tests:** whether decoupled weight decay on the actor stops the weight
   growth seen in every run (41.7 to 53.6 in 234940), keeps entropy up and
@@ -163,7 +231,7 @@ critic are separate networks.
     and 0.656 without, at smaller weights. So weight growth was not what
     raised the gradient in 234940. Likely cause: the encoder's layers feed
     LayerNorms, which are scale-invariant, so their gradients scale with
-    1/‖W‖ and decay raises them. Not verified. KL stayed normal (max
+    1/‖W‖ and decay raises them. 150746 (0.03) fits this. KL stayed normal (max
     0.0078).
   - `ev_mc` 0.260 vs 0.263, the same.
   - vs baseline (2 vs 2), by 100-iteration block from 601: 49.7%, 52.9%,

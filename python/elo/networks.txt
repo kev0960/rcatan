@@ -1,0 +1,37 @@
+# Networks rated by `python -m train.elo`, one per line: a run name under
+# checkpoints/ (its actor_latest.pt) or a path to an actor .pt.
+# To rate a new run, add a line here and run the script again.
+
+20261031-083317                               # ff
+20261031-092834                               # ff
+20261031-223536                               # graph
+20261031-225020                               # graph
+20261101-120905                               # ff
+20261101-123034                               # ff
+20261101-125508                               # graph
+20261101-185907                               # ff
+20261101-194612                               # graph
+20261101-215109                               # graph
+20261102-203517                               # ff
+20261102-211405                               # graph
+20261102-230211                               # graph
+20261103-080935                               # graph
+20261103-082357                               # graph
+20261103-105716                               # graph
+20261103-115058                               # graph
+20261105-205443                               # graph/transformer
+20261105-210942                               # graph/transformer
+20261105-222120                               # graph/transformer
+20261106-075928                               # graph/transformer
+20261106-221927                               # graph/entity-robber
+20261107-101800                               # ff/entity
+20261107-155220                               # graph/entity-robber
+20261107-194817                               # graph/transformer-wired
+20261108-091805                               # graph/entity-robber
+20261204-221724                               # ff/entity
+20261204-234940                               # graph/entity-robber
+20261205-102239                               # graph/entity-robber
+20261205-222940                               # graph/entity-robber
+20261206-150746                               # graph/entity-robber
+20261206-215919                               # graph/entity-robber
+checkpoints/20261205-222940/actor_iter_900.pt # graph/entity-robber, best checkpoint of 222940

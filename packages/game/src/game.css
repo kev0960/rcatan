@@ -263,8 +263,10 @@ header h1 { margin: 0; font-size: 22px; }
 /* ---------- playback animations ---------- */
 /* Durations divide by the replay speed (--fx-speed, set on .layout); each
    stays under 0.8s at 1x. */
-.board-stage { position: relative; align-self: flex-start; }
-.board-svg { display: block; }
+.board-stage { position: relative; align-self: flex-start; width: 100%; }
+/* Scales down with the column; maxWidth (set inline) keeps the native size. */
+.board-svg { display: block; width: 100%; height: auto; touch-action: manipulation; }
+.hit-area { cursor: pointer; }
 
 .playback-controls { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; }
 .playback-controls button {
@@ -524,4 +526,20 @@ header h1 { margin: 0; font-size: 22px; }
 @keyframes tile-glow {
   0%, 100% { filter: brightness(1); stroke: #163b5a; }
   30% { filter: brightness(1.45) drop-shadow(0 0 6px #fff6b0); stroke: #fff6b0; }
+}
+
+/* Phones and narrow windows: one column, the board scaled to fit, then the
+   players as a compact 2×2 grid right under it. */
+@media (max-width: 860px) {
+  .app { padding: 8px; }
+  header { flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  header h1 { font-size: 18px; }
+  .controls button { padding: 6px 8px; font-size: 12px; }
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .board-stage { align-self: center; }
+  .status { font-size: 13px; }
+  .sidebar { gap: 10px; }
+  .players { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .player { padding: 6px 8px; min-width: 0; }
+  .player .cards { flex-wrap: wrap; gap: 4px 8px; font-size: 12px; }
 }

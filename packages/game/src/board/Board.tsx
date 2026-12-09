@@ -86,6 +86,10 @@ function buildSuggestions(top: DecodedAction[]): SuggestionSets {
   return sets;
 }
 
+// Invisible touch targets around clickable roads and nodes. Small enough
+// that neighbours (about 28px apart) don't overlap much.
+const HIT_WIDTH = 18;
+const HIT_RADIUS = 14;
 const TOKEN_RADIUS = HEX_RADIUS * 0.32;
 const PIP_SPACING = 4.2;
 
@@ -163,7 +167,7 @@ export function Board({
       width={BOARD_WIDTH}
       height={BOARD_HEIGHT}
       viewBox={`0 0 ${BOARD_WIDTH} ${BOARD_HEIGHT}`}
-      style={{ background: "#1f4e79", borderRadius: 8 }}
+      style={{ background: "#1f4e79", borderRadius: 8, maxWidth: BOARD_WIDTH }}
     >
       {/* Tiles */}
       {tiles.map((t) => {
@@ -314,7 +318,7 @@ export function Board({
               ? 6
               : 3;
         const isNew = fx?.newRoad === r.roadId && owner !== undefined;
-        return (
+        const line = (
           <line
             key={isNew ? `road-${r.roadId}-${fx!.key}` : `road-${r.roadId}`}
             className={isNew ? "fx-road" : undefined}
@@ -340,6 +344,24 @@ export function Board({
               clickIdx !== undefined ? () => onAction(clickIdx) : undefined
             }
           />
+        );
+        if (clickIdx === undefined) return line;
+        // A wider invisible stroke so the road is easy to hit on a touch screen.
+        return (
+          <g key={`road-${r.roadId}`}>
+            {line}
+            <line
+              className="hit-area"
+              x1={r.x1}
+              y1={r.y1}
+              x2={r.x2}
+              y2={r.y2}
+              stroke="transparent"
+              strokeWidth={HIT_WIDTH}
+              strokeLinecap="round"
+              onClick={() => onAction(clickIdx)}
+            />
+          </g>
         );
       })}
 
@@ -406,17 +428,17 @@ export function Board({
 
         if (click !== undefined) {
           return (
-            <circle
-              key={`node-${n.nodeId}`}
-              cx={n.x}
-              cy={n.y}
-              r={9}
-              fill="rgba(255,255,255,0.9)"
-              stroke="#222"
-              strokeWidth={1}
-              style={{ cursor: "pointer" }}
-              onClick={() => onAction(click)}
-            />
+            <g key={`node-${n.nodeId}`} onClick={() => onAction(click)}>
+              <circle
+                cx={n.x}
+                cy={n.y}
+                r={9}
+                fill="rgba(255,255,255,0.9)"
+                stroke="#222"
+                strokeWidth={1}
+              />
+              <circle className="hit-area" cx={n.x} cy={n.y} r={HIT_RADIUS} fill="transparent" />
+            </g>
           );
         }
 

@@ -267,6 +267,36 @@ uv run python -m train.compare 20261101-125508 checkpoints/20261101-123034/actor
 It plays 1 A vs 3 B and 1 B vs 3 A (parity 25%), then 2 A vs 2 B (parity
 50%), and prints each win rate with a 95% confidence interval.
 
+Rate trained actors on one global Elo scale, from 4-player free-for-all
+games (4 different networks at each table). The participants are listed in
+`elo/networks.txt`, one run name or actor `.pt` per line.
+
+Each network is the focus of 100 tables (`--tables`). A table is that
+network and 3 others picked at random, playing 100 games (`--games`). The
+seating rotates from game to game, so each network plays every seat equally
+often. Every network plays at least 10,000 games as the focus, plus the
+tables where it was picked as an opponent. The ratings are a Plackett-Luce
+fit of who won each game (Bradley-Terry extended to 4 players), on the Elo
+scale with 20261031-083317 anchored at 1000.
+
+```sh
+uv run --no-sync python -m train.elo
+```
+
+- Results are stored in `elo/tables.csv` and never replayed. To rate a new
+  run, add it to `elo/networks.txt` and run the same command: it plays only
+  the new run's 100 tables, then refits the whole table into
+  `elo/ratings.csv`. Older ratings can move a little each time.
+- A table is played again if one of its checkpoint files has changed, so
+  rate a run after it finishes, not while it's still training.
+- Keep `--games` the same across runs. Tables played with a different count
+  aren't reused.
+- Tables are played 50 at a time in one engine batch (`--batch`). The
+  `tables` bar shows overall progress. The `games` bar shows the current
+  batch (50 tables x 100 games = 5000 games) and starts over for each batch.
+  A full run over 33 networks (3300 tables) takes about 45 minutes.
+- An interrupted run keeps every batch it finished. Run it again to carry on.
+
 Benchmark a trained actor against [catanatron](https://github.com/bcollazo/catanatron)'s
 bots, in catanatron's engine (`bench/catanatron/`). Install it once (the
 `bench` dependency group, pinned to a GitHub commit; the PyPI release lacks
