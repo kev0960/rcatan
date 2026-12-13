@@ -87,6 +87,11 @@ pub struct FullState {
     pub road_lengths: [u8; 4],
     // Dev cards held per player (playable + bought this turn).
     pub dev_card_counts: [u8; 4],
+    // Each player's dev cards by kind, indexed like `DevCard::ALL`: the
+    // playable hand, and the ones bought this turn (playable from the next).
+    // Hidden information: the UI shows only the human's own.
+    pub dev_hands: [[u8; 5]; 4],
+    pub dev_bought: [[u8; 5]; 4],
     // Resource cards left in the bank, indexed like `Resource::ALL`.
     pub bank: [u8; 5],
     // Dev cards left in the deck (the total only: which kinds remain is

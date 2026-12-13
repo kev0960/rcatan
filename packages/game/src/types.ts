@@ -33,7 +33,21 @@ export interface PlayerInfo {
     grain: number;
     wool: number;
   };
+  // Dev cards by kind: the playable hand, and those bought this turn
+  // (playable from the next). Only the human's own while the game runs;
+  // missing from servers built before the engine exported them.
+  dev_hand?: DevCounts;
+  dev_bought?: DevCounts;
 }
+
+export type DevCardKind =
+  | "knight"
+  | "victory_point"
+  | "road_building"
+  | "year_of_plenty"
+  | "monopoly";
+
+export type DevCounts = Record<DevCardKind, number>;
 
 export type Phase =
   | "initial_settlement_placement"

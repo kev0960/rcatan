@@ -24,6 +24,8 @@ interface Props {
   fx?: BoardFx;
   /** Node ids next to every corner (a debugging aid). */
   showNodeLabels?: boolean;
+  /** A move to spotlight on the board (the bot hint under the pointer). */
+  highlight?: DecodedAction | null;
 }
 
 interface ClickableSets {
@@ -115,6 +117,7 @@ export function Board({
   svgRef,
   fx,
   showNodeLabels = true,
+  highlight = null,
 }: Props) {
   const tiles = useMemo(() => tilePositions(), []);
   const nodes = useMemo(() => nodePositions(), []);
@@ -469,6 +472,15 @@ export function Board({
         );
       })}
 
+      {highlight && (
+        <HighlightMark
+          action={highlight}
+          tiles={tiles}
+          nodes={nodes}
+          roads={roads}
+        />
+      )}
+
       {ripple && (
         <circle
           key={`ripple-${fx!.key}`}
@@ -499,4 +511,84 @@ export function Board({
       ))}
     </svg>
   );
+}
+
+const HIGHLIGHT_COLOR = "#ffeb3b";
+
+/** A pulsing glow over the road, corner or hex a move acts on. Drawn above
+ * everything else and click-through, so the board stays usable under it. */
+function HighlightMark({
+  action,
+  tiles,
+  nodes,
+  roads,
+}: {
+  action: DecodedAction;
+  tiles: ReturnType<typeof tilePositions>;
+  nodes: ReturnType<typeof nodePositions>;
+  roads: ReturnType<typeof roadPositions>;
+}) {
+  if (action.kind === "build_road" && action.road_id !== undefined) {
+    const r = roads[action.road_id];
+    if (!r) return null;
+    return (
+      <g className="hint-highlight" pointerEvents="none">
+        <line
+          x1={r.x1}
+          y1={r.y1}
+          x2={r.x2}
+          y2={r.y2}
+          stroke={HIGHLIGHT_COLOR}
+          strokeWidth={16}
+          strokeOpacity={0.35}
+          strokeLinecap="round"
+        />
+        <line
+          x1={r.x1}
+          y1={r.y1}
+          x2={r.x2}
+          y2={r.y2}
+          stroke={HIGHLIGHT_COLOR}
+          strokeWidth={7}
+          strokeLinecap="round"
+        />
+      </g>
+    );
+  }
+  if (
+    (action.kind === "build_settlement" || action.kind === "build_city") &&
+    action.node_id !== undefined
+  ) {
+    const n = nodes[action.node_id];
+    if (!n) return null;
+    return (
+      <g className="hint-highlight" pointerEvents="none">
+        <circle cx={n.x} cy={n.y} r={18} fill={HIGHLIGHT_COLOR} fillOpacity={0.3} />
+        <circle
+          cx={n.x}
+          cy={n.y}
+          r={14}
+          fill="none"
+          stroke={HIGHLIGHT_COLOR}
+          strokeWidth={4}
+        />
+      </g>
+    );
+  }
+  if (action.kind === "move_robber" && action.tile_id !== undefined) {
+    const t = tiles[action.tile_id];
+    if (!t) return null;
+    return (
+      <g className="hint-highlight" pointerEvents="none">
+        <polygon
+          points={t.polygon}
+          fill={HIGHLIGHT_COLOR}
+          fillOpacity={0.25}
+          stroke={HIGHLIGHT_COLOR}
+          strokeWidth={6}
+        />
+      </g>
+    );
+  }
+  return null;
 }

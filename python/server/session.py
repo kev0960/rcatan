@@ -194,11 +194,13 @@ class GameSession:
         self._advance_until_human_or_end()
 
     def _mask_player(self, p: dict[str, Any]) -> dict[str, Any]:
-        """Hide opponents' VP cards while the game is running: they only see
-        public VPs (buildings, longest road, largest army)."""
+        """Hide opponents' dev cards while the game is running: they only see
+        public VPs (buildings, longest road, largest army) and how many dev
+        cards each holds, not which."""
         if self.finished or p["id"] == self.human_seat:
             return p
-        return {**p, "vp": p["public_vp"]}
+        hidden = {k: v for k, v in p.items() if k not in ("dev_hand", "dev_bought")}
+        return {**hidden, "vp": p["public_vp"]}
 
     def _masked_state(self) -> dict[str, Any]:
         if self.finished and self.final_state is not None:

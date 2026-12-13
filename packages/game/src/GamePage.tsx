@@ -5,7 +5,13 @@ import { RESOURCE_GLYPHS } from "./fx/flights";
 import { DiceOverlay, Toast } from "./fx/Overlay";
 import { usePlayback, type Speed } from "./fx/playback";
 import { isMuted, setMuted } from "./fx/sound";
-import type { DecodedAction, FullState, GameView } from "./types";
+import type {
+  DecodedAction,
+  DevCardKind,
+  FullState,
+  GameView,
+  PlayerInfo,
+} from "./types";
 import "./game.css";
 
 /** Where game views come from: the only thing that differs between the
@@ -107,6 +113,49 @@ function WinnerBanner({ view }: { view: GameView }) {
   );
 }
 
+const DEV_CARD_INFO: { kind: DevCardKind; glyph: string; name: string }[] = [
+  { kind: "knight", glyph: "⚔️", name: "Knight" },
+  { kind: "victory_point", glyph: "⭐", name: "Victory Point" },
+  { kind: "road_building", glyph: "🛣️", name: "Road Building" },
+  { kind: "year_of_plenty", glyph: "🎁", name: "Year of Plenty" },
+  { kind: "monopoly", glyph: "💰", name: "Monopoly" },
+];
+
+/** Dev cards by kind. Ones bought this turn are marked "new": they can't be
+ * played until the next turn. */
+function DevHand({ p }: { p: PlayerInfo }) {
+  if (!p.dev_hand && !p.dev_bought) return null;
+  const chips = DEV_CARD_INFO.flatMap(({ kind, glyph, name }) => {
+    const held = p.dev_hand?.[kind] ?? 0;
+    const fresh = p.dev_bought?.[kind] ?? 0;
+    const out = [];
+    if (held > 0) {
+      out.push(
+        <span key={kind} className="dev-chip" title={name}>
+          {glyph} {name}
+          {held > 1 && ` ×${held}`}
+        </span>,
+      );
+    }
+    if (fresh > 0) {
+      out.push(
+        <span
+          key={`${kind}-new-${fresh}`}
+          className="dev-chip dev-chip-new"
+          title={`${name}: bought this turn, playable from your next turn`}
+        >
+          {glyph} {name}
+          {fresh > 1 && ` ×${fresh}`}
+          <span className="dev-new">new</span>
+        </span>,
+      );
+    }
+    return out;
+  });
+  if (chips.length === 0) return null;
+  return <div className="dev-hand">{chips}</div>;
+}
+
 function PlayersPanel({
   view,
   state,
@@ -198,6 +247,7 @@ function PlayersPanel({
                 </span>
               )}
             </div>
+            {(isHuman || finished) && <DevHand p={p} />}
           </div>
         );
       })}
@@ -321,7 +371,14 @@ function LegalActionsPanel({
   );
 }
 
-function TopAiPanel({ view }: { view: GameView }) {
+function TopAiPanel({
+  view,
+  onHover,
+}: {
+  view: GameView;
+  /** The move under the pointer, to highlight on the board; null on leave. */
+  onHover: (move: DecodedAction | null) => void;
+}) {
   if (!view.is_human_turn || view.top_ai_moves.length === 0) return null;
   return (
     <div className="ai-panel">
@@ -330,7 +387,12 @@ function TopAiPanel({ view }: { view: GameView }) {
         {view.top_ai_moves.map((m, i) => {
           const onBoard = isBoardAction(m);
           return (
-            <li key={i}>
+            <li
+              key={i}
+              className={onBoard ? "on-board" : undefined}
+              onMouseEnter={onBoard ? () => onHover(m) : undefined}
+              onMouseLeave={onBoard ? () => onHover(null) : undefined}
+            >
               <span className={`rank rank-${i}`}>#{i + 1}</span>
               <span>{m.label}</span>
               {m.logit !== undefined && (
@@ -346,7 +408,8 @@ function TopAiPanel({ view }: { view: GameView }) {
         })}
       </ol>
       <p className="hint">
-        On-board suggestions are also outlined in yellow on the board.
+        On-board suggestions are also outlined in yellow on the board; hover
+        one to spotlight it.
       </p>
     </div>
   );
@@ -440,8 +503,9 @@ export function GamePage({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [muted, setMutedState] = useState(isMuted);
+  const [hoveredHint, setHoveredHint] = useState<DecodedAction | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const pb = usePlayback(view, svgRef);
+  const pb = usePlayback(view);
 
   async function start(seat?: number) {
     setBusy(true);
@@ -464,6 +528,7 @@ export function GamePage({
     setError(null);
     try {
       const v = await driver.act(view, idx);
+      setHoveredHint(null);
       setView(v);
     } catch (e) {
       setError(String(e));
@@ -573,6 +638,7 @@ export function GamePage({
                   svgRef={svgRef}
                   fx={pb.boardFx}
                   showNodeLabels={showDebug}
+                  highlight={humanTurn && showBotHints ? hoveredHint : null}
                 />
                 {pb.dice && (
                   <DiceOverlay key={pb.dice.key} dice={pb.dice} speed={pb.speed} />
@@ -589,7 +655,7 @@ export function GamePage({
                 current={actor}
               />
               <BankPanel state={state} />
-              {humanTurn && showBotHints && <TopAiPanel view={view} />}
+              {humanTurn && showBotHints && <TopAiPanel view={view} onHover={setHoveredHint} />}
               {humanTurn && <LegalActionsPanel view={view} onPick={act} />}
               <ActionHistory view={view} historyLen={historyLen} />
             </aside>

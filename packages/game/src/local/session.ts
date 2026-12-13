@@ -206,7 +206,9 @@ export class LocalSession {
   /** Opponents' VP cards stay hidden while the game runs. */
   private maskPlayer(p: PlayerInfo): PlayerInfo {
     if (this.finished || p.id === this.humanSeat) return p;
-    return { ...p, vp: p.public_vp };
+    // Opponents' dev cards: how many, not which.
+    const { dev_hand: _hand, dev_bought: _bought, ...rest } = p;
+    return { ...rest, vp: p.public_vp };
   }
 
   private maskedState(): FullState {

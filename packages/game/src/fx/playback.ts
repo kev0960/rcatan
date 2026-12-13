@@ -7,10 +7,10 @@
 // animation from its entries (dice roll, build, robber, card movements),
 // show the frame, and wait a beat before the next one.
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { TILE_TO_NODE } from "../board/layout";
 import type { Frame, FullState, GameView, HistoryEntry } from "../types";
-import { bankPoint, boardCenter, flyCard, seatPoint } from "./flights";
+import { bankPoint, flyCard, seatPoint } from "./flights";
 import { sfx } from "./sound";
 
 export type Speed = 1 | 2 | 4;
@@ -64,10 +64,7 @@ function shownOf(view: GameView): Shown {
 let nextKey = 1;
 const key = () => nextKey++;
 
-export function usePlayback(
-  view: GameView | null,
-  svgRef: RefObject<SVGSVGElement | null>,
-) {
+export function usePlayback(view: GameView | null) {
   const [shown, setShown] = useState<Shown | null>(null);
   const [playing, setPlaying] = useState(false);
   const [boardFx, setBoardFx] = useState<BoardFx>({ key: 0 });
@@ -103,7 +100,6 @@ export function usePlayback(
         setTimeout(resolve, ms / speedRef.current),
       );
     const human = view.human_seat;
-    const svg = () => svgRef.current;
     const dur = (ms: number) => ms / speedRef.current;
     const name = (seat: number) => (seat === human ? "You" : `P${seat}`);
 
@@ -194,8 +190,10 @@ export function usePlayback(
             sfx.devCard();
             showToast(seat, `${name(seat)} played ${DEV_CARD_NAMES[kind] ?? kind}`);
             const from = seatPoint(seat);
-            const to = boardCenter(svg());
-            if (from && to) flyCard(from, to, { kind: "dev", duration: dur(550) });
+            const to = bankPoint("dev");
+            if (from && to) {
+              flyCard(from, to, { kind: "dev", duration: dur(550), arriveBank: "dev" });
+            }
             flyTransfers(prev.state, next.state, human);
             await wait(800);
           }

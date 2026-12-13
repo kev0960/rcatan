@@ -291,6 +291,8 @@ impl Game {
             largest_army: s.largest_army,
             road_lengths: s.road_lengths,
             dev_card_counts,
+            dev_hands: s.dev_cards,
+            dev_bought: s.dev_cards_bought,
             bank: s.bank,
             dev_cards_left: s.dev_cards_left,
             last_dice_roll: self.last_dice_roll,

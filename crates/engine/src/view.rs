@@ -7,6 +7,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Building;
+use crate::DevCard;
 use crate::FullState;
 use crate::Phase;
 use crate::Resource;
@@ -33,6 +34,24 @@ fn tile_resource_name(t: TileType) -> &'static str {
     }
 }
 
+pub fn dev_card_name(d: DevCard) -> &'static str {
+    match d {
+        DevCard::Knight => "knight",
+        DevCard::VictoryPoint => "victory_point",
+        DevCard::RoadBuilding => "road_building",
+        DevCard::YearOfPlenty => "year_of_plenty",
+        DevCard::Monopoly => "monopoly",
+    }
+}
+
+fn per_dev_card(counts: &[u8; 5]) -> Value {
+    let mut m = serde_json::Map::new();
+    for (i, d) in DevCard::ALL.into_iter().enumerate() {
+        m.insert(dev_card_name(d).into(), counts[i].into());
+    }
+    Value::Object(m)
+}
+
 fn per_resource(counts: &[u8; 5]) -> Value {
     let mut m = serde_json::Map::new();
     for r in Resource::ALL {
@@ -54,7 +73,10 @@ fn per_resource(counts: &[u8; 5]) -> Value {
 ///     "roads": [{road_id, player}],
 ///     "structures": [{node_id, building, player}],
 ///     "players": [{id, vp, public_vp, knights_played, road_length,
-///                  dev_cards, cards: {brick, lumber, ore, grain, wool}}],
+///                  dev_cards, cards: {brick, lumber, ore, grain, wool},
+///                  dev_hand: {knight, victory_point, road_building,
+///                             year_of_plenty, monopoly},
+///                  dev_bought: {same keys: bought this turn}}],
 ///     "bank": {brick, lumber, ore, grain, wool},
 ///     "dev_cards_left": int,
 ///   }
@@ -133,6 +155,8 @@ pub fn full_state_json(fs: &FullState) -> Value {
                 "road_length": fs.road_lengths[i],
                 "dev_cards": fs.dev_card_counts[i],
                 "cards": per_resource(&fs.player_cards[i]),
+                "dev_hand": per_dev_card(&fs.dev_hands[i]),
+                "dev_bought": per_dev_card(&fs.dev_bought[i]),
             })
         })
         .collect();

@@ -48,10 +48,6 @@ export function boardPoint(svg: SVGSVGElement | null, x: number, y: number): Pt 
   };
 }
 
-export function boardCenter(svg: SVGSVGElement | null): Pt | null {
-  return boardPoint(svg, BOARD_WIDTH / 2, BOARD_HEIGHT / 2);
-}
-
 function seatEl(seat: number): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-seat="${seat}"]`);
 }
