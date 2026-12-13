@@ -28,6 +28,7 @@ from train.network_graph import (
 from train.ppo import (
     ACTOR_INPUT_SIZE,
     PPO,
+    ResumeCheckpoint,
     TRAINING_STATE,
     RollFirstActor,
     find_resume_checkpoint,
@@ -460,7 +461,9 @@ def test_ppo_smoke_and_checkpoint_round_trip(network, tmp_path):
         saved["global_fusion"] = False
         torch.save(saved, path)
     head = "entity-robber" if network == "graph" else "entity"
-    assert find_resume_checkpoint(tmp_path) == (path, network, 3, head)
+    width = 128 if network == "graph" else None
+    saved_arch = ResumeCheckpoint(path, network, 3, head, STATE_LEN, width, True)
+    assert find_resume_checkpoint(tmp_path) == saved_arch
     loaded = load_actor(path, device="cpu")
     assert type(loaded) is type(ppo.actor)
 
@@ -476,7 +479,7 @@ def test_ppo_smoke_and_checkpoint_round_trip(network, tmp_path):
 
     training_path = tmp_path / TRAINING_STATE
     ppo.save_training_state(training_path, iteration=10)
-    assert find_resume_checkpoint(tmp_path) == (training_path, network, 3, head)
+    assert find_resume_checkpoint(tmp_path) == saved_arch._replace(path=training_path)
     resumed = PPO(batch_size=4, network=network)
     assert resumed.load_checkpoint(training_path) == (10, True)
     torch.testing.assert_close(resumed.actor.state_dict(), ppo.actor.state_dict())
@@ -487,6 +490,54 @@ def test_ppo_smoke_and_checkpoint_round_trip(network, tmp_path):
     torch.testing.assert_close(
         resumed.critic_optimizer.state_dict(), ppo.critic_optimizer.state_dict()
     )
+
+
+def test_graph_sizes_round_trip(tmp_path, monkeypatch):
+    from train import __main__ as cli
+
+    def settings(*flags, resume=None):
+        monkeypatch.setattr(sys, "argv", ["train", *flags])
+        args = cli.parse_args()
+        cli.resolve_network_settings(args, resume)
+        return args
+
+    defaults = settings()
+    assert (defaults.global_features, defaults.critic_hidden_size) == (177, 128)
+    args = settings("--global-features", "125", "--critic-hidden-size", "192")
+    ppo = PPO(
+        batch_size=2,
+        state_len=cli.TRAINING_STATE_LENS[args.global_features],
+        critic_hidden_size=args.critic_hidden_size,
+    )
+    actor_path = tmp_path / "actor_iter_3.pt"
+    ppo.save_actor(actor_path)
+    actor = load_actor(actor_path)
+    assert actor.encoder.state_len == BEFORE_ROLL_STATE_LEN
+    torch.testing.assert_close(actor.state_dict(), ppo.actor.state_dict())
+
+    ppo.save_training_state(tmp_path / TRAINING_STATE, iteration=3)
+    resume = find_resume_checkpoint(tmp_path)
+    restored = settings(resume=resume)
+    assert (restored.global_features, restored.critic_hidden_size) == (125, 192)
+    resumed = PPO(
+        batch_size=2,
+        state_len=resume.state_len,
+        critic_hidden_size=resume.critic_hidden_size,
+    )
+    assert resumed.load_checkpoint(resume.path) == (3, True)
+    torch.testing.assert_close(resumed.critic.state_dict(), ppo.critic.state_dict())
+    with pytest.raises(SystemExit, match="--global-features"):
+        settings("--global-features", "177", resume=resume)
+    with pytest.raises(SystemExit, match="--critic-hidden-size"):
+        settings("--critic-hidden-size", "128", resume=resume)
+    with pytest.raises(SystemExit, match="only applies to --network graph"):
+        settings("--network", "ff", "--critic-hidden-size", "192")
+
+
+@pytest.mark.parametrize("width", [0, -4, 193])
+def test_critic_width_must_split_into_heads(endpoints, width):
+    with pytest.raises(ValueError, match="positive multiple of 4"):
+        GraphCritic(endpoints, hidden_size=width)
 
 
 def test_checkpoints_without_a_head_load_as_entity(tmp_path):
@@ -501,7 +552,7 @@ def test_checkpoints_without_a_head_load_as_entity(tmp_path):
     del saved["actor_head"]
     torch.save(saved, path)
 
-    assert find_resume_checkpoint(tmp_path)[3] == "entity"
+    assert find_resume_checkpoint(tmp_path).actor_head == "entity"
     assert PPO(batch_size=2, network="graph", actor_head="entity").load_checkpoint(
         path
     ) == (3, True)
@@ -571,6 +622,8 @@ def test_cli_resume_keeps_the_runs_training_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "NUM_STEPS", 6)
     monkeypatch.setattr(cli, "BASELINE_CHECKPOINT", None)
     settings = {
+        "global_features": 125,
+        "critic_hidden_size": 192,
         "batch_size": 3,
         "mini_batch_size": 8,
         "micro_batch_size": 4,

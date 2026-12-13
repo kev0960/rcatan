@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 from catan_engine import Engine
+from train.network_graph import BEFORE_ROLL_STATE_LEN
 from train.ppo import ACTOR_INPUT_SIZE, PRIVILEGED_LEN, PPO, build_critic
 
 RESOURCES = ["brick", "lumber", "ore", "grain", "wool"]
@@ -62,6 +63,33 @@ def test_privileged_critic_takes_the_longer_input():
         critic = build_critic(network, privileged=True)
         x = torch.zeros(3, ACTOR_INPUT_SIZE + PRIVILEGED_LEN)
         assert critic(x).shape == (3, 1)
+
+
+@torch.no_grad()
+def test_wider_critic_sees_private_features_after_short_public_state():
+    ppo = PPO(
+        batch_size=3,
+        state_len=BEFORE_ROLL_STATE_LEN,
+        critic_privileged=True,
+        critic_hidden_size=192,
+    )
+    assert ppo.actor.encoder.global_dim == 125
+    assert ppo.actor.encoder.input.out_features == 128
+    assert ppo.critic.encoder.global_dim == 125 + PRIVILEGED_LEN
+    assert ppo.critic.value_head[0].out_features == 192
+    for conv in ppo.critic.encoder.convs:
+        assert (conv.heads, conv.out_channels) == (4, 48)
+
+    _random_steps(ppo.engine, np.random.default_rng(4), 40)
+    states, _, private = ppo.engine.state_with_privileged()
+    public = states[:, :BEFORE_ROLL_STATE_LEN]
+    inputs = []
+    ppo.critic.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+    collected, _, _, _, values, *_, privileged = ppo.step()
+    np.testing.assert_array_equal(collected.cpu().numpy(), public)
+    np.testing.assert_array_equal(privileged.cpu().numpy(), private)
+    np.testing.assert_array_equal(inputs[0].cpu().numpy(), np.hstack([public, private]))
+    assert values.shape == (3, 1) and torch.isfinite(values).all()
 
 
 def test_privileged_ppo_collects_and_trains():

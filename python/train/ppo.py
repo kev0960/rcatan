@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -11,12 +12,14 @@ from train.network_ff import FeedForwardNN
 from train.network_graph import (
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
+    HIDDEN_SIZE,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
     NUM_ACTIONS,
     NUM_LAYERS,
     ROLL_DICE,
     STATE_LEN,
+    TRAINING_STATE_LENS,
     GraphActor,
     GraphCritic,
 )
@@ -206,19 +209,28 @@ def build_actor(
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
 
-def critic_input_size(privileged: bool) -> int:
-    return ACTOR_INPUT_SIZE + (PRIVILEGED_LEN if privileged else 0)
+def critic_input_size(privileged: bool, state_len: int = ACTOR_INPUT_SIZE) -> int:
+    return state_len + (PRIVILEGED_LEN if privileged else 0)
 
 
-def build_critic(network: str, privileged: bool = False) -> nn.Module:
+def build_critic(
+    network: str,
+    privileged: bool = False,
+    state_len: int = ACTOR_INPUT_SIZE,
+    hidden_size: int | None = None,
+) -> nn.Module:
     """A critic over the state, plus the privileged features if
     `privileged` (see CRITIC_PRIVILEGED)."""
-    input_size = critic_input_size(privileged)
+    input_size = critic_input_size(privileged, state_len)
     if network == "graph":
         return GraphCritic(
-            torch.from_numpy(Engine.road_endpoints()), state_len=input_size
+            torch.from_numpy(Engine.road_endpoints()),
+            state_len=input_size,
+            hidden_size=HIDDEN_SIZE if hidden_size is None else hidden_size,
         )
     if network == "ff":
+        if hidden_size is not None:
+            raise ValueError("critic_hidden_size only applies to graph networks")
         return FeedForwardNN(input_size=input_size, output_size=1)
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
 
@@ -396,12 +408,19 @@ def play_matches(
     }
 
 
-def find_resume_checkpoint(
-    run_dir: str | Path,
-) -> tuple[Path, str, int, bool, str]:
-    """Checkpoint to resume `run_dir` from, and its network, actor layer
-    count, global fusion setting and actor head. Prefers the full training state; older
-    runs fall back to their newest `actor_iter_N.pt` (actor only)."""
+class ResumeCheckpoint(NamedTuple):
+    path: Path
+    network: str
+    actor_layers: int
+    actor_head: str
+    state_len: int
+    critic_hidden_size: int | None
+    critic_privileged: bool
+
+
+def find_resume_checkpoint(run_dir: str | Path) -> ResumeCheckpoint:
+    """Read the architecture from the full training state or, for older
+    runs, the newest `actor_iter_N.pt` (actor only)."""
     run_dir = Path(run_dir)
     path = run_dir / TRAINING_STATE
     if not path.is_file():
@@ -415,12 +434,20 @@ def find_resume_checkpoint(
         path = actors[-1]
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     _reject_global_fusion(checkpoint, path)
-    network = checkpoint["network"] if "network" in checkpoint else "ff"
-    return (
-        path,
-        network,
-        checkpoint.get("num_layers", NUM_LAYERS),
-        checkpoint.get("actor_head", LEGACY_ACTOR_HEAD),
+    network = checkpoint.get("network", "ff")
+    config = checkpoint.get("config") or {}
+    return ResumeCheckpoint(
+        path=path,
+        network=network,
+        actor_layers=checkpoint.get("num_layers", NUM_LAYERS),
+        actor_head=checkpoint.get("actor_head", LEGACY_ACTOR_HEAD),
+        state_len=checkpoint.get("state_len", ACTOR_INPUT_SIZE),
+        critic_hidden_size=checkpoint.get(
+            "critic_hidden_size", HIDDEN_SIZE if network == "graph" else None
+        ),
+        critic_privileged=checkpoint.get(
+            "critic_privileged", config.get("critic_privileged", False)
+        ),
     )
 
 
@@ -458,7 +485,17 @@ class PPO:
         max_grad_norm: float | None = MAX_GRAD_NORM,
         critic_privileged: bool = CRITIC_PRIVILEGED,
         actor_weight_decay: float = ACTOR_WEIGHT_DECAY,
+        state_len: int = ACTOR_INPUT_SIZE,
+        critic_hidden_size: int | None = None,
     ):
+        if state_len not in TRAINING_STATE_LENS.values():
+            raise ValueError(
+                f"unsupported public state length for training: {state_len}"
+            )
+        if network == "ff" and state_len != ACTOR_INPUT_SIZE:
+            raise ValueError("a shorter public state only applies to graph networks")
+        if network == "graph" and critic_hidden_size is None:
+            critic_hidden_size = HIDDEN_SIZE
         if advantage not in ADVANTAGES:
             raise ValueError(
                 f"unknown advantage: {advantage!r} (expected {ADVANTAGES})"
@@ -490,10 +527,16 @@ class PPO:
         self.actor_layers = actor_layers
         # The feed-forward actor has a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
-        self.actor = build_actor(network, actor_layers, self.actor_head).to(DEVICE)
+        self.state_len = state_len
+        self.actor = build_actor(
+            network, actor_layers, self.actor_head, state_len
+        ).to(DEVICE)
         self.critic_privileged = critic_privileged
+        self.critic_hidden_size = critic_hidden_size
         self.actor_weight_decay = actor_weight_decay
-        self.critic = build_critic(network, critic_privileged).to(DEVICE)
+        self.critic = build_critic(
+            network, critic_privileged, state_len, critic_hidden_size
+        ).to(DEVICE)
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
         # plain modules, so saved state dicts keep their usual key names.
@@ -535,21 +578,27 @@ class PPO:
         # micro-batch: storing whole critic inputs would copy every state.
         self.buf_privileged = []
 
+    def _checkpoint_metadata(self) -> dict:
+        metadata = {
+            "network": self.network,
+            "num_layers": self.actor_layers,
+            "actor_head": self.actor_head,
+            "state_len": self.state_len,
+            "num_actions": ACTOR_OUTPUT_SIZE,
+            "critic_privileged": self.critic_privileged,
+            "config": self.config,
+        }
+        if self.network == "graph":
+            metadata["critic_hidden_size"] = self.critic_hidden_size
+        return metadata
+
     def save_actor(self, path: str | Path) -> None:
         """Persist the actor's weights to `path` (parent dirs created if needed),
         along with its network, layer count and state size so `load_actor`
         can rebuild it."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(
-            {
-                "network": self.network,
-                "num_layers": self.actor_layers,
-                "actor_head": self.actor_head,
-                "state_len": ACTOR_INPUT_SIZE,
-                "num_actions": ACTOR_OUTPUT_SIZE,
-                "config": self.config,
-                "state_dict": self.actor.state_dict(),
-            },
+            {**self._checkpoint_metadata(), "state_dict": self.actor.state_dict()},
             path,
         )
 
@@ -576,14 +625,8 @@ class PPO:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
-                "network": self.network,
-                "num_layers": self.actor_layers,
-                "actor_head": self.actor_head,
-                "state_len": ACTOR_INPUT_SIZE,
-                "num_actions": ACTOR_OUTPUT_SIZE,
+                **self._checkpoint_metadata(),
                 "iteration": iteration,
-                "critic_privileged": self.critic_privileged,
-                "config": self.config,
                 "actor": self.actor.state_dict(),
                 "critic": self.critic.state_dict(),
                 "actor_optimizer": self.actor_optimizer.state_dict(),
@@ -620,10 +663,21 @@ class PPO:
                 f"actor_head={self.actor_head}; resume with the checkpoint's "
                 "architecture or start a new run"
             )
-        if checkpoint.get("state_len", ACTOR_INPUT_SIZE) != ACTOR_INPUT_SIZE:
+        saved_len = checkpoint.get("state_len", ACTOR_INPUT_SIZE)
+        if saved_len != self.state_len:
             raise ValueError(
-                f"{path} was trained on a {checkpoint['state_len']}-float "
-                f"state, but the engine now produces {ACTOR_INPUT_SIZE}"
+                f"{path} was trained on a {saved_len}-float state, "
+                f"but this run uses {self.state_len}"
+            )
+        saved_width = checkpoint.get("critic_hidden_size", HIDDEN_SIZE)
+        if (
+            self.network == "graph"
+            and "critic" in checkpoint
+            and saved_width != self.critic_hidden_size
+        ):
+            raise ValueError(
+                f"{path} has critic_hidden_size={saved_width}, "
+                f"but this run uses {self.critic_hidden_size}"
             )
         saved_actions = checkpoint.get("num_actions", LEGACY_NUM_ACTIONS)
         if saved_actions != ACTOR_OUTPUT_SIZE:
@@ -1308,10 +1362,13 @@ class PPO:
         else:
             states, players = self.engine.state()
 
-        # (batch_size, 284) bool
+        # (batch_size, NUM_ACTIONS) bool
         masks = torch.from_numpy(self.engine.get_action_mask()).bool().to(DEVICE)
 
-        state_tensor = torch.from_numpy(states).float().to(DEVICE)
+        # Cut the public state before appending private features and buffering
+        # it. Otherwise the critic would read the extra board features instead.
+        public = np.ascontiguousarray(states[:, : self.state_len])
+        state_tensor = torch.from_numpy(public).float().to(DEVICE)
         logits = self._actor(state_tensor)
 
         # Set invalid actions to -inf.

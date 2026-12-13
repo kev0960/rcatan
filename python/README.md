@@ -52,9 +52,21 @@ before bank limits. The current player keeps the full breakdown by resource
 and dice number. The other 37 cover the bank, development deck, pieces left
 and robber tile (see `crates/engine/src/encoding.rs`).
 
-Actors trained on the 2033-float state still load and read only those floats,
-but can't be resumed for training. The browser client (`play/`) cuts the
-state to the width an exported model takes.
+For graph networks, `--global-features 125` selects the first 2033 floats
+for both networks. The default is `--global-features 177`. A privileged
+critic receives its 33 private features after the selected public state.
+The browser client (`play/`) cuts the state to the width an exported model
+takes.
+
+`--critic-hidden-size` sets the width of the graph critic's encoder and
+value head. The default is 128. Choose a positive multiple of 4 so the
+four attention heads have equal width. The actor stays at 128. A resume
+restores both settings from the checkpoint, including the 125 public
+features for runs like `20261206-215919`.
+
+```sh
+uv run python -m train --global-features 125 --critic-hidden-size 192
+```
 
 `--actor-head` picks how the graph actor turns the encoder's output into the
 301 action logits (default `entity-robber`):

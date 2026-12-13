@@ -109,7 +109,7 @@ def test_ppo_checkpoint_round_trip(tmp_path, head):
 
     path = tmp_path / TRAINING_STATE
     ppo.save_training_state(path, iteration=5)
-    assert find_resume_checkpoint(tmp_path)[3] == head
+    assert find_resume_checkpoint(tmp_path).actor_head == head
     resumed = PPO(batch_size=2, network="graph", actor_head=head)
     assert resumed.load_checkpoint(path) == (5, True)
 

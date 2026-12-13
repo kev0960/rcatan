@@ -9,7 +9,14 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
-from train.network_graph import NUM_LAYERS
+from train.network_graph import (
+    GLOBAL_DIM,
+    HIDDEN_SIZE,
+    NUM_HEADS,
+    NUM_LAYERS,
+    TRAINING_STATE_LENS,
+    global_dim,
+)
 from train.ppo import (
     ACTOR_HEADS,
     ACTOR_PASSES,
@@ -27,6 +34,7 @@ from train.ppo import (
     MAX_GRAD_NORM,
     NETWORKS,
     PPO,
+    ResumeCheckpoint,
     TRAINING_STATE,
     find_resume_checkpoint,
     vp_reward_scale,
@@ -73,6 +81,21 @@ def parse_args() -> argparse.Namespace:
         choices=NETWORKS,
         help="actor and critic architecture: graph (graph attention over the "
         f"board) or ff (feed-forward) (default: {DEFAULT_NETWORK}, or the "
+        "resumed run's)",
+    )
+    parser.add_argument(
+        "--global-features",
+        type=int,
+        choices=TRAINING_STATE_LENS,
+        help="public global features shared by the graph actor and critic. "
+        f"125 omits the 52 appended board features (default: {GLOBAL_DIM}, "
+        "or the resumed run's)",
+    )
+    parser.add_argument(
+        "--critic-hidden-size",
+        type=int,
+        help="width of the graph critic encoder and value head. Must be a "
+        f"positive multiple of {NUM_HEADS} (default: {HIDDEN_SIZE}, or the "
         "resumed run's)",
     )
     parser.add_argument(
@@ -230,6 +253,10 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.actor_layers is not None and args.actor_layers < 1:
         parser.error("--actor-layers must be at least 1")
+    if args.critic_hidden_size is not None and (
+        args.critic_hidden_size <= 0 or args.critic_hidden_size % NUM_HEADS
+    ):
+        parser.error(f"--critic-hidden-size must be a positive multiple of {NUM_HEADS}")
     if args.actor_weight_decay is not None and args.actor_weight_decay < 0:
         parser.error("--actor-weight-decay must be 0 or positive")
     if args.critic_lr_scale is not None and args.critic_lr_scale <= 0:
@@ -273,6 +300,54 @@ def git_revision() -> dict:
 def read_config(checkpoint_dir: Path) -> dict | None:
     path = checkpoint_dir / RUN_CONFIG
     return json.loads(path.read_text()) if path.is_file() else None
+
+
+def resolve_network_settings(
+    args: argparse.Namespace, resume: ResumeCheckpoint | None
+) -> None:
+    """Restore the saved architecture or use the defaults for a new run."""
+    network = resume.network if resume else args.network or DEFAULT_NETWORK
+    if network == "ff":
+        graph_options = ("global_features", "critic_hidden_size")
+        if not resume:
+            graph_options += ("actor_layers", "actor_head")
+        for name in graph_options:
+            if getattr(args, name) is not None:
+                raise SystemExit(
+                    f"--{name.replace('_', '-')} only applies to --network graph"
+                )
+
+    if resume:
+        if resume.state_len not in TRAINING_STATE_LENS.values():
+            raise SystemExit(
+                f"cannot resume a {resume.state_len}-float state for training"
+            )
+        saved = {
+            "network": resume.network,
+            "actor_layers": resume.actor_layers,
+            "actor_head": resume.actor_head,
+            "global_features": global_dim(resume.state_len),
+            "critic_hidden_size": resume.critic_hidden_size,
+        }
+        for name, value in saved.items():
+            requested = getattr(args, name)
+            if requested is not None and requested != value:
+                raise SystemExit(
+                    f"--{name.replace('_', '-')} {requested} doesn't match "
+                    f"{resume.path} ({value}); start a new run to change it"
+                )
+            setattr(args, name, value)
+    else:
+        args.network = network
+        args.actor_head = args.actor_head or DEFAULT_ACTOR_HEAD
+        args.actor_layers = args.actor_layers or NUM_LAYERS
+        args.global_features = args.global_features or GLOBAL_DIM
+        if args.network == "graph":
+            args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
+    if args.critic_privileged is None:
+        args.critic_privileged = (
+            resume.critic_privileged if resume else CRITIC_PRIVILEGED
+        )
 
 
 def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -> None:
@@ -436,53 +511,17 @@ def write_config(checkpoint_dir: Path, config: dict, start_iter: int) -> dict:
 def main():
     args = parse_args()
 
-    resume_path = None
+    resume = None
     previous_config = None
     if args.resume:
         checkpoint_dir = Path(args.resume)
         if not checkpoint_dir.is_dir():
             checkpoint_dir = CHECKPOINT_ROOT / args.resume
-        (
-            resume_path,
-            resumed_network,
-            resumed_layers,
-            resumed_head,
-        ) = find_resume_checkpoint(checkpoint_dir)
-        if args.network is not None and args.network != resumed_network:
-            raise SystemExit(
-                f"--network {args.network} doesn't match {resume_path} "
-                f"({resumed_network})"
-            )
-        if args.actor_layers is not None and args.actor_layers != resumed_layers:
-            raise SystemExit(
-                f"--actor-layers {args.actor_layers} doesn't match {resume_path} "
-                f"({resumed_layers})"
-            )
-        if args.actor_head is not None and args.actor_head != resumed_head:
-            raise SystemExit(
-                f"--actor-head {args.actor_head} doesn't match {resume_path} "
-                f"({resumed_head}); start a new run to change it"
-            )
-        args.network = resumed_network
-        args.actor_layers = resumed_layers
-        args.actor_head = resumed_head
+        resume = find_resume_checkpoint(checkpoint_dir)
         previous_config = read_config(checkpoint_dir)
-        if args.critic_privileged is None:
-            # Runs from before 2026-12-05 had a plain critic.
-            args.critic_privileged = (previous_config or {}).get(
-                "critic_privileged", False
-            )
     else:
         checkpoint_dir = CHECKPOINT_ROOT / RUN_TIMESTAMP
-        args.network = args.network or DEFAULT_NETWORK
-        if args.network == "ff" and args.actor_layers is not None:
-            raise SystemExit("--actor-layers only applies to --network graph")
-        if args.network == "ff" and args.actor_head is not None:
-            raise SystemExit("--actor-head only applies to --network graph")
-        args.actor_head = args.actor_head or DEFAULT_ACTOR_HEAD
-        args.actor_layers = args.actor_layers or NUM_LAYERS
-        if args.critic_privileged is None:
-            args.critic_privileged = CRITIC_PRIVILEGED
+    resolve_network_settings(args, resume)
     resolve_training_settings(args, previous_config)
     latest_checkpoint = checkpoint_dir / "actor_latest.pt"
     training_state = checkpoint_dir / TRAINING_STATE
@@ -499,12 +538,14 @@ def main():
         actor_head=args.actor_head,
         max_grad_norm=args.max_grad_norm or None,
         critic_privileged=args.critic_privileged,
+        state_len=TRAINING_STATE_LENS[args.global_features],
+        critic_hidden_size=args.critic_hidden_size,
     )
     start_iter = 0
-    if resume_path is not None:
-        start_iter, critic_restored = ppo.load_checkpoint(resume_path)
+    if resume:
+        start_iter, critic_restored = ppo.load_checkpoint(resume.path)
         tqdm.write(
-            f"resumed {resume_path} after iteration {start_iter}"
+            f"resumed {resume.path} after iteration {start_iter}"
             + ("" if critic_restored else " (actor only; critic starts fresh)")
         )
     resolve_lr_settings(args, previous_config, start_iter)
@@ -561,6 +602,9 @@ def main():
         "baseline_checkpoint": BASELINE_CHECKPOINT,
         "git": git_revision(),
     }
+    if args.network == "graph":
+        config["global_features"] = args.global_features
+        config["critic_hidden_size"] = ppo.critic_hidden_size
     # Every checkpoint saved from here on carries the run's config.
     ppo.config = write_config(checkpoint_dir, config, start_iter)
     train_file, train_writer = _open_csv(
@@ -624,7 +668,8 @@ def main():
             f"network: {args.network}"
             + (
                 f" (actor layers {args.actor_layers}, "
-                f"actor head: {ppo.actor_head})"
+                f"actor head: {ppo.actor_head}, globals: {args.global_features}, "
+                f"actor width: {HIDDEN_SIZE}, critic width: {ppo.critic_hidden_size})"
                 if args.network == "graph" else ""
             )
             + f", compile: {args.compile}, "

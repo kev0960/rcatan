@@ -53,6 +53,10 @@ def global_dim(state_len: int = STATE_LEN) -> int:
 
 
 GLOBAL_DIM = global_dim()
+# Public state prefixes that include the before-roll phase and all 301 actions.
+TRAINING_STATE_LENS = {
+    global_dim(length): length for length in (BEFORE_ROLL_STATE_LEN, STATE_LEN)
+}
 
 # Action space layout (see `action_to_index` in crates/engine/src/encoding.rs).
 NUM_ACTIONS = 301
@@ -105,8 +109,11 @@ class GraphEncoder(nn.Module):
         road_endpoints: torch.Tensor,
         num_layers: int = NUM_LAYERS,
         state_len: int = STATE_LEN,
+        hidden_size: int = HIDDEN_SIZE,
     ):
         super().__init__()
+        if hidden_size <= 0 or hidden_size % NUM_HEADS:
+            raise ValueError(f"hidden_size must be a positive multiple of {NUM_HEADS}")
         # The encoder reads only the first `state_len` floats, so a network
         # built for the legacy state still runs on the current one.
         self.state_len = state_len
@@ -119,11 +126,11 @@ class GraphEncoder(nn.Module):
 
         # Each node also sees the global features, so the player's hand,
         # score and phase shape the attention at every layer.
-        self.input = nn.Linear(NODE_DIM + self.global_dim, HIDDEN_SIZE)
+        self.input = nn.Linear(NODE_DIM + self.global_dim, hidden_size)
         self.convs = nn.ModuleList(
             DenseTransformerConv(
-                HIDDEN_SIZE,
-                HIDDEN_SIZE // NUM_HEADS,
+                hidden_size,
+                hidden_size // NUM_HEADS,
                 heads=NUM_HEADS,
                 edge_dim=ROAD_DIM,
                 road_endpoints=endpoints,
@@ -131,9 +138,9 @@ class GraphEncoder(nn.Module):
             for _ in range(num_layers)
         )
         self.norms = nn.ModuleList(
-            nn.LayerNorm(HIDDEN_SIZE) for _ in range(num_layers)
+            nn.LayerNorm(hidden_size) for _ in range(num_layers)
         )
-        self.out_norm = nn.LayerNorm(HIDDEN_SIZE)
+        self.out_norm = nn.LayerNorm(hidden_size)
 
     def forward(self, state: torch.Tensor):
         """Returns node embeddings (B, 54, H), road features (B, 72, 4) and
@@ -159,8 +166,8 @@ def _pool(h: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
     return torch.cat([h.mean(dim=1), h.amax(dim=1), globals_], dim=-1)
 
 
-def pooled_dim(state_len: int = STATE_LEN) -> int:
-    return 2 * HIDDEN_SIZE + global_dim(state_len)
+def pooled_dim(state_len: int = STATE_LEN, hidden_size: int = HIDDEN_SIZE) -> int:
+    return 2 * hidden_size + global_dim(state_len)
 
 
 class GraphActor(nn.Module):
@@ -275,13 +282,20 @@ class GraphCritic(nn.Module):
     """State value from the current player's perspective. Has its own encoder,
     separate from the actor's."""
 
-    def __init__(self, road_endpoints: torch.Tensor, state_len: int = STATE_LEN):
+    def __init__(
+        self,
+        road_endpoints: torch.Tensor,
+        state_len: int = STATE_LEN,
+        hidden_size: int = HIDDEN_SIZE,
+    ):
         super().__init__()
-        self.encoder = GraphEncoder(road_endpoints, state_len=state_len)
+        self.encoder = GraphEncoder(
+            road_endpoints, state_len=state_len, hidden_size=hidden_size
+        )
         self.value_head = nn.Sequential(
-            nn.Linear(pooled_dim(state_len), HIDDEN_SIZE),
+            nn.Linear(pooled_dim(state_len, hidden_size), hidden_size),
             nn.ReLU(),
-            nn.Linear(HIDDEN_SIZE, 1),
+            nn.Linear(hidden_size, 1),
         )
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:

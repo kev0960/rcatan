@@ -126,11 +126,87 @@ Common to all transformer runs:
 
 ## Graph based
 
-`--network graph` (`train/network_graph.py`): a 3-layer graph encoder
-(`TransformerConv` over the 54 nodes and 72 roads). The default "entity"
-actor head scores roads from their two end nodes, settlements and cities from
-their node, and the other actions from a summary of the board. The actor and
-critic are separate networks.
+`--network graph` gives the actor and critic separate graph encoders over 54
+intersections and 72 roads. Both default to three layers of four attention
+heads each. The default `entity-robber` actor scores a road from its two
+endpoints, a settlement or city from its node, a robber move from the six
+corners of its tile, and other actions from a summary of the board.
+
+### 20261212-230558 — Wider privileged critic
+
+**Keep 20261206-215919 as the baseline.** Widening the critic from 128 to
+192 increased its parameter count from 279,297 to 590,977. Training took
+8 h 48 min, up from 7 h 42 min (+14%). The actor stayed at width 128 with
+125 public globals. The critic also saw the same 33 private features.
+Both runs used three layers, four heads, GAE lambda 0.95 and 1,500 iterations.
+
+| Metric | 215919 (128) | 230558 (192) |
+|---|---:|---:|
+| Critic loss, last 100 iterations | 0.0884 | 0.0844 |
+| `explained_var_mc`, last 100 iterations | 0.2531 | 0.2426 |
+| MC explained variance on the same 754,948 positions | 0.2651 | 0.2427 |
+| MC explained variance in the final third of those games | 0.4577 | 0.4248 |
+
+The wider critic fit its GAE targets better. Those targets depend on the
+critic's own predictions. To check prediction quality against outcomes, we
+scored both final critics on 1,500 fresh self-play games per actor, sampling
+legal actions from each policy. The wider critic explained less variance
+on games from either actor. The combined difference was −0.0225 (95% interval
+−0.0293 to −0.0154, resampling whole games within each actor's sample).
+
+The last ten 200-game validations against 215919 averaged 46.3% in 2v2.
+At iteration 1,500, `train.compare` gave 49.6% over 5,000 games. A separate
+test on fresh boards used each two-seat assignment equally often and counted
+one completed game per board. The table shows 230558's results in that
+test, where parity is 50%.
+
+| Opponent | Wins / games | Win rate | 95% Wilson interval | VP per seat, 230558 vs opponent |
+|---|---:|---:|---:|---:|
+| 215919 | 5,751 / 12,000 | 47.93% | 47.03–48.82% | 7.07 vs 7.19 |
+| 111037 | 2,960 / 6,000 | 49.33% | 48.07–50.60% | 7.17 vs 7.22 |
+
+These intervals measure variation across games for the final checkpoints.
+We only trained one run per configuration, so training seed effects remain
+uncertain.
+
+**Next experiment — four actor layers.** Start a fresh run with 215919's
+settings and increase actor depth from three to four (`--actor-layers 4`).
+Use `--global-features 125 --critic-hidden-size 128` and validate against
+215919's final actor. A fourth layer extends the average
+number of intersections whose local features can reach a node from 14.4
+to 21.3, including the node itself. Actor parameters rise from 366,698 to
+433,898. The older six-layer experiment (20261101-215109) stalled under
+an earlier training setup.
+
+Keep four heads for this test. On 19,508 decisions with multiple legal
+actions from 215919, forcing the heads to share their mean attention weights
+in all three layers changed 11.4% of top choices. This shows that the actor
+uses different attention patterns. Whether eight heads help at width 128
+(16 channels per head instead of 32) remains open.
+
+### 20261212-111037 — 177 public global features
+
+This run added 15 opponent production estimates by resource and 37 features
+for the bank, development deck, remaining pieces and robber. Both networks
+kept width 128. Training took 7 h 55 min for 1,500 iterations.
+
+- Against 215919, `train.compare` reported 48.4% ± 1.4 percentage points
+  in 5,000 2v2 games, with 7.11 vs 7.17 VP per seat. As the lone player
+  against three copies of the other policy, 111037 won 23.3% and 215919
+  won 25.1% in the reverse matchup.
+- Final 100-iteration `explained_var_mc` averaged 0.2441 vs 0.2531 for
+  215919. The two actors were close in the wider Elo pool (1701.5 vs 1699.7
+  in the December 12 ratings). Use 125 globals for the next controlled test.
+
+### 20261208-214026 — 312 public global features
+
+The first expansion added 150 opponent production values by resource and
+dice roll plus 37 board features. The actor trailed 215919 at every matched
+checkpoint tested. Its 2v2 win rate rose from 44.17% at iteration 300 to
+49.18% at iteration 1,500 (11,804 wins in 24,000 games, 95% interval
+48.55–49.82%). On the same 780,699 positions its critic explained 0.2402
+of MC return variance vs 0.2476 for 215919. This led to the smaller
+production summary in 111037. The 2,220-float layout has since been removed.
 
 ### 20261206-215919: 1500 iterations (current best)
 
