@@ -30,8 +30,8 @@ the network still learns what matters around each action, but no longer has
 to find its own spot first. This is what the entity heads get from their
 per-road and per-node readouts.
 
-    state (B, 2033)
-      -> GraphEncoder                    h (B, 54, H), roads (B, 72, 4), globals (B, 123)
+    state (B, STATE_LEN)
+      -> GraphEncoder                    h (B, 54, H), roads (B, 72, 4), globals (B, GLOBAL_DIM)
       -> board tokens                    (B, 127, H)  + pos_emb
       -> TransformerEncoder (2 layers)   (B, 127, H)  board <-> board
       -> action tokens                   (B, 301, H)  action_emb
@@ -279,7 +279,7 @@ class TransformerActor(nn.Module):
         nn.init.zeros_(self.readout.bias)
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """(B, 2033) states -> (B, num_actions) logits, in action-index
+        """(B, STATE_LEN) states -> (B, num_actions) logits, in action-index
         order."""
         # The graph encoder stays in float32: it is a small share of the
         # actor's compute, and this keeps it identical to GraphActor's.

@@ -44,6 +44,18 @@ play and comparison: they read only the floats they were trained on, and
 `load_actor` wraps them in `RollFirstActor`, which always rolls first,
 exactly as they played before. They can't be resumed for training.
 
+The state now ends with 52 more floats (2085 in all, 177 global features).
+The first 15 give each opponent's expected production per roll for each
+resource, starting with the next player. Each unblocked tile contributes
+the number of cards it produces times the probability of rolling its number,
+before bank limits. The current player keeps the full breakdown by resource
+and dice number. The other 37 cover the bank, development deck, pieces left
+and robber tile (see `crates/engine/src/encoding.rs`).
+
+Actors trained on the 2033-float state still load and read only those floats,
+but can't be resumed for training. The browser client (`play/`) cuts the
+state to the width an exported model takes.
+
 `--actor-head` picks how the graph actor turns the encoder's output into the
 301 action logits (default `entity-robber`):
 

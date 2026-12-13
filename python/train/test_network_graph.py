@@ -6,8 +6,10 @@ import torch
 from catan_engine import Engine
 
 from train.network_graph import (
+    BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
     CITIES,
+    GLOBAL_DIM,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
     NUM_ACTIONS,
@@ -58,6 +60,7 @@ def _real_states(batch_size: int, steps: int = 40) -> torch.Tensor:
 
 def test_state_len_matches_engine():
     assert STATE_LEN == ACTOR_INPUT_SIZE
+    assert GLOBAL_DIM == 177
     assert _real_states(1, steps=0).shape == (1, STATE_LEN)
 
 
@@ -111,6 +114,78 @@ def test_legacy_actors_ignore_the_card_estimates(tmp_path, endpoints, tile_nodes
         torch.testing.assert_close(
             actor.eval()(states[:, :LEGACY_STATE_LEN]), out[:, :LEGACY_NUM_ACTIONS]
         )
+
+
+def test_before_roll_state_actors_ignore_the_new_features(
+    tmp_path, endpoints, tile_nodes
+):
+    """Actors trained on the 2033-float state (215919, 222940, ...) still
+    load unwrapped, and read only its first 2033 floats."""
+    torch.manual_seed(0)
+    actor = GraphActor(
+        endpoints, tile_nodes=tile_nodes, state_len=BEFORE_ROLL_STATE_LEN
+    )
+    path = tmp_path / "before_roll.pt"
+    torch.save(
+        {
+            "network": "graph",
+            "num_layers": 3,
+            "actor_head": "entity-robber",
+            "state_len": BEFORE_ROLL_STATE_LEN,
+            "num_actions": NUM_ACTIONS,
+            "state_dict": actor.state_dict(),
+        },
+        path,
+    )
+    loaded = load_actor(path, device="cpu")
+    assert isinstance(loaded, GraphActor)
+
+    states = _real_states(4)
+    noisy = states.clone()
+    noisy[:, BEFORE_ROLL_STATE_LEN:] = torch.rand(
+        4, STATE_LEN - BEFORE_ROLL_STATE_LEN
+    )
+    with torch.no_grad():
+        out = loaded(states)
+        torch.testing.assert_close(loaded(noisy), out)
+        torch.testing.assert_close(
+            actor.eval()(states[:, :BEFORE_ROLL_STATE_LEN]), out
+        )
+
+
+def test_appended_board_features():
+    """The appended features agree with the rest of the state:
+    one robber tile, matching the per-node robber flag, and pieces left
+    matching the ownership one-hots."""
+    states = _real_states(16, steps=300)
+    b = states.shape[0]
+
+    robber = states[:, 2066:2085]
+    assert torch.all(robber.sum(-1) == 1.0)
+    corners = torch.from_numpy(Engine.tile_nodes())[robber.argmax(-1)]  # (B, 6)
+    node_flag = states[:, NODE_FEATURES].view(b, NUM_NODES, 22)[..., 15]
+    flagged_corner = torch.gather(node_flag, 1, corners)
+    # A node is flagged only next to the robber; the desert produces nothing,
+    # so a robber there flags no node at all.
+    assert torch.all(node_flag.sum(-1) <= (flagged_corner == 1.0).sum(-1))
+
+    pieces = states[:, 2054:2066].view(b, 4, 3)
+    roads = states[:, ROADS].view(b, NUM_ROADS, 4).sum(1)
+    settlements = states[:, SETTLEMENTS].view(b, NUM_NODES, 4).sum(1)
+    cities = states[:, CITIES].view(b, NUM_NODES, 4).sum(1)
+    torch.testing.assert_close(pieces[..., 0], (15 - roads) / 15)
+    torch.testing.assert_close(pieces[..., 1], (5 - settlements) / 5)
+    torch.testing.assert_close(pieces[..., 2], (4 - cities) / 4)
+    assert (roads > 2).any()
+
+    assert torch.all((states[:, 2048:2054] >= 0) & (states[:, 2048:2054] <= 1))
+
+    # The exact income, bank and deck values are checked against a separate
+    # Python encoder in bench/catanatron/test_encode.py.
+    others = states[:, 2033:2048].view(b, 3, 5)
+    assert others.sum() > 0
+    assert torch.all(others >= 0)
+    torch.testing.assert_close(others * 36, (others * 36).round())
 
 
 def _states_before_the_roll(batch_size: int = 64) -> tuple[torch.Tensor, torch.Tensor]:

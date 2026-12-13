@@ -1,6 +1,6 @@
 """Our engine's state vector, built from a game snapshot in Python.
 
-A copy of `state_to_vec` in crates/engine_py/src/lib.rs, so that our actors can
+A copy of `state_to_vec` in crates/engine/src/encoding.rs, so that our actors can
 play games run by another engine (catanatron). `Snapshot` holds everything
 the encoder reads, in our ids (nodes, roads, tiles, Resource::ALL order),
 with players as seats 0-3. `test_encode.py` checks this file against the Rust
@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-STATE_LEN = 2033
+STATE_LEN = 2085
 
 # Resource::ALL order.
 NUM_RESOURCES = 5
@@ -28,6 +28,12 @@ PHASE_BEFORE_ROLL = 6
 PENDING_ROAD_BUILDING = 0
 PENDING_YEAR_OF_PLENTY = 1
 PENDING_MONOPOLY = 2
+
+# Cards per resource in the bank, the dev deck, and each player's pieces
+# (roads, settlements, cities).
+BANK_PER_RESOURCE = 19
+DEV_DECK_SIZE = 25
+PIECES = (15, 5, 4)
 
 # Pips per dice number 2..12.
 PIPS = [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]
@@ -90,13 +96,17 @@ class Snapshot:
     # A regular turn whose dice haven't been rolled yet (BeforeRoll, or a dev
     # card played in it still resolving).
     awaiting_roll: bool = False
+    # Resource cards left in the bank (Resource::ALL order), dev cards left
+    # in the deck.
+    bank: list[int] = field(default_factory=lambda: [BANK_PER_RESOURCE] * 5)
+    dev_cards_left: int = DEV_DECK_SIZE
 
     def with_changes(self, **changes) -> "Snapshot":
         return replace(self, **changes)
 
 
 def encode(s: Snapshot) -> np.ndarray:
-    """(2033,) float32 state vector, as the engine's `state_to_vec`."""
+    """(2085,) float32 state vector, as the engine's `state_to_vec`."""
     v = np.zeros(STATE_LEN, dtype=np.float32)
     cur = s.current
 
@@ -135,19 +145,26 @@ def encode(s: Snapshot) -> np.ndarray:
             if tile == s.robber_tile:
                 v[base + 15] = 1.0
 
-    # [1920, 1970) cards the current player gets per (resource, dice).
-    received = np.zeros(50, dtype=np.float32)
+    # [1920, 1970) own production by resource and dice number.
+    # [2033, 2048) expected cards per roll by opponent and resource.
+    received = v[1920:1970].reshape(NUM_RESOURCES, 10)
+    production = v[2033:2048].reshape(3, NUM_RESOURCES)
     for tile, info in enumerate(s.board.tiles):
         if info is None or tile == s.robber_tile:
             continue
         resource, dice = info
         for node in s.board.tile_nodes[tile].tolist():
             building = s.buildings.get(node)
-            if building is not None and building[0] == cur:
-                received[resource * 10 + dice_slot(dice)] += (
-                    2 if building[1] else 1
-                ) / 4
-    v[1920:1970] = np.minimum(received, 1.0)
+            if building is None:
+                continue
+            seat, is_city = building
+            cards = 2 if is_city else 1
+            if seat == cur:
+                received[resource, dice_slot(dice)] += cards / 4
+            else:
+                production[rot(seat) - 1, resource] += cards * PIPS[dice - 2]
+    np.minimum(received, 1.0, out=received)
+    production /= 36
 
     # [1970, 1976) ports the current player owns.
     for node, (seat, _) in s.buildings.items():
@@ -189,4 +206,20 @@ def encode(s: Snapshot) -> np.ndarray:
     # 2031 the BeforeRoll phase, 2032 the dice still to roll this turn.
     v[2031] = 1.0 if s.phase == PHASE_BEFORE_ROLL else 0.0
     v[2032] = 1.0 if s.awaiting_roll else 0.0
+
+    # [2048, 2053) the bank, 2053 the dev deck.
+    v[2048:2053] = np.asarray(s.bank, dtype=np.float32) / BANK_PER_RESOURCE
+    v[2053] = s.dev_cards_left / DEV_DECK_SIZE
+
+    # [2054, 2066) pieces left per seat (roads, settlements, cities), rotated.
+    placed = np.zeros((4, 3), dtype=np.float32)
+    for seat in s.roads.values():
+        placed[rot(seat), 0] += 1
+    for seat, is_city in s.buildings.values():
+        placed[rot(seat), 2 if is_city else 1] += 1
+    pieces = np.asarray(PIECES, dtype=np.float32)
+    v[2054:2066] = (np.maximum(pieces - placed, 0) / pieces).reshape(12)
+
+    # [2066, 2085) the robber's tile.
+    v[2066 + s.robber_tile] = 1.0
     return v

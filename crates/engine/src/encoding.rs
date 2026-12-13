@@ -94,7 +94,7 @@ pub fn index_to_action(index: usize) -> Action {
     }
 }
 
-// State vector layout (2033 floats), encoded from the current player's perspective.
+// State vector layout (2085 floats), encoded from the current player's perspective.
 // "Rotated player index" = (player_id - current_player + 4) % 4, so index 0 is
 // always the current player, index 1 is the next player to act, etc.
 //
@@ -152,7 +152,28 @@ pub fn index_to_action(index: usize) -> Action {
 //                dev card played in it (and its robber move) still resolving
 //   Added 2026-12-04, at the end so that checkpoints trained on the
 //   2031-float state can read only the first 2031 floats.
-pub const STATE_VEC_LEN: usize = 2033;
+//   [2033, 2048) Opponents' expected production per roll, 3 * [5], next
+//                player first, in Resource::ALL order. Sum cards * pips / 36
+//                over unblocked tiles, before bank limits, without clipping.
+//   [2048, 2053) Resource cards left in the bank / 19, in Resource::ALL order
+//   2053         Dev cards left in the deck / 25
+//   [2054, 2066) Pieces each player has left to place, 4 * [roads / 15,
+//                settlements / 5, cities / 4], rotated (index 0 = current
+//                player). A settlement upgraded to a city goes back to the
+//                player's stock.
+//   [2066, 2085) Robber's tile: one-hot[19] by tile id (the MoveRobber
+//                order), the desert included
+//   Added at the end so that checkpoints trained on the
+//   2033-float state can read only the first 2033 floats.
+pub const STATE_VEC_LEN: usize = 2085;
+
+// Cards of each resource in the bank, dev cards in the deck, and the pieces
+// each player starts with.
+const BANK_PER_RESOURCE: f32 = 19.0;
+const DEV_DECK_SIZE: f32 = 25.0;
+const ROADS_PER_PLAYER: f32 = 15.0;
+const SETTLEMENTS_PER_PLAYER: f32 = 5.0;
+const CITIES_PER_PLAYER: f32 = 4.0;
 
 // Pips for dice numbers 2..=12: the number of two-dice combinations that roll
 // each number.
@@ -241,16 +262,22 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         }
     }
 
-    // Current player's cards received per (resource, dice number).
+    // Keep the current player's per-roll detail. For opponents, accumulate
+    // production weighted by the number of ways to roll each dice total.
     let start = v.len();
     v.extend([0.0f32; 50]);
+    let mut opponent_pips = [0.0f32; 15];
     for dice in (2..=12u8).filter(|&d| d != 7) {
         for (player, resource, cards) in
             state.board.get_matching_resources(dice)
         {
-            if player == state.current_player {
+            let r = rotate(player);
+            if r == 0 {
                 v[start + resource as usize * 10 + dice_slot(dice)] +=
                     cards as f32 / 4.0;
+            } else {
+                opponent_pips[(r - 1) * 5 + resource as usize] +=
+                    cards as f32 * PIPS[dice as usize - 2];
             }
         }
     }
@@ -373,6 +400,98 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
     });
     v.push(if state.awaiting_roll { 1.0 } else { 0.0 });
 
+    // Expected cards per roll for each opponent, next player first.
+    v.extend(opponent_pips.map(|pips| pips / 36.0));
+
+    // The bank and the dev card deck.
+    for &count in &state.bank {
+        v.push(count as f32 / BANK_PER_RESOURCE);
+    }
+    v.push(state.dev_cards_left as f32 / DEV_DECK_SIZE);
+
+    // Pieces left per player, rotated.
+    let mut placed = [[0u8; 3]; 4];
+    for road in &state.board.roads {
+        if let Some(p) = road.get() {
+            placed[rotate(p)][0] += 1;
+        }
+    }
+    for structure in &state.board.structures {
+        match structure.get() {
+            Some((Building::Settlement, p)) => placed[rotate(p)][1] += 1,
+            Some((Building::City, p)) => placed[rotate(p)][2] += 1,
+            None => {}
+        }
+    }
+    for [roads, settlements, cities] in placed {
+        v.push((ROADS_PER_PLAYER - roads as f32).max(0.0) / ROADS_PER_PLAYER);
+        v.push(
+            (SETTLEMENTS_PER_PLAYER - settlements as f32).max(0.0)
+                / SETTLEMENTS_PER_PLAYER,
+        );
+        v.push(
+            (CITIES_PER_PLAYER - cities as f32).max(0.0) / CITIES_PER_PLAYER,
+        );
+    }
+
+    // The robber's tile.
+    let start = v.len();
+    v.extend([0.0f32; 19]);
+    v[start + u8::from(state.board.get_robber_position()) as usize] = 1.0;
+
     debug_assert_eq!(v.len(), STATE_VEC_LEN);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeId;
+    use crate::TileId;
+    use crate::TileType;
+    use crate::board::Board;
+    use crate::game::Game;
+
+    #[test]
+    fn opponent_production_is_rotated_weighted_and_unclipped() {
+        let mut state = Game::new(0).state();
+        state.current_player = PlayerId::new(2);
+        let mut board = Board::new(&[
+            (6, TileType::Hills),
+            (8, TileType::Hills),
+            (5, TileType::Hills),
+            (9, TileType::Forest),
+            (4, TileType::Mountains),
+            (7, TileType::Desert),
+        ]);
+        board.build_structure(
+            NodeId::new(7),
+            state.current_player,
+            Building::Settlement,
+        );
+        // Player 3's cities touch the 6 and 8, and the 8 and 5 respectively.
+        board.build_structure(NodeId::new(4), PlayerId::new(3), Building::City);
+        board.build_structure(NodeId::new(9), PlayerId::new(3), Building::City);
+        board.build_structure(
+            NodeId::new(16),
+            PlayerId::new(0),
+            Building::Settlement,
+        );
+        board.build_structure(
+            NodeId::new(23),
+            PlayerId::new(1),
+            Building::City,
+        );
+        board.move_robber_to(TileId::new(4));
+        state.board = board;
+
+        let v = state_to_vec(state);
+        assert_eq!(v[1920 + dice_slot(6)], 0.25);
+        assert_eq!(v[1930 + dice_slot(9)], 0.25);
+        let mut expected = [0.0; 15];
+        expected[0] = (2.0 * 5.0 + 4.0 * 5.0 + 2.0 * 4.0) / 36.0;
+        expected[5 + Resource::Lumber as usize] = 4.0 / 36.0;
+        // Player 1's ore is blocked by the robber.
+        assert_eq!(&v[2033..2048], &expected);
+    }
 }

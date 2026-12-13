@@ -95,6 +95,8 @@ def snapshot_from_engine(fs: dict) -> Snapshot:
         awaiting_roll=fs["last_dice_roll"] is None
         and not fs["phase"].startswith("initial")
         and fs["phase"] != "game_ended",
+        bank=[fs["bank"][name] for name in RESOURCE_INDEX],
+        dev_cards_left=fs["dev_cards_left"],
     )
 
 

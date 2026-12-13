@@ -30,6 +30,7 @@ import numpy as np
 import torch
 from catan_engine import CardEstimator, Engine
 from catanatron import ActionType, Color, Player
+from catanatron.models.enums import RESOURCES as CATANATRON_RESOURCES
 from catanatron.models.enums import ActionPrompt
 from catanatron.state_functions import player_has_rolled
 
@@ -350,6 +351,11 @@ class RcatanPlayer(Player):
             ],
             estimates=self.estimator.expected_cards(me),
             awaiting_roll=awaiting_roll,
+            bank=[
+                state.resource_freqdeck[CATANATRON_RESOURCES.index(r)]
+                for r in RESOURCES
+            ],
+            dev_cards_left=len(state.development_listdeck),
         )
 
 

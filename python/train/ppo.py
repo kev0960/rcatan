@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from train.network_ff import FeedForwardNN
 from train.network_graph import (
+    BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
@@ -126,9 +127,15 @@ CRITIC_PRIVILEGED = True
 # way. 0 = off, as in every run before 2026-12-06.
 ACTOR_WEIGHT_DECAY = 0.0
 # State sizes `load_actor` accepts: the current one, the one before the
-# before-roll features were appended, and the one before the card estimates
-# were appended (actors trained on an older state read only its floats).
-LOADABLE_STATE_LENS = (STATE_LEN, CARD_ESTIMATE_STATE_LEN, LEGACY_STATE_LEN)
+# opponents' expected production and other board features were appended,
+# the one before the before-roll features, and the one before the card
+# estimates (actors trained on an older state read only its floats).
+LOADABLE_STATE_LENS = (
+    STATE_LEN,
+    BEFORE_ROLL_STATE_LEN,
+    CARD_ESTIMATE_STATE_LEN,
+    LEGACY_STATE_LEN,
+)
 ACTOR_OUTPUT_SIZE = NUM_ACTIONS
 # Action space sizes `load_actor` accepts: the current one, and the one
 # before RollDice (see RollFirstActor).

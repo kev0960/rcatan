@@ -26,13 +26,21 @@ function policyFor(modelUrl: string): Promise<Policy> {
   if (!p) {
     p = ort.InferenceSession.create(modelUrl, {
       executionProviders: ["wasm"],
-    }).then((session) => ({
-      async logits(state: Float32Array) {
-        const input = new ort.Tensor("float32", state, [1, state.length]);
-        const out = await session.run({ state: input });
-        return out.logits.data as Float32Array;
-      },
-    }));
+    }).then((session) => {
+      // A model trained on an older, shorter state reads only its first
+      // floats: the engine appends new features at the end.
+      const meta = session.inputMetadata[0];
+      const width = meta?.isTensor ? meta.shape[1] : undefined;
+      const stateLen = typeof width === "number" ? width : undefined;
+      return {
+        async logits(full: Float32Array) {
+          const state = stateLen === undefined ? full : full.subarray(0, stateLen);
+          const input = new ort.Tensor("float32", state, [1, state.length]);
+          const out = await session.run({ state: input });
+          return out.logits.data as Float32Array;
+        },
+      };
+    });
     // Let a failed load be retried.
     p.catch(() => policies.delete(modelUrl));
     policies.set(modelUrl, p);

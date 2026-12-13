@@ -34,4 +34,5 @@
 20261205-222940                               # graph/entity-robber
 20261206-150746                               # graph/entity-robber
 20261206-215919                               # graph/entity-robber
+20261212-111037                               # graph/entity-robber, 177 global features
 checkpoints/20261205-222940/actor_iter_900.pt # graph/entity-robber, best checkpoint of 222940

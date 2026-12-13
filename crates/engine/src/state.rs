@@ -34,6 +34,9 @@ pub struct State {
     pub road_lengths: [u8; 4],
     // Resource cards left in the bank, indexed like `Resource::ALL`.
     pub bank: [u8; 5],
+    // Dev cards left in the deck (the total only: which kinds remain is
+    // hidden information).
+    pub dev_cards_left: u8,
     // The current player's estimate of the other players' hands: expected
     // count of each resource, from public information only. Rows in relative
     // order (index 0 = the next player).

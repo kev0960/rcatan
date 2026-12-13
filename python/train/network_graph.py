@@ -7,7 +7,7 @@ ones, split it into per-node, per-road and global features, and run
 nodes, so what is learned at one spot carries over to every other spot.
 
 The slices below follow the layout documented in `state_to_vec`
-(crates/engine_py/src/lib.rs). Owners are already rotated so index 0 is the
+(crates/engine/src/encoding.rs). Owners are already rotated so index 0 is the
 current player.
 """
 
@@ -18,7 +18,11 @@ from train.dense_conv import DenseTransformerConv
 
 NUM_NODES = 54
 NUM_ROADS = 72
-STATE_LEN = 2033
+STATE_LEN = 2085
+# The state before the opponents' income, bank, dev deck, pieces left and
+# robber tile were appended. Checkpoints trained on it (215919,
+# 222940, ...) still load: their networks read only the first 2033 floats.
+BEFORE_ROLL_STATE_LEN = 2033
 # The state before the before-roll phase and flag were appended (2026-12-04).
 # Checkpoints trained on it (155220, 091805, ...) still load: their networks
 # read only the first 2031 floats.
@@ -33,8 +37,8 @@ SETTLEMENTS = slice(288, 504)  # 54 * owner one-hot[4]
 CITIES = slice(504, 720)  # 54 * owner one-hot[4]
 NODE_FEATURES = slice(732, 1920)  # 54 * [22]: production, robber, port
 # Per-game values: 12, then everything from 1920 to the end of the state
-# (96, plus 15 card estimates and 2 before-roll features on the current
-# state).
+# (96, plus 15 card estimates, 2 before-roll features, 15 expected production
+# values for opponents and 37 for the bank, dev deck, pieces and robber).
 GLOBALS_HEAD = slice(720, 732)
 GLOBALS_TAIL_START = 1920
 
@@ -43,14 +47,14 @@ NODE_DIM = 4 + 4 + 22
 
 
 def global_dim(state_len: int = STATE_LEN) -> int:
-    """Global features per game: 125 on the current state, 123 on the
-    2031-float one, 108 on the legacy one."""
+    """Global features per game: 177 on the current state, 125 on the
+    2033-float one, 123 on the 2031-float one, 108 on the legacy one."""
     return GLOBALS_HEAD.stop - GLOBALS_HEAD.start + state_len - GLOBALS_TAIL_START
 
 
 GLOBAL_DIM = global_dim()
 
-# Action space layout (see `action_to_index` in crates/engine_py/src/lib.rs).
+# Action space layout (see `action_to_index` in crates/engine/src/encoding.rs).
 NUM_ACTIONS = 301
 # The action space before RollDice (300) was added on 2026-12-04. Actors
 # trained on it still load; see `train.ppo.RollFirstActor`.
