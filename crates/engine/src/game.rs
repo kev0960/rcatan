@@ -9,6 +9,7 @@ use crate::reward::VictoryPoint;
 use crate::state::FullState;
 use crate::state::Phase;
 use crate::state::State;
+use crate::trade_offer::TradeOffer;
 use crate::util::id::RelativePlayerId;
 use crate::util::vecset::VecSet;
 
@@ -31,6 +32,15 @@ use longest_road::LongestRoadTracker;
 use resources::CARDS_PER_RESOURCE;
 
 static WINNING_VP: u8 = 10;
+
+#[derive(Debug, Clone)]
+struct TradeOfferState {
+    offer: TradeOffer,
+    player_offered_trade: usize,
+
+    current_player_to_ask: usize,
+    accepted_players: Vec<usize>,
+}
 
 struct GameDetail {
     // Serialized information of "Longest road" and "Largest army"
@@ -142,6 +152,10 @@ enum GameState {
     // bool is unused). Knight does NOT go through this state — it goes
     // straight to AwaitingMoveRobber.
     UsedDevCard((DevCard, bool)),
+
+    TradeInitiated,
+    TradeOffered(TradeOfferState),
+    TradeResponseReceived(TradeOfferState),
 }
 
 pub struct Game {
@@ -165,6 +179,10 @@ pub struct Game {
     last_dice_roll: Option<u8>,
 
     rng: ChaCha8Rng,
+
+    // Number of trades offered in a current player's turn. We cap the maximum
+    // number of trades to avoid bots spamming trades in the turn.
+    num_trade_offered_in_turn: u8,
 }
 
 impl Game {
@@ -180,6 +198,7 @@ impl Game {
             game_detail: GameDetail::new(),
             state: GameState::InitialBoardSetup(0),
             last_dice_roll: None,
+            num_trade_offered_in_turn: 0,
             rng,
         }
     }
@@ -405,6 +424,7 @@ impl Game {
                         &self.board,
                         self.dev_cards.as_slice(),
                         &self.bank,
+                        &self.num_trade_offered_in_turn,
                     )
                 }
                 DevCard::RoadBuilding => self
@@ -439,7 +459,39 @@ impl Game {
                     &self.board,
                     self.dev_cards.as_slice(),
                     &self.bank,
+                    &self.num_trade_offered_in_turn,
                 )
+            }
+            GameState::TradeInitiated => {
+                let current_player = self.current_player_ref();
+
+                TradeOffer::all_possible_offers(&current_player.get_resources())
+                    .into_iter()
+                    .map(|offer| Action::BroadcastTradeOffer(offer))
+                    .collect()
+            }
+            GameState::TradeOffered(state) => {
+                let mut actions = vec![Action::RejectTrade];
+                if state.offer.can_accept_offer(
+                    &self.players[state.current_player_to_ask].get_resources(),
+                ) {
+                    actions.push(Action::AcceptTrade);
+                }
+
+                actions
+            }
+            GameState::TradeResponseReceived(state) => {
+                let mut actions = vec![Action::SelectTradePartner(None)];
+                actions.extend(
+                    state.accepted_players.iter().map(
+                        |player_id| {
+                            Action::SelectTradePartner(Some(
+                                RelativePlayerId::from(state.player_offered_trade, *player_id),
+                            ))
+                        },
+                    ),
+                );
+                actions
             }
             GameState::GameEnded(_) => {
                 panic!(
@@ -726,6 +778,51 @@ impl Game {
 
                 self.resume_turn();
             }
+            Action::InitiateTrade => {
+                self.state = GameState::TradeInitiated;
+                self.num_trade_offered_in_turn += 1;
+            }
+            Action::BroadcastTradeOffer(offer) => {
+                let next_player = (self.current_player + 1) % 4;
+                self.state = GameState::TradeOffered(TradeOfferState {
+                    offer,
+                    current_player_to_ask: next_player,
+                    player_offered_trade: self.current_player,
+                    accepted_players: Vec::new(),
+                });
+
+                self.current_player = next_player;
+            }
+            Action::AcceptTrade => {
+                if let GameState::TradeOffered(state) = &mut self.state {
+                    state.accepted_players.push(state.current_player_to_ask);
+
+                    let next_player = (self.current_player + 1) % 4;
+                    if next_player == state.player_offered_trade {
+                        self.state = GameState::TradeResponseReceived;
+                    } else {
+                        self.current_player = next_player;
+                    }
+                } else {
+                    panic!(
+                        "AcceptTrade can only be used when the game state is set as TradeOffered"
+                    )
+                }
+            }
+            Action::RejectTrade => {
+                if let GameState::TradeOffered(state) = &mut self.state {
+                    let next_player = (self.current_player + 1) % 4;
+                    if next_player == state.player_offered_trade {
+                        self.state = GameState::TradeResponseReceived;
+                    } else {
+                        self.current_player = next_player;
+                    }
+                } else {
+                    panic!(
+                        "RejectTrade can only be used when the game state is set as TradeOffered"
+                    )
+                }
+            }
         }
 
         #[cfg(debug_assertions)]
@@ -791,6 +888,8 @@ impl Game {
     // roll right away, so turns without a choice cost no extra step.
     fn start_turn(&mut self) {
         self.last_dice_roll = None;
+        self.num_trade_offered_in_turn = 0;
+
         let player = self.current_player_ref();
         if player
             .playable_dev_cards(&self.board, &self.bank)

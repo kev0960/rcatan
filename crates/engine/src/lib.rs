@@ -9,6 +9,7 @@ mod player;
 mod reward;
 mod state;
 mod table;
+mod trade_offer;
 mod util;
 #[cfg(feature = "json")]
 pub mod view;

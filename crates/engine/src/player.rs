@@ -26,6 +26,8 @@ pub enum Port {
     ThreeToOne,
 }
 
+pub static MAX_TRADE_OFFERS_PER_TURN: u8 = 3;
+
 static NODE_TO_PORTS: Lazy<[Option<Port>; 54]> =
     Lazy::new(build_node_to_ports_table);
 
@@ -95,6 +97,10 @@ impl Player {
 
     pub fn used_dev_card_current_turn(&self) -> bool {
         self.used_dev_card_current_turn
+    }
+
+    pub fn get_resources(&self) -> [u8; 5] {
+        self.cards[0..5].try_into().unwrap()
     }
 
     pub fn num_resource_cards(&self) -> u8 {
@@ -312,6 +318,7 @@ impl Player {
         board: &Board,
         dev_cards: &[u8],
         bank: &[u8; 5],
+        num_trade_offered_in_turn: &u8,
     ) -> Vec<Action> {
         // Reserved for the most actions there can be, so that the vector never
         // has to grow.
@@ -461,6 +468,12 @@ impl Player {
                     }
                 }
             }
+        }
+
+        if num_trade_offered_in_turn < &MAX_TRADE_OFFERS_PER_TURN
+            && self.num_resource_cards() > 0
+        {
+            actions.push(Action::InitiateTrade);
         }
 
         debug_assert!(actions.len() <= MAX_AVAILABLE_ACTIONS);
