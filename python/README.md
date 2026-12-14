@@ -307,6 +307,20 @@ scale with 20261031-083317 anchored at 1000.
 uv run --no-sync python -m train.elo
 ```
 
+To give one new network more games, add it to `elo/networks.txt` and use
+`--focus` with its run name. This schedules 200 tables of 100 games each
+for the four-layer actor. Every new game includes it and three opponents
+from the full pool. The script refits **all** Elo ratings using the saved
+results and the new games.
+
+```sh
+uv run --no-sync python -m train.elo --focus 20261213-092119 --tables 200
+```
+
+`--tables` is a target total. If the actor already has 100 tables as the
+focus, this command plays 100 more. Without `--focus`, the target applies
+to every listed network.
+
 - Results are stored in `elo/tables.csv` and never replayed. To rate a new
   run, add it to `elo/networks.txt` and run the same command: it plays only
   the new run's 100 tables, then refits the whole table into

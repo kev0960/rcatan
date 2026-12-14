@@ -1,13 +1,15 @@
 """Global Elo ratings for trained actors, from 4-player free-for-all games.
 
-Usage: python -m train.elo [--tables N] [--games G] [--anchor LABEL]
+Usage: python -m train.elo [--focus LABEL] [--tables N] [--games G] [--anchor LABEL]
 
 The participants are the networks listed in elo/networks.txt, one per line:
 a run name under `checkpoints/` (its `actor_latest.pt`), a run directory or
 an actor .pt (e.g. checkpoints/20261205-222940/actor_iter_900.pt). # starts
 a comment. To rate a newly trained run, add a line and run this again.
 
-Each network X is the focus of N tables. A table is X and 3 other networks
+By default each network X is the focus of N tables. With --focus LABEL only
+that network gets tables scheduled. All ratings are still refit from all
+valid results. A table is X and 3 other networks
 picked at random, 4 different networks, playing G games (seat order rotated
 so each network plays every seat equally often). So X plays at least N x G
 games, plus the tables where it was picked as an opponent. Results go to
@@ -264,6 +266,11 @@ def write_tables(rows: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m train.elo")
     parser.add_argument(
+        "--focus",
+        metavar="LABEL",
+        help="schedule tables only for this network and refit all ratings",
+    )
+    parser.add_argument(
         "--tables", type=int, default=100, help="tables per network as the focus"
     )
     parser.add_argument("--games", type=int, default=100, help="games per table")
@@ -293,11 +300,12 @@ def main() -> None:
             paths.append(path)
     if len(paths) < SEATS:
         raise SystemExit(f"need at least {SEATS} networks in {NETWORKS_PATH}")
-    print(f"loading {len(paths)} networks from {NETWORKS_PATH}")
-    actors = [load_actor(p, DEVICE) for p in paths]
     entries = [entry_for(p) for p in paths]
     labels = [e.label for e in entries]
     index = {label: i for i, label in enumerate(labels)}
+    if args.focus is not None and args.focus not in index:
+        parser.error(f"focus {args.focus!r} is not in {NETWORKS_PATH}")
+    focus_labels = [args.focus] if args.focus is not None else labels
     if args.anchor not in index:
         raise SystemExit(f"anchor {args.anchor!r} is not in {NETWORKS_PATH}")
     anchor = index[args.anchor]
@@ -317,23 +325,27 @@ def main() -> None:
             valid.append(r)
     have = {(r["focus"], int(r["rep"])) for r in valid}
 
-    # Tables still to play: rep 0..N-1 for every network as the focus. The
-    # opponents and seed of (focus, rep) are fixed by their names.
+    # Only restrict the focus. Keep opponent selection identical to a full run.
     todo = []
-    for e in entries:
+    for focus in focus_labels:
+        opponents = [label for label in labels if label != focus]
         for rep in range(args.tables):
-            if (e.label, rep) in have:
+            if (focus, rep) in have:
                 continue
-            rng = random.Random(stable_int("opponents", e.label, rep))
-            others = rng.sample([l for l in labels if l != e.label], SEATS - 1)
-            todo.append((e.label, rep, [e.label] + others))
+            rng = random.Random(stable_int("opponents", focus, rep))
+            others = rng.sample(opponents, SEATS - 1)
+            todo.append((focus, rep, [focus] + others))
     print(
         f"anchor ({ANCHOR_ELO:.0f}): {args.anchor}\n"
-        f"{len(entries)} networks x {args.tables} tables x {args.games} games; "
-        f"{len(entries) * args.tables - len(todo)} tables already played, "
+        f"focus: {args.focus or 'all'} ({len(entries)} networks in pool)\n"
+        f"{len(focus_labels)} x {args.tables} tables x {args.games} games; "
+        f"{len(focus_labels) * args.tables - len(todo)} tables already played, "
         f"{len(todo)} to play\n"
     )
 
+    if todo:
+        print(f"loading {len(paths)} networks from {NETWORKS_PATH}")
+        actors = [load_actor(p, DEVICE) for p in paths]
     with tqdm(
         total=len(todo), unit="table", desc="tables", smoothing=0.05, position=0
     ) as pbar:

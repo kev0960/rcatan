@@ -1,9 +1,13 @@
+import csv
 import itertools
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from train import elo
 from train.elo import ANCHOR_ELO, fit_plackett_luce
 
 
@@ -51,3 +55,56 @@ def test_disconnected_raises():
     data = [([0, 1], [5, 5]), ([2, 3], [5, 5])]
     with pytest.raises(ValueError):
         fit_plackett_luce(data, 4, anchor=0)
+
+
+def test_focus_schedules_one_network_and_refits_all(tmp_path, monkeypatch):
+    from train import ppo
+
+    monkeypatch.chdir(tmp_path)
+    elo.ELO_DIR.mkdir()
+    pool = [elo.DEFAULT_ANCHOR, "b", "c", "d"]
+    elo.NETWORKS_PATH.write_text("\n".join(pool))
+    monkeypatch.setattr(elo, "resolve_checkpoint", Path)
+    monkeypatch.setattr(
+        elo, "entry_for", lambda p: elo.Entry(p.name, p, "graph", "-", p.name)
+    )
+    monkeypatch.setattr(ppo, "load_actor", lambda path, device: path)
+    played = []
+
+    def play(actors, tables, games, seeds, pbar):
+        played.extend(tables)
+        return [[40, 30, 20, 10] for _ in tables]
+
+    def ratings():
+        with elo.RATINGS_PATH.open(newline="") as f:
+            return {row["network"]: row for row in csv.DictReader(f)}
+
+    monkeypatch.setattr(elo, "play_tables", play)
+    monkeypatch.setattr(sys, "argv", ["train.elo", "--tables", "1"])
+    elo.main()
+    assert len(played) == 4
+    old = elo.read_tables()
+    before = ratings()
+    elo.NETWORKS_PATH.write_text("\n".join(pool + ["new"]))
+
+    def run(tables):
+        played.clear()
+        monkeypatch.setattr(
+            sys, "argv", ["train.elo", "--focus", "new", "--tables", str(tables)]
+        )
+        elo.main()
+
+    run(3)
+    assert len(played) == 3
+    assert all(t[0] == 4 and len(set(t)) == 4 for t in played)
+    run(3)
+    assert not played
+    run(5)
+    assert len(played) == 2
+    assert all(t[0] == 4 for t in played)
+    assert [r for r in elo.read_tables() if r["focus"] != "new"] == old
+    after = ratings()
+    assert set(after) == set(pool) | {"new"}
+    assert int(after["new"]["games"]) == 500
+    assert sum(int(r["games"]) for r in after.values()) == 9 * 100 * 4
+    assert any(after[p]["elo"] != before[p]["elo"] for p in pool)
