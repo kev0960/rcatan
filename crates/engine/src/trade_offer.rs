@@ -1,15 +1,11 @@
 use itertools::Itertools;
 use once_cell::sync::Lazy;
 
-use crate::Resource;
+use crate::bayesian_estimate::OtherPlayerCardEstimates;
+use crate::{Resource, player::Player};
 
-// To minimize the action space expansion, we only support the following trade
-// offers:
-//
-// 1:1, 1:2, 2:1,
-// 1:3, 3:1
-//
-// Resources can be heterogenous in the group.
+// Legal player trades are 1:1, 1:2 and 2:1. Pairs can be mixed or repeated.
+// The action index also reserves 1:3 and 3:1 for checkpoint compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TradeOffer {
     pub gives: u16,
@@ -53,6 +49,48 @@ impl TradeOffer {
         to
     }
 
+    /// Executes the trade: `offerer` hands `gives()` to `partner` and
+    /// receives `wants()` in return.
+    ///
+    /// A domestic trade happens in the open, so every observer sees exactly
+    /// which cards changed hands, and `estimates` is updated to match. Both
+    /// players must be able to cover their side of the trade.
+    pub fn do_trade(
+        &self,
+        offerer: &mut Player,
+        partner: &mut Player,
+        estimates: &mut OtherPlayerCardEstimates,
+    ) {
+        let gives = self.gives();
+        let wants = self.wants();
+
+        debug_assert!(
+            (0..5).all(|i| offerer.cards[i] >= gives[i]),
+            "{:?} cannot cover {gives:?}",
+            offerer.id
+        );
+        debug_assert!(
+            self.can_accept_offer(&partner.get_resources()),
+            "{:?} cannot cover {wants:?}",
+            partner.id
+        );
+
+        for resource in Resource::ALL {
+            let (give, want) =
+                (gives[resource as usize], wants[resource as usize]);
+            if give > 0 {
+                offerer.use_resource_card(resource, give);
+                partner.add_resource_card(resource, give);
+            }
+            if want > 0 {
+                partner.use_resource_card(resource, want);
+                offerer.add_resource_card(resource, want);
+            }
+        }
+
+        estimates.observe_trade(offerer.id, partner.id, &gives, &wants);
+    }
+
     pub fn can_accept_offer(&self, resources: &[u8; 5]) -> bool {
         let wants = self.wants();
 
@@ -65,10 +103,27 @@ impl TradeOffer {
         true
     }
 
+    /// Number of indexed offers, including disabled ratios.
+    pub const COUNT: usize = 320;
+
+    /// Position of this offer among all offers, in `(gives, wants)` order of
+    /// the packed counts. Stable as long as the packing doesn't change, so
+    /// it can be used as an action index.
+    pub fn index(&self) -> usize {
+        ALL_OFFERS
+            .binary_search(self)
+            .unwrap_or_else(|_| panic!("unsupported trade offer {self:?}"))
+    }
+
+    /// The offer at `index` (see `index`).
+    pub fn from_index(index: usize) -> Self {
+        ALL_OFFERS[index]
+    }
+
     pub fn all_possible_offers(resources: &[u8; 5]) -> Vec<Self> {
         let mut offers = Vec::new();
 
-        // Build the case for the 1:1, 1:2, 1:3 offers.
+        // Give a single card (1:1 and 1:2).
         for offered in Resource::ALL {
             if resources[offered as usize] == 0 {
                 continue;
@@ -77,12 +132,12 @@ impl TradeOffer {
             offers.extend(RESOURCE_TO_OFFERS[offered as usize].iter().cloned());
         }
 
-        // Build the case for the 2:1 and 3:1 offers.
+        // Give a pair the hand can cover (2:1).
         let player_resource_counts =
             ResourcePopCounts::from_resources(resources);
 
         for wanted in Resource::ALL {
-            let mapping = &RESOURCE_TO_2_OR_3_OTHER_RESOURCES[wanted as usize];
+            let mapping = &BUNDLES_BY_WANTED_RESOURCE[wanted as usize];
 
             for count in mapping.iter() {
                 if player_resource_counts.can_cover(count) {
@@ -131,95 +186,61 @@ impl ResourcePopCounts {
     }
 }
 
-pub static RESOURCE_TO_OFFERS: Lazy<[Vec<TradeOffer>; 5]> =
-    Lazy::new(build_resource_to_offers);
-
-pub static RESOURCE_TO_2_OR_3_OTHER_RESOURCES: Lazy<
-    [Vec<ResourcePopCounts>; 5],
-> = Lazy::new(build_resource_to_2_or_3_other_resources);
-
-fn build_resource_to_offers() -> [Vec<TradeOffer>; 5] {
-    let mut offers_per_resource = [vec![], vec![], vec![], vec![], vec![]];
-
+// Keep the full catalog independent of the legal ratios below. Sorting a
+// smaller catalog would renumber offers in existing policies and clients.
+static ALL_OFFERS: Lazy<Vec<TradeOffer>> = Lazy::new(|| {
+    let mut offers = Vec::with_capacity(TradeOffer::COUNT);
     for resource in Resource::ALL {
-        let offers = &mut offers_per_resource[resource as usize];
-        let wanted_resources = Resource::ALL
-            .iter()
-            .cloned()
-            .filter(|&r| r != resource)
-            .collect::<Vec<_>>();
-
-        // Giving the 1 "resource" and get 1 other resource.
-        for want in &wanted_resources {
-            offers.push(TradeOffer::new(
-                populate_resource_array(&[resource]),
-                populate_resource_array(&[*want]),
-            ));
-        }
-
-        // Giving the 1 "resource" and get 2 other resources.
-        for combination in
-            wanted_resources.iter().combinations_with_replacement(2)
-        {
-            offers.push(TradeOffer::new(
-                populate_resource_array(&[resource]),
-                populate_resource_array(
-                    &combination.iter().map(|&r| *r).collect::<Vec<_>>(),
-                ),
-            ));
-        }
-
-        // Giving the 1 "resource" and get 3 other resources.
-        for combination in
-            wanted_resources.iter().combinations_with_replacement(3)
-        {
-            offers.push(TradeOffer::new(
-                populate_resource_array(&[resource]),
-                populate_resource_array(
-                    &combination.iter().map(|&r| *r).collect::<Vec<_>>(),
-                ),
-            ));
+        let single = populate_resource_array(&[resource]);
+        for size in 1..=3 {
+            for bundle in other_bundles(resource, size) {
+                offers.push(TradeOffer::new(single, bundle));
+                if size > 1 {
+                    offers.push(TradeOffer::new(bundle, single));
+                }
+            }
         }
     }
+    offers.sort_unstable();
+    debug_assert_eq!(offers.len(), TradeOffer::COUNT);
+    offers
+});
 
-    offers_per_resource
-}
+static RESOURCE_TO_OFFERS: Lazy<[Vec<TradeOffer>; 5]> = Lazy::new(|| {
+    Resource::ALL.map(|resource| {
+        let single = populate_resource_array(&[resource]);
+        let offers_for = |size| {
+            other_bundles(resource, size)
+                .map(move |bundle| TradeOffer::new(single, bundle))
+        };
+        let mut offers = Vec::new();
+        offers.extend(offers_for(1));
+        offers.extend(offers_for(2));
+        // offers.extend(offers_for(3)); // 1:3
+        offers
+    })
+});
 
-fn build_resource_to_2_or_3_other_resources() -> [Vec<ResourcePopCounts>; 5] {
-    let mut counts_per_resource = [vec![], vec![], vec![], vec![], vec![]];
+static BUNDLES_BY_WANTED_RESOURCE: Lazy<[Vec<ResourcePopCounts>; 5]> =
+    Lazy::new(|| {
+        Resource::ALL.map(|resource| {
+            let bundles = other_bundles(resource, 2);
+            // let bundles = bundles.chain(other_bundles(resource, 3)); // 3:1
+            bundles
+                .map(|bundle| ResourcePopCounts::from_resources(&bundle))
+                .collect()
+        })
+    });
 
-    for resource in Resource::ALL {
-        let counts = &mut counts_per_resource[resource as usize];
-        let wanted_resources = Resource::ALL
-            .iter()
-            .cloned()
-            .filter(|&r| r != resource)
-            .collect::<Vec<_>>();
-
-        // Giving the 1 "resource" and get 2 other resources.
-        for combination in
-            wanted_resources.iter().combinations_with_replacement(2)
-        {
-            counts.push(ResourcePopCounts::from_resources(
-                &populate_resource_array(
-                    &combination.iter().map(|&r| *r).collect::<Vec<_>>(),
-                ),
-            ));
-        }
-
-        // Giving the 1 "resource" and get 3 other resources.
-        for combination in
-            wanted_resources.iter().combinations_with_replacement(3)
-        {
-            counts.push(ResourcePopCounts::from_resources(
-                &populate_resource_array(
-                    &combination.iter().map(|&r| *r).collect::<Vec<_>>(),
-                ),
-            ));
-        }
-    }
-
-    counts_per_resource
+fn other_bundles(
+    resource: Resource,
+    size: usize,
+) -> impl Iterator<Item = [u8; 5]> {
+    Resource::ALL
+        .into_iter()
+        .filter(move |&r| r != resource)
+        .combinations_with_replacement(size)
+        .map(|bundle| populate_resource_array(&bundle))
 }
 
 fn populate_resource_array(resources: &[Resource]) -> [u8; 5] {
@@ -244,15 +265,15 @@ mod tests {
         let from = [1, 0, 2, 0, 0];
         let to = [0, 0, 0, 0, 1];
         let offer = TradeOffer::new(from, to);
-        assert_eq!(offer.get_from(), from);
-        assert_eq!(offer.get_to(), to);
+        assert_eq!(offer.gives(), from);
+        assert_eq!(offer.wants(), to);
     }
 
     #[test]
     fn multi_card_offers_give_cards_from_the_players_hand() {
         let offers = TradeOffer::all_possible_offers(&[2, 1, 0, 0, 0]);
         let ore = [0, 0, 1, 0, 0];
-        for bundle in [[2, 0, 0, 0, 0], [2, 1, 0, 0, 0]] {
+        for bundle in [[2, 0, 0, 0, 0], [1, 1, 0, 0, 0]] {
             assert!(offers.contains(&TradeOffer::new(bundle, ore)));
             assert!(!offers.contains(&TradeOffer::new(ore, bundle)));
         }
@@ -267,19 +288,19 @@ mod tests {
     fn one_card_can_request_mixed_or_repeated_resources() {
         let wool = [0, 0, 0, 0, 1];
         let offers = TradeOffer::all_possible_offers(&wool);
-        // Four single cards, ten pairs and twenty triples.
-        assert_eq!(offers.len(), 34);
+        // Four single cards and ten pairs.
+        assert_eq!(offers.len(), 14);
         assert!(offers.iter().all(|offer| offer.gives() == wool));
-        for wanted in [[1, 1, 0, 0, 0], [0, 0, 0, 3, 0], [1, 1, 1, 0, 0]] {
+        for wanted in [[1, 1, 0, 0, 0], [0, 0, 0, 2, 0]] {
             assert!(offers.contains(&TradeOffer::new(wool, wanted)));
         }
     }
 
     #[test]
-    fn extra_cards_above_three_do_not_change_available_offers() {
+    fn extra_cards_above_two_do_not_change_available_offers() {
         assert_eq!(
             TradeOffer::all_possible_offers(&[4, 0, 1, 0, 9]),
-            TradeOffer::all_possible_offers(&[3, 0, 1, 0, 3]),
+            TradeOffer::all_possible_offers(&[2, 0, 1, 0, 2]),
         );
     }
 
@@ -295,27 +316,26 @@ mod tests {
             let ratio = (from.iter().sum::<u8>(), to.iter().sum::<u8>());
             *counts.entry(ratio).or_insert(0) += 1;
         }
-        assert_eq!(seen.len(), 320);
+        assert_eq!(seen.len(), 120);
         assert_eq!(
             counts,
-            BTreeMap::from([
-                ((1, 1), 20),
-                ((1, 2), 50),
-                ((1, 3), 100),
-                ((2, 1), 50),
-                ((3, 1), 100),
-            ])
+            BTreeMap::from([((1, 1), 20), ((1, 2), 50), ((2, 1), 50)])
         );
     }
 
     #[test]
     fn every_hand_gets_exactly_the_offers_it_can_afford() {
-        let mut all = TradeOffer::all_possible_offers(&[3; 5]);
-        all.sort_unstable();
+        let enabled: Vec<_> = (0..TradeOffer::COUNT)
+            .map(TradeOffer::from_index)
+            .filter(|offer| {
+                offer.gives().iter().sum::<u8>() <= 2
+                    && offer.wants().iter().sum::<u8>() <= 2
+            })
+            .collect();
         // Enumerate all 4^5 hands with zero to three of each resource.
         for id in 0..1024 {
             let hand = std::array::from_fn(|i| ((id >> (2 * i)) & 3) as u8);
-            let expected: Vec<_> = all
+            let expected: Vec<_> = enabled
                 .iter()
                 .copied()
                 .filter(|offer| {
@@ -327,5 +347,25 @@ mod tests {
             actual.sort_unstable();
             assert_eq!(actual, expected, "hand {hand:?}");
         }
+    }
+
+    #[test]
+    fn index_round_trips_every_offer() {
+        for index in 0..TradeOffer::COUNT {
+            assert_eq!(TradeOffer::from_index(index).index(), index);
+        }
+    }
+
+    #[test]
+    fn index_is_stable() {
+        // Indices are part of the action space: changing them breaks trained
+        // checkpoints.
+        let brick = [1, 0, 0, 0, 0];
+        let lumber = [0, 1, 0, 0, 0];
+        assert_eq!(TradeOffer::new(brick, lumber).index(), 0);
+        assert_eq!(
+            TradeOffer::from_index(TradeOffer::COUNT - 1),
+            TradeOffer::new([0, 0, 0, 0, 3], [0, 0, 0, 1, 0]),
+        );
     }
 }

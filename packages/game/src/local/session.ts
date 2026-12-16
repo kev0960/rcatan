@@ -13,7 +13,13 @@ import type {
   HistoryEntry,
   PlayerInfo,
 } from "../types";
-import { decodeAction } from "./actions";
+import {
+  decodeAction,
+  INITIATE_TRADE,
+  NUM_ACTIONS,
+  REJECT_TRADE,
+  SELECT_TRADE_PARTNER,
+} from "./actions";
 
 /** One game of the engine (crates/engine_wasm's `Game`). */
 export interface EngineLike {
@@ -40,12 +46,32 @@ function legalIndices(mask: Uint8Array): number[] {
   return out;
 }
 
+// Far from any trained logit; see `NoTradeActor` in python/train/ppo.py.
+const TRADE_LOGIT = 1e4;
+
+/** Logits for the whole action space. Models exported before trades between
+ * players output only the first 301: like `NoTradeActor`, they never start a
+ * trade, reject every offer, and pick nobody as a partner. */
+export function withTradeLogits(logits: Float32Array): Float32Array {
+  if (logits.length >= NUM_ACTIONS) return logits;
+  if (logits.length !== INITIATE_TRADE) {
+    throw new RangeError(
+      `model outputs ${logits.length} logits; expected ${INITIATE_TRADE} or ${NUM_ACTIONS}`,
+    );
+  }
+  const out = new Float32Array(NUM_ACTIONS).fill(-TRADE_LOGIT);
+  out.set(logits);
+  out[REJECT_TRADE] = TRADE_LOGIT;
+  out[SELECT_TRADE_PARTNER] = TRADE_LOGIT;
+  return out;
+}
+
 /** Legal actions by descending logit. */
 async function ranked(
   policy: Policy,
   engine: EngineLike,
 ): Promise<Array<{ index: number; logit: number }>> {
-  const logits = await policy.logits(engine.stateVector());
+  const logits = withTradeLogits(await policy.logits(engine.stateVector()));
   return legalIndices(engine.actionMask())
     .map((index) => ({ index, logit: logits[index] }))
     .sort((a, b) => b.logit - a.logit || a.index - b.index);

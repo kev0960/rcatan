@@ -5,7 +5,7 @@ embedding per node. Together with the roads and the globals, those become 127
 board tokens. Then:
 
 - a board transformer (encoder) lets the board tokens attend to each other;
-- an action reader runs 301 learned action tokens, one per action index.
+- an action reader runs 628 learned action tokens, one per action index.
   Each layer, every action token reads the board (cross-attention) and then
   goes through a feed-forward network. Action tokens never attend to each
   other, and the board never reads the actions.
@@ -34,10 +34,10 @@ per-road and per-node readouts.
       -> GraphEncoder                    h (B, 54, H), roads (B, 72, 4), globals (B, GLOBAL_DIM)
       -> board tokens                    (B, 127, H)  + pos_emb
       -> TransformerEncoder (2 layers)   (B, 127, H)  board <-> board
-      -> action tokens                   (B, 301, H)  action_emb
+      -> action tokens                   (B, 628, H)  action_emb
                                                       (+ own board tokens if wired)
-      -> CrossAttentionLayer x 2         (B, 301, H)  action -> board only
-      -> readout                         (B, 301) logits
+      -> CrossAttentionLayer x 2         (B, 628, H)  action -> board only
+      -> readout                         (B, 628) logits
 
 Speed and memory (see the notes on each piece below):
 
@@ -194,11 +194,11 @@ class CrossAttentionLayer(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, board: torch.Tensor) -> torch.Tensor:
-        """x: (B, 301, H) action tokens; board: (B, 127, H). Returns (B, 301, H)."""
+        """x: (B, 628, H) action tokens; board: (B, 127, H). Returns (B, 628, H)."""
         q = self.norm1(x)
         # need_weights=False lets PyTorch use its fused attention kernels
         # (scaled_dot_product_attention), which never store the full
-        # (B, heads, 301, 127) attention matrix. With True, it computes and
+        # (B, heads, 628, 127) attention matrix. With True, it computes and
         # returns the head-averaged weights, which we never use.
         attended, _ = self.cross_attn(q, key=board, value=board, need_weights=False)
         x = x + attended
@@ -206,7 +206,7 @@ class CrossAttentionLayer(nn.Module):
 
 
 class TransformerActor(nn.Module):
-    """Policy over the 301 actions, scored from learned action tokens that
+    """Policy over the 628 actions, scored from learned action tokens that
     attend over the node, road and global tokens.
 
     With `tile_nodes` (the "transformer-wired" head), each action token also
@@ -316,15 +316,15 @@ class TransformerActor(nn.Module):
                 # Each action's own board tokens, after the board transformer.
                 x = x + torch.einsum("at,bth->bah", self.action_sources, board)
 
-            # (B, 301, H)
+            # (B, 628, H)
             for layer in self.action_layers:
                 x = layer(x, board)
             out = self.action_norm(x)
 
-        # Outside autocast, in float32 (see AUTOCAST_DTYPE). (B, 301, 1)
+        # Outside autocast, in float32 (see AUTOCAST_DTYPE). (B, 628, 1)
         logits = self.readout(out.float())
 
-        # (B, 301)
+        # (B, 628)
         logits = logits.squeeze(-1)
 
         return logits

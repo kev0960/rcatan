@@ -558,7 +558,7 @@ header h1 { margin: 0; font-size: 22px; }
 /* Tiles that just paid out on a roll. */
 .fx-produce { animation: tile-glow calc(750ms / var(--fx-speed, 1)) ease-out; }
 @keyframes tile-glow {
-  0%, 100% { filter: brightness(1); stroke: #163b5a; }
+  0%, 100% { filter: brightness(1); }
   30% { filter: brightness(1.45) drop-shadow(0 0 6px #fff6b0); stroke: #fff6b0; }
 }
 

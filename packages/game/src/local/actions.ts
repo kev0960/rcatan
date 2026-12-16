@@ -4,7 +4,13 @@
 
 import type { DecodedAction } from "../types";
 
-export const NUM_ACTIONS = 301;
+export const NUM_ACTIONS = 628;
+
+export const INITIATE_TRADE = 301;
+export const BROADCAST_TRADE_OFFER = 302;
+export const ACCEPT_TRADE = 622;
+export const REJECT_TRADE = 623;
+export const SELECT_TRADE_PARTNER = 624;
 
 export const RESOURCES = ["brick", "lumber", "ore", "grain", "wool"] as const;
 
@@ -26,6 +32,52 @@ const PLAY_DEV_CARD_LABELS: Record<(typeof DEV_CARDS)[number], string> = {
 };
 
 const pad2 = (n: number) => n.toString().padStart(2, "0");
+
+type Counts = number[];
+
+/** Every offer as [gives, wants] counts in RESOURCES order, in the order of
+ * the engine's `TradeOffer::index`: one card for one to three others, or two
+ * or three cards for one other, sorted by the packed (2 bits per resource)
+ * gives, then wants. A port of `_trade_offers` in python/server/actions.py,
+ * which is checked against the engine. */
+function buildTradeOffers(): Array<[Counts, Counts]> {
+  const n = RESOURCES.length;
+  const counts = (group: number[]): Counts => {
+    const c = new Array<number>(n).fill(0);
+    for (const r of group) c[r] += 1;
+    return c;
+  };
+  // Multisets of `size` resources from `pool`, as sorted index lists.
+  const groups = (pool: number[], size: number, from = 0): number[][] =>
+    size === 0
+      ? [[]]
+      : pool
+          .slice(from)
+          .flatMap((r, i) => groups(pool, size - 1, from + i).map((g) => [r, ...g]));
+
+  const offers: Array<[Counts, Counts]> = [];
+  for (let single = 0; single < n; single++) {
+    const others = [...Array(n).keys()].filter((r) => r !== single);
+    for (const size of [1, 2, 3]) {
+      for (const group of groups(others, size)) {
+        offers.push([counts([single]), counts(group)]);
+        if (size > 1) offers.push([counts(group), counts([single])]);
+      }
+    }
+  }
+  const packed = (side: Counts) => side.reduce((acc, c, i) => acc + c * 4 ** i, 0);
+  return offers.sort(
+    (a, b) => packed(a[0]) - packed(b[0]) || packed(a[1]) - packed(b[1]),
+  );
+}
+
+export const TRADE_OFFERS = buildTradeOffers();
+
+const cards = (c: Counts): Record<string, number> =>
+  Object.fromEntries(RESOURCES.map((r, i) => [r, c[i]]));
+
+const cardsLabel = (c: Counts): string =>
+  RESOURCES.flatMap((r, i) => (c[i] ? [`${c[i]} ${r}`] : [])).join(", ");
 
 /** `currentPlayer` is the seat taking the action, needed to turn a steal's
  * relative victim into an absolute seat. */
@@ -91,6 +143,38 @@ export function decodeAction(index: number, currentPlayer: number): DecodedActio
     return { index, kind: "year_of_plenty_select", resource, label: `Take 1 ${resource}` };
   }
   if (index === 300) return { index, kind: "roll_dice", label: "Roll dice" };
+  if (index === INITIATE_TRADE) {
+    return { index, kind: "initiate_trade", label: "Offer a trade" };
+  }
+  if (index >= BROADCAST_TRADE_OFFER && index < ACCEPT_TRADE) {
+    const [gives, wants] = TRADE_OFFERS[index - BROADCAST_TRADE_OFFER];
+    return {
+      index,
+      kind: "broadcast_trade_offer",
+      gives: cards(gives),
+      wants: cards(wants),
+      label: `Offer ${cardsLabel(gives)} for ${cardsLabel(wants)}`,
+    };
+  }
+  if (index === ACCEPT_TRADE) {
+    return { index, kind: "accept_trade", label: "Accept the trade" };
+  }
+  if (index === REJECT_TRADE) {
+    return { index, kind: "reject_trade", label: "Reject the trade" };
+  }
+  if (index === SELECT_TRADE_PARTNER) {
+    return { index, kind: "select_trade_partner", label: "Trade with nobody" };
+  }
+  if (index > SELECT_TRADE_PARTNER) {
+    // The partner is relative to the offerer, who is the one choosing.
+    const player_id = (currentPlayer + index - SELECT_TRADE_PARTNER) % 4;
+    return {
+      index,
+      kind: "select_trade_partner",
+      player_id,
+      label: `Trade with p${player_id}`,
+    };
+  }
   const resource = RESOURCES[index - 295];
   return { index, kind: "monopoly_select", resource, label: `Take all ${resource}` };
 }

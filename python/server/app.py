@@ -34,10 +34,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .actions import NUM_ACTIONS
 from .bot import Bot, RandomBot
 from .session import GameSession
 
-NUM_ACTIONS = 301
 
 # Checkpoints are organized as `checkpoints/<run-timestamp>/actor_latest.pt`,
 # where the run timestamp is `%Y%m%d-%H%M%S` (so lexical order == chronological

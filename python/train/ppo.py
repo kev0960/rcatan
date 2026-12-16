@@ -17,7 +17,11 @@ from train.network_graph import (
     LEGACY_STATE_LEN,
     NUM_ACTIONS,
     NUM_LAYERS,
+    PRE_TRADE_NUM_ACTIONS,
+    PRE_TRADE_STATE_LEN,
+    REJECT_TRADE,
     ROLL_DICE,
+    SELECT_NO_TRADE_PARTNER,
     STATE_LEN,
     TRAINING_STATE_LENS,
     GraphActor,
@@ -129,26 +133,32 @@ CRITIC_PRIVILEGED = True
 # optimizer state is the same with or without it and checkpoints load either
 # way. 0 = off, as in every run before 2026-12-06.
 ACTOR_WEIGHT_DECAY = 0.0
-# State sizes `load_actor` accepts: the current one, the one before the
-# opponents' expected production and other board features were appended,
-# the one before the before-roll features, and the one before the card
-# estimates (actors trained on an older state read only its floats).
+# State sizes `load_actor` accepts: the current one, the one before trades
+# between players, the one before the opponents' expected production and
+# other board features were appended, the one before the before-roll
+# features, and the one before the card estimates (actors trained on an older
+# state read only its floats).
 LOADABLE_STATE_LENS = (
     STATE_LEN,
+    PRE_TRADE_STATE_LEN,
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
     LEGACY_STATE_LEN,
 )
 ACTOR_OUTPUT_SIZE = NUM_ACTIONS
-# Action space sizes `load_actor` accepts: the current one, and the one
-# before RollDice (see RollFirstActor).
-LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, LEGACY_NUM_ACTIONS)
+# Action space sizes `load_actor` accepts: the current one, the one before
+# trades between players (see NoTradeActor), and the one before RollDice (see
+# RollFirstActor).
+LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS, LEGACY_NUM_ACTIONS)
 
 # Network architectures for actor and critic: "graph" or "ff" (feed-forward).
 NETWORKS = ("graph", "ff")
 DEFAULT_NETWORK = "graph"
 
-# How the graph actor turns the encoder's output into the 301 logits:
+# How the graph actor turns the encoder's output into the 628 logits:
+# - "entity-trade-shared": proposals and responses share a trade evaluator
+#   fed by the pooled hidden layer.
+# - "entity-trade": entity-robber with a separate proposal-only scorer.
 # - "entity-robber" (GraphActor with tile_nodes): per-road, per-node and
 #   per-tile (robber) heads, plus a pooled head for the rest. Added 2026-11-06.
 # - "entity" (GraphActor): the same, but the robber moves come from the
@@ -157,8 +167,15 @@ DEFAULT_NETWORK = "graph"
 #   board).
 # - "transformer-wired" (TransformerActor with tile_nodes): the same, but each
 #   action token starts from the board tokens it acts on. Added 2026-11-07.
-ACTOR_HEADS = ("entity-robber", "entity", "transformer", "transformer-wired")
-DEFAULT_ACTOR_HEAD = "entity-robber"
+ACTOR_HEADS = (
+    "entity-trade-shared",
+    "entity-trade",
+    "entity-robber",
+    "entity",
+    "transformer",
+    "transformer-wired",
+)
+DEFAULT_ACTOR_HEAD = "entity-trade-shared"
 # The head of a checkpoint that doesn't record one: they all predate the
 # actor_head setting, so they are "entity". Feed-forward runs record it too,
 # though their single head ignores it.
@@ -194,16 +211,27 @@ def build_actor(
                 f"unknown actor head: {actor_head!r} (expected {ACTOR_HEADS})"
             )
         road_endpoints = torch.from_numpy(Engine.road_endpoints())
+        uses_trade_head = actor_head in ("entity-trade-shared", "entity-trade")
         tile_nodes = (
             torch.from_numpy(Engine.tile_nodes())
-            if actor_head in ("entity-robber", "transformer-wired")
+            if uses_trade_head or actor_head in ("entity-robber", "transformer-wired")
             else None
         )
         if actor_head.startswith("transformer"):
             return TransformerActor(
                 road_endpoints, num_layers, state_len, tile_nodes, num_actions
             )
-        return GraphActor(road_endpoints, num_layers, tile_nodes, state_len, num_actions)
+        return GraphActor(
+            road_endpoints,
+            num_layers,
+            tile_nodes,
+            state_len,
+            num_actions,
+            trade_offers=(
+                torch.from_numpy(Engine.trade_offers()) if uses_trade_head else None
+            ),
+            proposal_only=actor_head == "entity-trade",
+        )
     if network == "ff":
         return FeedForwardNN(input_size=state_len, output_size=num_actions)
     raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
@@ -257,14 +285,49 @@ class RollFirstActor(nn.Module):
         return torch.cat([logits, roll], dim=-1)
 
 
+class NoTradeActor(nn.Module):
+    """Runs an actor trained before trades between players existed (301
+    actions) in the current action space. It never starts a trade, and it
+    rejects every offer made to it.
+
+    The trade actions get a logit far below any trained one, except
+    RejectTrade and SelectTradePartner(None), which get one far above:
+    - On its own turn InitiateTrade is legal next to the actions it knows,
+      and loses to all of them, so it plays as it did before.
+    - Answering an offer, only AcceptTrade and RejectTrade are legal, so it
+      rejects.
+    - It never offers, so it never picks a partner. Should it get there, it
+      picks nobody."""
+
+    # Far from any trained logit, and finite so that log-softmax stays
+    # finite.
+    TRADE_LOGIT = 1e4
+
+    def __init__(self, actor: nn.Module):
+        super().__init__()
+        self.actor = actor
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        logits = self.actor(state)
+        trade = logits.new_full(
+            (*logits.shape[:-1], NUM_ACTIONS - PRE_TRADE_NUM_ACTIONS),
+            -self.TRADE_LOGIT,
+        )
+        for action in (REJECT_TRADE, SELECT_NO_TRADE_PARTNER):
+            trade[..., action - PRE_TRADE_NUM_ACTIONS] = self.TRADE_LOGIT
+        return torch.cat([logits, trade], dim=-1)
+
+
 def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Module:
     """Load a trained actor from `path` for inference (sets eval mode).
 
     Checkpoints record their network and state size. Older checkpoints are a
     bare feed-forward state dict. Actors trained on an older state (see
     LOADABLE_STATE_LENS) load too and read only the floats they knew.
-    Actors trained on the 300-action space (before RollDice) come back
-    wrapped in RollFirstActor. Raises ValueError for any other size."""
+    Actors trained on the 301-action space (before trades between players)
+    come back wrapped in NoTradeActor, and those trained on the 300-action
+    space (before RollDice) in RollFirstActor too. Raises ValueError for any
+    other size."""
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if "state_dict" in checkpoint:
         network = checkpoint["network"]
@@ -299,6 +362,8 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
     actor.load_state_dict(state_dict)
     if num_actions == LEGACY_NUM_ACTIONS:
         actor = RollFirstActor(actor)
+    if num_actions in (LEGACY_NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS):
+        actor = NoTradeActor(actor)
     actor.to(device)
     actor.eval()
     return actor

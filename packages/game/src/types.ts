@@ -57,6 +57,9 @@ export type Phase =
   | "steal_resource"
   | "before_roll"
   | "continue_action"
+  | "propose_trade"
+  | "respond_to_trade"
+  | "select_trade_partner"
   | "game_ended";
 
 export interface FullState {
@@ -91,6 +94,9 @@ export interface DecodedAction {
   give_amount?: number;
   want_resource?: string;
   dev_card?: string;
+  // broadcast_trade_offer: what the offerer gives and wants.
+  gives?: Record<string, number>;
+  wants?: Record<string, number>;
   // Only present in top_ai_moves
   logit?: number;
 }

@@ -42,7 +42,7 @@ def states() -> torch.Tensor:
 
 
 def test_sizes_match_the_engine():
-    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 301
+    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 628
     assert NUM_BOARD_TOKENS == 54 + 72 + 1
 
 

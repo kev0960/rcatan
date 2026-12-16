@@ -1,4 +1,5 @@
 use arrayvec::ArrayVec;
+use bitvec::prelude::*;
 use std::array::from_fn;
 
 use crate::action::DevCard;
@@ -33,13 +34,27 @@ use resources::CARDS_PER_RESOURCE;
 
 static WINNING_VP: u8 = 10;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct TradeOfferState {
     offer: TradeOffer,
-    player_offered_trade: usize,
+    player_offered_trade: PlayerId,
 
-    current_player_to_ask: usize,
-    accepted_players: Vec<usize>,
+    current_player_to_ask: PlayerId,
+
+    // Bit i is set when player i (absolute id) accepted the offer.
+    accepted_players: BitArr!(for 4, in u8),
+}
+
+impl TradeOfferState {
+    // Players who accepted, in the order they were asked: the offerer's next
+    // player first.
+    fn accepted_players(&self) -> impl Iterator<Item = PlayerId> + '_ {
+        let offerer = usize::from(self.player_offered_trade);
+        (1..4)
+            .map(move |i| (offerer + i) % 4)
+            .filter(|&i| self.accepted_players[i])
+            .map(PlayerId::from)
+    }
 }
 
 struct GameDetail {
@@ -347,6 +362,17 @@ impl Game {
                 DevCard::YearOfPlenty => Phase::ContinueAction,
                 DevCard::Monopoly => Phase::ContinueAction,
             },
+            GameState::TradeInitiated => Phase::ProposeTrade,
+            GameState::TradeOffered(state) => Phase::RespondToTrade {
+                offerer: state.player_offered_trade,
+                offer: state.offer,
+            },
+            GameState::TradeResponseReceived(state) => {
+                Phase::SelectTradePartner {
+                    offer: state.offer,
+                    accepted: from_fn(|i| state.accepted_players[i]),
+                }
+            }
         }
     }
 
@@ -473,7 +499,8 @@ impl Game {
             GameState::TradeOffered(state) => {
                 let mut actions = vec![Action::RejectTrade];
                 if state.offer.can_accept_offer(
-                    &self.players[state.current_player_to_ask].get_resources(),
+                    &self.players[usize::from(state.current_player_to_ask)]
+                        .get_resources(),
                 ) {
                     actions.push(Action::AcceptTrade);
                 }
@@ -482,15 +509,13 @@ impl Game {
             }
             GameState::TradeResponseReceived(state) => {
                 let mut actions = vec![Action::SelectTradePartner(None)];
-                actions.extend(
-                    state.accepted_players.iter().map(
-                        |player_id| {
-                            Action::SelectTradePartner(Some(
-                                RelativePlayerId::from(state.player_offered_trade, *player_id),
-                            ))
-                        },
-                    ),
-                );
+                actions.extend(state.accepted_players().map(|player_id| {
+                    Action::SelectTradePartner(Some(RelativePlayerId::from(
+                        state.player_offered_trade,
+                        player_id,
+                    )))
+                }));
+
                 actions
             }
             GameState::GameEnded(_) => {
@@ -783,45 +808,67 @@ impl Game {
                 self.num_trade_offered_in_turn += 1;
             }
             Action::BroadcastTradeOffer(offer) => {
+                // Only offers the hand can cover are legal, so offering
+                // reveals the offerer holds at least `gives`.
+                let offerer = self.current_player_id();
+                self.other_player_card_estimates
+                    .observe_holds_at_least(offerer, &offer.gives());
+
                 let next_player = (self.current_player + 1) % 4;
                 self.state = GameState::TradeOffered(TradeOfferState {
                     offer,
-                    current_player_to_ask: next_player,
-                    player_offered_trade: self.current_player,
-                    accepted_players: Vec::new(),
+                    current_player_to_ask: PlayerId::from(next_player),
+                    player_offered_trade: offerer,
+                    accepted_players: BitArray::ZERO,
                 });
 
                 self.current_player = next_player;
             }
-            Action::AcceptTrade => {
-                if let GameState::TradeOffered(state) = &mut self.state {
-                    state.accepted_players.push(state.current_player_to_ask);
-
-                    let next_player = (self.current_player + 1) % 4;
-                    if next_player == state.player_offered_trade {
-                        self.state = GameState::TradeResponseReceived;
-                    } else {
-                        self.current_player = next_player;
-                    }
-                } else {
+            Action::AcceptTrade | Action::RejectTrade => {
+                let GameState::TradeOffered(state) = &mut self.state else {
                     panic!(
-                        "AcceptTrade can only be used when the game state is set as TradeOffered"
+                        "{action:?} can only be used when the game state is set as TradeOffered"
                     )
+                };
+
+                if action == Action::AcceptTrade {
+                    // Accepting is only legal when the hand covers `wants`,
+                    // so it reveals that much. Rejecting is always legal and
+                    // reveals nothing.
+                    state
+                        .accepted_players
+                        .set(usize::from(state.current_player_to_ask), true);
+                    self.other_player_card_estimates.observe_holds_at_least(
+                        state.current_player_to_ask,
+                        &state.offer.wants(),
+                    );
+                }
+
+                let next_player = (self.current_player + 1) % 4;
+                self.current_player = next_player;
+                if PlayerId::from(next_player) == state.player_offered_trade {
+                    // Everyone answered: back to the offerer to pick.
+                    self.state = GameState::TradeResponseReceived(*state);
+                } else {
+                    state.current_player_to_ask = PlayerId::from(next_player);
                 }
             }
-            Action::RejectTrade => {
-                if let GameState::TradeOffered(state) = &mut self.state {
-                    let next_player = (self.current_player + 1) % 4;
-                    if next_player == state.player_offered_trade {
-                        self.state = GameState::TradeResponseReceived;
-                    } else {
-                        self.current_player = next_player;
-                    }
-                } else {
+            Action::SelectTradePartner(partner_id) => {
+                let GameState::TradeResponseReceived(state) = &self.state
+                else {
                     panic!(
-                        "RejectTrade can only be used when the game state is set as TradeOffered"
+                        "SelectTradePartner can only be used when the game state is set as TradeResponseReceived"
                     )
+                };
+
+                if let Some(partner_id) = partner_id {
+                    let offer = state.offer;
+                    let offerer = state.player_offered_trade;
+                    let partner = PlayerId::from(partner_id.to(offerer));
+                    self.trade(&offer, offerer, partner);
                 }
+
+                self.resume_turn();
             }
         }
 
@@ -1155,6 +1202,7 @@ mod tests {
             state: GameState::ContinueAction,
             // Mid-turn, after the roll.
             last_dice_roll: Some(8),
+            num_trade_offered_in_turn: 0,
             rng,
         }
     }
@@ -1385,6 +1433,224 @@ mod tests {
                     .get_num_cards()
             })
             .collect()
+    }
+
+    /// What `observer` believes `target` holds (expected counts).
+    fn expected_hand(game: &Game, observer: usize, target: usize) -> [f32; 5] {
+        let relative = RelativePlayerId::from(p(observer), p(target));
+        game.other_player_card_estimates.expected_cards(p(observer))
+            [usize::from(relative) - 1]
+    }
+
+    /// Player 0 holds 2 bricks, player 1 an ore every observer knows about.
+    /// Player 0 offers the bricks for the ore and player 1 accepts.
+    fn game_with_accepted_trade(offer: TradeOffer) -> Game {
+        let mut game = game_with_estimated_hand(&[(Resource::Brick, 2)]);
+        game.gain_from_bank(p(1), Resource::Ore, 1);
+
+        game.run_action(Action::InitiateTrade);
+        game.run_action(Action::BroadcastTradeOffer(offer));
+        assert!(game.get_actions().contains(&Action::AcceptTrade));
+        game.run_action(Action::AcceptTrade);
+        for _ in 2..4 {
+            assert!(!game.get_actions().contains(&Action::AcceptTrade));
+            game.run_action(Action::RejectTrade);
+        }
+
+        // Every player answered: player 0 picks a partner.
+        assert_eq!(game.current_player_id(), p(0));
+        assert_eq!(
+            game.get_actions(),
+            vec![
+                Action::SelectTradePartner(None),
+                Action::SelectTradePartner(Some(RelativePlayerId::from(
+                    p(0),
+                    p(1)
+                ))),
+            ]
+        );
+        game
+    }
+
+    #[test]
+    fn trade_moves_cards_and_estimates() {
+        let offer = TradeOffer::new([2, 0, 0, 0, 0], [0, 0, 1, 0, 0]);
+        let mut game = game_with_accepted_trade(offer);
+        game.run_action(Action::SelectTradePartner(Some(
+            RelativePlayerId::from(p(0), p(1)),
+        )));
+
+        assert_eq!(game.players[0].get_resources(), [0, 0, 1, 0, 0]);
+        assert_eq!(game.players[1].get_resources(), [2, 0, 0, 0, 0]);
+        for observer in [1, 2, 3] {
+            assert_eq!(
+                expected_hand(&game, observer, 0),
+                [0.0, 0.0, 1.0, 0.0, 0.0]
+            );
+        }
+        for observer in [0, 2, 3] {
+            assert_eq!(
+                expected_hand(&game, observer, 1),
+                [2.0, 0.0, 0.0, 0.0, 0.0]
+            );
+        }
+        assert!(matches!(game.state, GameState::ContinueAction));
+    }
+
+    #[test]
+    fn declined_trade_moves_nothing() {
+        let offer = TradeOffer::new([2, 0, 0, 0, 0], [0, 0, 1, 0, 0]);
+        let mut game = game_with_accepted_trade(offer);
+        game.run_action(Action::SelectTradePartner(None));
+
+        assert_eq!(game.players[0].get_resources(), [2, 0, 0, 0, 0]);
+        assert_eq!(game.players[1].get_resources(), [0, 0, 1, 0, 0]);
+        assert!(matches!(game.state, GameState::ContinueAction));
+    }
+
+    #[test]
+    fn full_trade_round_from_a_middle_seat() {
+        // Player 2 offers a wool for an ore. Players 3 and 1 hold an ore and
+        // accept; player 0 holds one too but rejects.
+        let mut game = game_with_empty_board();
+        game.current_player = 2;
+        game.gain_from_bank(p(2), Resource::Wool, 1);
+        for player in [0, 1, 3] {
+            game.gain_from_bank(p(player), Resource::Ore, 1);
+        }
+        let offer = TradeOffer::new([0, 0, 0, 0, 1], [0, 0, 1, 0, 0]);
+
+        assert!(game.get_actions().contains(&Action::InitiateTrade));
+        game.run_action(Action::InitiateTrade);
+        assert_eq!(game.phase(), Phase::ProposeTrade);
+        assert!(
+            game.get_actions()
+                .contains(&Action::BroadcastTradeOffer(offer))
+        );
+        game.run_action(Action::BroadcastTradeOffer(offer));
+
+        // Everyone after the offerer is asked in turn order: 3, 0, 1.
+        for (responder, action) in [
+            (3, Action::AcceptTrade),
+            (0, Action::RejectTrade),
+            (1, Action::AcceptTrade),
+        ] {
+            assert_eq!(game.current_player_id(), p(responder));
+            assert_eq!(
+                game.phase(),
+                Phase::RespondToTrade {
+                    offerer: p(2),
+                    offer
+                }
+            );
+            assert_eq!(
+                game.get_actions(),
+                vec![Action::RejectTrade, Action::AcceptTrade]
+            );
+            game.run_action(action);
+        }
+
+        // Back to the offerer, who sees both acceptors in asking order.
+        assert_eq!(game.current_player_id(), p(2));
+        assert_eq!(
+            game.phase(),
+            Phase::SelectTradePartner {
+                offer,
+                accepted: [false, true, false, true],
+            }
+        );
+        assert_eq!(
+            game.get_actions(),
+            vec![
+                Action::SelectTradePartner(None),
+                Action::SelectTradePartner(Some(RelativePlayerId::from(
+                    p(2),
+                    p(3)
+                ))),
+                Action::SelectTradePartner(Some(RelativePlayerId::from(
+                    p(2),
+                    p(1)
+                ))),
+            ]
+        );
+
+        // Picking player 1 wraps past seat 0 in relative ids.
+        game.run_action(Action::SelectTradePartner(Some(
+            RelativePlayerId::from(p(2), p(1)),
+        )));
+        assert_eq!(game.players[2].get_resources(), [0, 0, 1, 0, 0]);
+        assert_eq!(game.players[1].get_resources(), [0, 0, 0, 0, 1]);
+        assert_eq!(game.players[3].get_resources(), [0, 0, 1, 0, 0]);
+        assert_eq!(game.players[0].get_resources(), [0, 0, 1, 0, 0]);
+        assert_eq!(game.current_player_id(), p(2));
+        assert!(matches!(game.state, GameState::ContinueAction));
+    }
+
+    #[test]
+    fn trade_offers_are_capped_per_turn() {
+        let mut game = game_with_empty_board();
+        game.gain_from_bank(p(0), Resource::Brick, 1);
+        let offer = TradeOffer::new([1, 0, 0, 0, 0], [0, 1, 0, 0, 0]);
+
+        for _ in 0..crate::player::MAX_TRADE_OFFERS_PER_TURN {
+            assert!(game.get_actions().contains(&Action::InitiateTrade));
+            game.run_action(Action::InitiateTrade);
+            game.run_action(Action::BroadcastTradeOffer(offer));
+            for _ in 1..4 {
+                game.run_action(Action::RejectTrade);
+            }
+            game.run_action(Action::SelectTradePartner(None));
+        }
+        assert!(!game.get_actions().contains(&Action::InitiateTrade));
+
+        // The next turn starts with a fresh allowance.
+        game.start_turn();
+        assert_eq!(game.num_trade_offered_in_turn, 0);
+    }
+
+    #[test]
+    fn accepting_a_trade_reveals_the_wanted_cards() {
+        let mut game = game_with_estimated_hand(&[(Resource::Brick, 2)]);
+        // Player 2 holds {B, O} and player 1 steals the ore from it: players
+        // 0 and 3 only know player 1 holds a brick or an ore.
+        game.gain_from_bank(p(2), Resource::Brick, 1);
+        game.gain_from_bank(p(2), Resource::Ore, 1);
+        game.steal(p(1), p(2), Resource::Ore);
+        assert_eq!(expected_hand(&game, 3, 1), [0.5, 0.0, 0.5, 0.0, 0.0]);
+
+        // Player 0 asks for an ore; only player 1 can accept.
+        game.run_action(Action::InitiateTrade);
+        game.run_action(Action::BroadcastTradeOffer(TradeOffer::new(
+            [2, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+        )));
+        game.run_action(Action::AcceptTrade);
+
+        // The accept alone tells everyone player 1 holds the ore, even if
+        // the trade never happens.
+        for observer in [0, 3] {
+            assert_eq!(
+                expected_hand(&game, observer, 1),
+                [0.0, 0.0, 1.0, 0.0, 0.0]
+            );
+        }
+    }
+
+    #[test]
+    fn offering_a_trade_reveals_the_given_cards() {
+        let mut game = game_with_empty_board();
+        // Player 0 holds a card stolen from player 1's {B, O}.
+        game.gain_from_bank(p(1), Resource::Brick, 1);
+        game.gain_from_bank(p(1), Resource::Ore, 1);
+        game.steal(p(0), p(1), Resource::Ore);
+        assert_eq!(expected_hand(&game, 2, 0), [0.5, 0.0, 0.5, 0.0, 0.0]);
+
+        game.run_action(Action::InitiateTrade);
+        game.run_action(Action::BroadcastTradeOffer(TradeOffer::new(
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 1],
+        )));
+        assert_eq!(expected_hand(&game, 2, 0), [0.0, 0.0, 1.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1717,6 +1983,7 @@ mod tests {
         // Tile 0 at dice=5, type=Forest (produces Lumber).
         // Tile 0 nodes: [0, 3, 4, 7, 8, 12].
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -1743,6 +2010,7 @@ mod tests {
     fn handle_non_7_dice_roll_city_gives_two() {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(8, TileType::Mountains)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -1789,6 +2057,7 @@ mod tests {
         // Tile 0: Desert (robber starts here). Nodes: [0, 3, 4, 7, 8, 12]
         // Tile 1: Forest.                      Nodes: [1, 4, 5, 8, 9, 13]
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -1956,6 +2225,7 @@ mod tests {
     fn use_knight_offers_move_robber_and_consumes_card() {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -1982,6 +2252,7 @@ mod tests {
     fn use_knight_full_flow_steals_resource() {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2369,6 +2640,7 @@ mod tests {
         let rng = ChaCha8Rng::seed_from_u64(0);
         // Tile 0 desert (robber start), tile 1 forest with player 2 settlement.
         let mut game = Game {
+            num_trade_offered_in_turn: 0,
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),

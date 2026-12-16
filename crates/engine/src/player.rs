@@ -708,11 +708,35 @@ mod tests {
     }
 
     #[test]
+    fn initiate_trade_needs_cards_and_offers_left() {
+        let board = Board::new(&[]);
+        let mut p = Player::new(p0());
+        let can_trade = |p: &Player, offered: u8| {
+            p.get_available_actions(&board, &[0u8; 5], &[19; 5], &offered)
+                .contains(&Action::InitiateTrade)
+        };
+
+        // Nothing to give.
+        assert!(!can_trade(&p, 0));
+
+        p.add_resource_card(Resource::Wool, 1);
+        for offered in 0..MAX_TRADE_OFFERS_PER_TURN {
+            assert!(can_trade(&p, offered));
+        }
+        assert!(!can_trade(&p, MAX_TRADE_OFFERS_PER_TURN));
+    }
+
+    #[test]
     fn get_available_actions_no_resources_only_end_turn() {
         let board = Board::new(&[]);
         let p = Player::new(p0());
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -726,7 +750,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 1);
         p.add_resource_card(Resource::Lumber, 1);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -747,7 +776,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 1);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -763,7 +797,12 @@ mod tests {
         p.add_resource_card(Resource::Grain, 1);
         p.add_resource_card(Resource::Wool, 1);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -788,7 +827,12 @@ mod tests {
         p.add_resource_card(Resource::Ore, 3);
         p.add_resource_card(Resource::Grain, 2);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -807,7 +851,12 @@ mod tests {
         p.add_resource_card(Resource::Grain, 2);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -818,7 +867,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.add_resource_card(Resource::Brick, 4);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -839,8 +893,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.add_resource_card(Resource::Brick, 4);
 
-        let mut actions =
-            p.get_available_actions(&board, &[0u8; 5], &[19, 0, 19, 0, 19]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19, 0, 19, 0, 19],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -861,12 +919,22 @@ mod tests {
 
         let playable = Action::UseDevCard(DevCard::YearOfPlenty);
         assert!(
-            p.get_available_actions(&board, &[0u8; 5], &[0, 0, 1, 0, 0])
-                .contains(&playable)
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[0, 0, 1, 0, 0],
+                &MAX_TRADE_OFFERS_PER_TURN
+            )
+            .contains(&playable)
         );
         assert!(
-            !p.get_available_actions(&board, &[0u8; 5], &[0; 5])
-                .contains(&playable)
+            !p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[0; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            )
+            .contains(&playable)
         );
     }
 
@@ -877,7 +945,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 3);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -891,7 +964,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.cards[DevCard::RoadBuilding as usize] = 1;
 
-        let actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         assert!(actions.contains(&Action::UseDevCard(DevCard::RoadBuilding)));
     }
 
@@ -902,7 +980,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.cards[DevCard::RoadBuilding as usize] = 1;
 
-        let actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         assert!(!actions.contains(&Action::UseDevCard(DevCard::RoadBuilding)));
     }
 
@@ -1038,8 +1121,12 @@ mod tests {
             let mut p = Player::new(p0());
             p.add_resource_card(resource, 2);
 
-            let mut actions =
-                p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+            let mut actions = p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN,
+            );
             actions.sort();
             assert_eq!(
                 actions,
@@ -1068,7 +1155,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 1);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -1084,7 +1176,12 @@ mod tests {
             p.add_resource_card(r, 3);
         }
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         let mut expected: Vec<Action> = Vec::new();
         for src in Resource::ALL {
@@ -1105,7 +1202,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 2);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -1120,7 +1222,12 @@ mod tests {
         p.add_resource_card(Resource::Brick, 2);
 
         assert_eq!(
-            p.get_available_actions(&board, &[0u8; 5], &[19; 5]),
+            p.get_available_actions(
+                &board,
+                &[0u8; 5],
+                &[19; 5],
+                &MAX_TRADE_OFFERS_PER_TURN
+            ),
             [Action::EndTurn]
         );
     }
@@ -1134,7 +1241,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.add_resource_card(Resource::Brick, 2);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,
@@ -1159,7 +1271,12 @@ mod tests {
         let mut p = Player::new(p0());
         p.add_resource_card(Resource::Brick, 2);
 
-        let mut actions = p.get_available_actions(&board, &[0u8; 5], &[19; 5]);
+        let mut actions = p.get_available_actions(
+            &board,
+            &[0u8; 5],
+            &[19; 5],
+            &MAX_TRADE_OFFERS_PER_TURN,
+        );
         actions.sort();
         assert_eq!(
             actions,

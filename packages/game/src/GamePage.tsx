@@ -31,7 +31,7 @@ export interface GamePageProps {
   /** The bot's top picks for the human, in a panel and outlined on the
    * board. */
   showBotHints?: boolean;
-  /** Engine phase names and node ids on the board. */
+  /** Show the engine phase and its details above the board. */
   showDebug?: boolean;
 }
 
@@ -49,6 +49,11 @@ const NON_BOARD_KINDS = new Set([
   "play_monopoly",
   "year_of_plenty_select",
   "monopoly_select",
+  "initiate_trade",
+  "broadcast_trade_offer",
+  "accept_trade",
+  "reject_trade",
+  "select_trade_partner",
 ]);
 
 // Kinds with at most one legal instance — render as a single inline button
@@ -62,6 +67,9 @@ const SINGLE_BUTTON_KINDS = new Set([
   "play_road_building",
   "play_year_of_plenty",
   "play_monopoly",
+  "initiate_trade",
+  "accept_trade",
+  "reject_trade",
 ]);
 
 function isBoardAction(a: DecodedAction): boolean {
@@ -314,6 +322,11 @@ const ACTION_KIND_LABELS: Record<string, string> = {
   steal_card: "Steal card",
   discard_resource: "Discard",
   maritime_trade: "Maritime trade",
+  initiate_trade: "Offer a trade",
+  broadcast_trade_offer: "Trade offer: pick what to give and get",
+  accept_trade: "Accept the trade",
+  reject_trade: "Reject the trade",
+  select_trade_partner: "Pick a trade partner",
   end_turn: "End turn",
 };
 
@@ -637,7 +650,6 @@ export function GamePage({
                   onAction={act}
                   svgRef={svgRef}
                   fx={pb.boardFx}
-                  showNodeLabels={showDebug}
                   highlight={humanTurn && showBotHints ? hoveredHint : null}
                 />
                 {pb.dice && (

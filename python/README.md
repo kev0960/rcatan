@@ -44,7 +44,7 @@ play and comparison: they read only the floats they were trained on, and
 `load_actor` wraps them in `RollFirstActor`, which always rolls first,
 exactly as they played before. They can't be resumed for training.
 
-The state now ends with 52 more floats (2085 in all, 177 global features).
+The next 52 floats bring the state to 2085 floats (177 global features).
 The first 15 give each opponent's expected production per roll for each
 resource, starting with the next player. Each unblocked tile contributes
 the number of cards it produces times the probability of rolling its number,
@@ -52,25 +52,33 @@ before bank limits. The current player keeps the full breakdown by resource
 and dice number. The other 37 cover the bank, development deck, pieces left
 and robber tile (see `crates/engine/src/encoding.rs`).
 
-For graph networks, `--global-features 125` selects the first 2033 floats
-for both networks. The default is `--global-features 177`. A privileged
-critic receives its 33 private features after the selected public state.
-The browser client (`play/`) cuts the state to the width an exported model
-takes.
+The final 21 floats describe the trade phase, offer, proposer and acceptances.
+Training uses the full 2106 floats (198 global features). A privileged critic
+receives its 33 private features after the public state. For play and
+comparison, `load_actor` wraps older 301-action actors in `NoTradeActor`,
+which never initiates a trade and rejects incoming offers.
 
 `--critic-hidden-size` sets the width of the graph critic's encoder and
 value head. The default is 128. Choose a positive multiple of 4 so the
 four attention heads have equal width. The actor stays at 128. A resume
-restores both settings from the checkpoint, including the 125 public
-features for runs like `20261206-215919`.
+restores the architecture from the checkpoint.
 
 ```sh
-uv run python -m train --global-features 125 --critic-hidden-size 192
+uv run python -m train --actor-head entity-trade-shared --critic-hidden-size 192
 ```
 
-`--actor-head` picks how the graph actor turns the encoder's output into the
-301 action logits (default `entity-robber`):
+`--actor-head` picks how the graph actor produces its 628 action logits.
 
+- `entity-trade-shared` is the default for new graph runs. The general action
+  head and trade evaluator share a 128-wide hidden layer. The evaluator
+  also receives the acting player's current hand, cards given, cards received
+  and projected hand. For a response, it reverses the proposer's terms.
+  Separate outputs score proposals and accept/reject decisions. The general
+  head still handles initiation and partner selection. The engine masks the
+  320 proposal slots to affordable 1:1, 1:2 and 2:1 offers.
+- `entity-trade` keeps the earlier proposal-only scorer. It reads the board
+  summary directly and leaves responses to the general head. Resuming one of
+  these runs keeps this architecture.
 - `entity-robber`: a road is scored from its two end nodes, a settlement or
   city from its node, a robber move from the six corner nodes of its tile,
   and everything else from a pooled summary of the board (`GraphActor` with
@@ -80,7 +88,7 @@ uv run python -m train --global-features 125 --critic-hidden-size 192
   20261103-115058) used it, and checkpoints that don't record a head load as
   `entity`.
 - `transformer`: a 2-layer transformer lets the 54 node, 72 road and one
-  global token attend to each other. Then 301 learned action tokens go
+  global token attend to each other. Then 628 learned action tokens go
   through 2 cross-attention layers: they read the board tokens but not each
   other. Each logit is read from its action token, so each action learns
   where on the board to look (`train/network_transformer.py`). On the GPU

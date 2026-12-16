@@ -90,5 +90,5 @@ pub enum Action {
 
     // It's optional because the proposer can ultimately decline to accept in
     // the end.
-    SelectTradePartner(Option<RelativePlayerId>)
+    SelectTradePartner(Option<RelativePlayerId>),
 }

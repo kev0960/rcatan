@@ -8,6 +8,7 @@
 
 use super::Game;
 use crate::action::Resource;
+use crate::trade_offer::TradeOffer;
 use crate::util::id::PlayerId;
 
 // Number of cards of each resource in the game.
@@ -64,6 +65,28 @@ impl Game {
         self.players[usize::from(thief)].add_resource_card(resource, 1);
         self.other_player_card_estimates
             .observe_steal(thief, victim, resource);
+    }
+
+    // Offerer <-> partner, the cards of `offer`. Trades are public, so every
+    // observer sees exactly which cards moved.
+    pub(super) fn trade(
+        &mut self,
+        offer: &TradeOffer,
+        offerer: PlayerId,
+        partner: PlayerId,
+    ) {
+        let (offerer, partner) = (usize::from(offerer), usize::from(partner));
+        assert_ne!(offerer, partner, "a player cannot trade with itself");
+
+        // Borrow both hands mutably at once.
+        let (low, high) = self.players.split_at_mut(offerer.max(partner));
+        let (offerer, partner) = if offerer < partner {
+            (&mut low[offerer], &mut high[0])
+        } else {
+            (&mut high[0], &mut low[partner])
+        };
+
+        offer.do_trade(offerer, partner, &mut self.other_player_card_estimates);
     }
 
     // Every other player -> `player`, all of their `resource` cards.

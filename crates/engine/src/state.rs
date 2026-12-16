@@ -1,6 +1,7 @@
 use crate::DevCard;
 use crate::PlayerId;
 use crate::board::Board;
+use crate::trade_offer::TradeOffer;
 
 pub struct State {
     pub current_player: PlayerId,
@@ -54,7 +55,9 @@ pub enum Phase {
     InitialRoadPlacement,
     // A 7 was rolled. Players over the discard threshold are still discarding.
     // `target_counts[i]` is the post-discard hand size each player must reach.
-    Discard { target_counts: [u8; 4] },
+    Discard {
+        target_counts: [u8; 4],
+    },
     // Discards are done. The roller picks a tile to move the robber to.
     MoveRobber,
     // Robber has been moved; choose a player to steal from.
@@ -65,6 +68,22 @@ pub enum Phase {
     BeforeRoll,
     // Normal turn after dice roll: build / trade / end turn.
     ContinueAction,
+    // Trade between players. `ProposeTrade`: the current player picks the
+    // offer to broadcast.
+    ProposeTrade,
+    // The current player (not the one whose turn it is) accepts or rejects
+    // `offerer`'s offer.
+    RespondToTrade {
+        offerer: PlayerId,
+        offer: TradeOffer,
+    },
+    // Everyone answered. The offerer (the current player again) picks one of
+    // the players who accepted, or nobody. `accepted[i]` is for player i;
+    // accepting is public.
+    SelectTradePartner {
+        offer: TradeOffer,
+        accepted: [bool; 4],
+    },
     GameEnded,
 }
 

@@ -11,7 +11,10 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-STATE_LEN = 2085
+STATE_LEN = 2106
+# Trades between players: [2085, 2106) stays zero, since our seats never
+# trade with each other in a catanatron game.
+TRADE_FEATURES_START = 2085
 
 # Resource::ALL order.
 NUM_RESOURCES = 5
@@ -106,7 +109,7 @@ class Snapshot:
 
 
 def encode(s: Snapshot) -> np.ndarray:
-    """(2085,) float32 state vector, as the engine's `state_to_vec`."""
+    """(2106,) float32 state vector, as the engine's `state_to_vec`."""
     v = np.zeros(STATE_LEN, dtype=np.float32)
     cur = s.current
 
@@ -222,4 +225,6 @@ def encode(s: Snapshot) -> np.ndarray:
 
     # [2066, 2085) the robber's tile.
     v[2066 + s.robber_tile] = 1.0
+
+    # [2085, 2106) the trade in progress: never one (see TRADE_FEATURES_START).
     return v

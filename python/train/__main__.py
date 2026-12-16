@@ -88,8 +88,7 @@ def parse_args() -> argparse.Namespace:
         type=int,
         choices=TRAINING_STATE_LENS,
         help="public global features shared by the graph actor and critic. "
-        f"125 omits the 52 appended board features (default: {GLOBAL_DIM}, "
-        "or the resumed run's)",
+        f"Training includes the trade features (default: {GLOBAL_DIM}).",
     )
     parser.add_argument(
         "--critic-hidden-size",
@@ -107,8 +106,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--actor-head",
         choices=ACTOR_HEADS,
-        help="how the graph actor scores actions. entity-robber: a road from "
-        "its two end nodes, a settlement or city from its node, a robber move "
+        help="how the graph actor scores actions. entity-trade-shared uses "
+        "the pooled hidden layer and a common evaluator for proposals and "
+        "responses, with separate outputs. entity-trade scores proposals "
+        "separately and uses the pooled head for responses. entity-robber: "
+        "a road from its two end nodes, a settlement or city from its node, a robber move "
         "from its tile's six corners, everything else from a pooled board "
         "summary. entity: the same, but robber moves come from the pooled "
         "summary too (graph runs up to 2026-11-06). transformer: a board transformer over the node, "

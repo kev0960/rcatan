@@ -123,6 +123,60 @@ impl OtherPlayerCardEstimates {
         }
     }
 
+    /// `offerer` traded `gives` to `partner` for `wants` (both indexed like
+    /// `Resource::ALL`). Domestic trades are public, so every observer sees
+    /// the exact cards. Each side pays before it is paid, so the payment
+    /// rules out hands that could not have covered it.
+    pub fn observe_trade(
+        &mut self,
+        offerer: PlayerId,
+        partner: PlayerId,
+        gives: &[u8; 5],
+        wants: &[u8; 5],
+    ) {
+        if !self.enable_estimation {
+            return;
+        }
+
+        for (player, paid, received) in
+            [(offerer, gives, wants), (partner, wants, gives)]
+        {
+            self.apply_actions(player, |estimate| {
+                for resource in Resource::ALL {
+                    let count = paid[resource as usize];
+                    if count > 0 {
+                        estimate.observe_discard_resource(resource, count);
+                    }
+                }
+                for resource in Resource::ALL {
+                    let count = received[resource as usize];
+                    if count > 0 {
+                        estimate.observe_gain_resource(resource, count);
+                    }
+                }
+            });
+        }
+    }
+
+    /// `player` publicly showed it holds at least `resources`, e.g. by
+    /// offering them in a trade or by accepting a trade that asks for them.
+    /// Only legal moves are available, so the move proves the hand covers
+    /// `resources`: hands that don't are ruled out and the rest renormalized.
+    /// Nothing moves, so the hand size is unchanged.
+    pub fn observe_holds_at_least(
+        &mut self,
+        player: PlayerId,
+        resources: &[u8; 5],
+    ) {
+        if !self.enable_estimation {
+            return;
+        }
+
+        self.apply_actions(player, |estimate| {
+            estimate.observe_holds_at_least(resources)
+        });
+    }
+
     /// What `observer` expects each other player to hold: the expected count
     /// of each resource, indexed like `Resource::ALL`. Rows are in relative
     /// order (index 0 = the next player after `observer`).
@@ -207,6 +261,21 @@ impl BayesianCardEstimate {
 
         // Normalize probabilities
         normalize_probabilities(&mut self.cards);
+    }
+
+    /// Condition on the hand holding at least `resources` (indexed like
+    /// `Resource::ALL`). The likelihood is 1 for hands that cover it and 0
+    /// otherwise, so Bayes' rule just drops the others and renormalizes.
+    pub fn observe_holds_at_least(&mut self, resources: &[u8; 5]) {
+        self.cards.retain(|(card, _)| {
+            Resource::ALL
+                .iter()
+                .all(|&r| card.count(r) >= resources[r as usize])
+        });
+
+        if !self.cards.is_empty() {
+            normalize_probabilities(&mut self.cards);
+        }
     }
 
     pub fn observe_discard_unknown_single_card(&mut self) {
@@ -1150,6 +1219,112 @@ mod tests {
             PlayerId::from(1usize),
             Resource::Ore,
         );
+        assert_all_views_empty_hand(&estimates);
+    }
+
+    #[test]
+    fn holds_at_least_conditions_on_shown_cards() {
+        // A known brick plus one uniform unknown card: five hands, 0.2 each.
+        let make = || {
+            let mut estimate = BayesianCardEstimate::new();
+            estimate.observe_gain_resource(Resource::Brick, 1);
+            estimate.observe_gain_card_unknown_single_card();
+            estimate
+        };
+        let mut estimate = make();
+
+        // Showing an ore leaves only {B, O}; the hand size is unchanged.
+        let mut shown_ore = make();
+        shown_ore.observe_holds_at_least(&[0, 0, 1, 0, 0]);
+        assert_close(prob(&shown_ore, [1, 0, 1, 0, 0]), 1.0);
+        assert_eq!(shown_ore.get_num_cards(), 2);
+
+        // Showing a single brick rules nothing out.
+        let mut shown_brick = make();
+        shown_brick.observe_holds_at_least(&[1, 0, 0, 0, 0]);
+        assert_eq!(shown_brick.cards.len(), 5);
+        assert_close(prob(&shown_brick, [2, 0, 0, 0, 0]), 0.2);
+
+        // Showing two bricks leaves only {2B}.
+        estimate.observe_holds_at_least(&[2, 0, 0, 0, 0]);
+        assert_close(prob(&estimate, [2, 0, 0, 0, 0]), 1.0);
+        assert_close(total_prob(&estimate), 1.0);
+    }
+
+    #[test]
+    fn holds_at_least_keeps_relative_weights() {
+        // {2B} and {B,O} each 0.5, then a hidden card from a {3B, 1O} hand
+        // (0.75 / 0.25). Requiring a brick and an ore drops {3B} only.
+        let mut estimate = BayesianCardEstimate::new();
+        estimate.observe_gain_resource(Resource::Brick, 1);
+        estimate.observe_gain_unknown_card(&[0.5, 0.0, 0.5, 0.0, 0.0]);
+        estimate.observe_gain_unknown_card(&[0.75, 0.0, 0.25, 0.0, 0.0]);
+        // {3B}: 0.375, {2B,O}: 0.125 + 0.375 = 0.5, {B,2O}: 0.125.
+        estimate.observe_holds_at_least(&[1, 0, 1, 0, 0]);
+
+        assert_close(prob(&estimate, [3, 0, 0, 0, 0]), 0.0);
+        assert_close(prob(&estimate, [2, 0, 1, 0, 0]), 0.5 / 0.625);
+        assert_close(prob(&estimate, [1, 0, 2, 0, 0]), 0.125 / 0.625);
+    }
+
+    #[test]
+    fn trade_moves_cards_in_every_observers_view() {
+        let mut estimates = OtherPlayerCardEstimates::new(true);
+        let (p0, p1) = (PlayerId::from(0usize), PlayerId::from(1usize));
+        estimates.observe_gain_resource(p0, Resource::Brick, 2);
+        estimates.observe_gain_resource(p1, Resource::Ore, 1);
+
+        // Player 0 trades two bricks for player 1's ore.
+        estimates.observe_trade(p0, p1, &[2, 0, 0, 0, 0], &[0, 0, 1, 0, 0]);
+
+        for observer in [1, 2, 3] {
+            assert_close(
+                prob(view(&estimates, observer, 0), [0, 0, 1, 0, 0]),
+                1.0,
+            );
+        }
+        for observer in [0, 2, 3] {
+            assert_close(
+                prob(view(&estimates, observer, 1), [2, 0, 0, 0, 0]),
+                1.0,
+            );
+        }
+        // Uninvolved players are untouched.
+        assert_close(prob(view(&estimates, 0, 2), [0; 5]), 1.0);
+    }
+
+    #[test]
+    fn trade_payment_reveals_hidden_card() {
+        let mut estimates = OtherPlayerCardEstimates::new(true);
+        let (p1, p2, p3) = (
+            PlayerId::from(1usize),
+            PlayerId::from(2usize),
+            PlayerId::from(3usize),
+        );
+        // Player 1 holds a brick plus a card stolen from player 2's {B, O}:
+        // player 0 sees {2B} or {B,O}, 0.5 each.
+        estimates.observe_gain_resource(p2, Resource::Brick, 1);
+        estimates.observe_gain_resource(p2, Resource::Ore, 1);
+        estimates.observe_gain_resource(p1, Resource::Brick, 1);
+        estimates.observe_steal(p1, p2, Resource::Ore);
+        estimates.observe_gain_resource(p3, Resource::Wool, 1);
+
+        // Player 1 pays an ore for player 3's wool, so it had {B, O}.
+        estimates.observe_trade(p1, p3, &[0, 0, 1, 0, 0], &[0, 0, 0, 0, 1]);
+
+        assert_close(prob(view(&estimates, 0, 1), [1, 0, 0, 0, 1]), 1.0);
+        assert_close(prob(view(&estimates, 0, 3), [0, 0, 1, 0, 0]), 1.0);
+        // Player 2 must then have kept the brick, but estimates are kept per
+        // player, so that is not propagated back to player 0's view of it.
+        assert_close(prob(view(&estimates, 0, 2), [1, 0, 0, 0, 0]), 0.5);
+    }
+
+    #[test]
+    fn disabled_estimates_ignore_trades() {
+        let mut estimates = OtherPlayerCardEstimates::new(false);
+        let (p0, p1) = (PlayerId::from(0usize), PlayerId::from(1usize));
+        estimates.observe_holds_at_least(p0, &[1, 0, 0, 0, 0]);
+        estimates.observe_trade(p0, p1, &[1, 0, 0, 0, 0], &[0, 0, 1, 0, 0]);
         assert_all_views_empty_hand(&estimates);
     }
 }

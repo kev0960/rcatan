@@ -17,6 +17,7 @@ import sys
 
 import numpy as np
 
+from .actions import INITIATE_TRADE, NUM_ACTIONS
 from .session import GameSession
 
 SEEDS = (1, 2, 3)
@@ -32,8 +33,13 @@ def parity_logits(state: list[float]) -> np.ndarray:
     s = np.asarray(state, dtype=np.float32)
     pieces = int(s[:720].sum())
     cards = int(np.rint(s[720:725] * 10).sum())
-    i = np.arange(301, dtype=np.int64)
-    return ((i * 7919 + pieces * 104729 + cards * 1299709) % 1000).astype(np.float32)
+    i = np.arange(NUM_ACTIONS, dtype=np.int64)
+    logits = ((i * 7919 + pieces * 104729 + cards * 1299709) % 1000).astype(np.float32)
+    # Start a trade only now and then: otherwise the bots trade at every
+    # chance and the recorded games get too long for the test to load.
+    if (pieces + cards) % 16:
+        logits[INITIATE_TRADE] = -1.0
+    return logits
 
 
 class ParityBot:

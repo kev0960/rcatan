@@ -45,6 +45,9 @@ UNCHECKED[1986:1997] = True
 UNCHECKED[2016:2031] = True
 
 
+INITIATE_TRADE = 301
+
+
 def snapshot_from_engine(fs: dict) -> Snapshot:
     tiles = [None] * 19
     robber = None
@@ -122,6 +125,9 @@ def test_python_encoder_matches_the_engine(seed):
             )
             checked += 1
         masks = engine.get_action_mask()
+        # No trades between players: the Python encoder leaves them out (see
+        # TRADE_FEATURES_START). EndTurn is always there next to InitiateTrade.
+        masks[:, INITIATE_TRADE] = False
         actions = [int(rng.choice(np.flatnonzero(m))) for m in masks]
         engine.step(actions)
     assert checked == 600 * batch

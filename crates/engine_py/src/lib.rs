@@ -1,7 +1,9 @@
 use numpy::IntoPyArray;
 use numpy::PyArray1;
 use numpy::PyArray2;
+use numpy::PyArray3;
 use numpy::ndarray::Array2;
+use numpy::ndarray::Array3;
 use pyo3::prelude::*;
 use rcatan::Action;
 use rcatan::Engine;
@@ -14,6 +16,7 @@ use rcatan::Resource;
 use rcatan::STATE_VEC_LEN;
 use rcatan::State;
 use rcatan::TILE_TO_NODE;
+use rcatan::TradeOffer;
 use rcatan::action_to_index;
 use rcatan::index_to_action;
 use rcatan::port_at_node;
@@ -143,6 +146,27 @@ impl PyEngine {
             .map(|n| port_at_node(n.into()).map_or(-1, |p| p as i64))
             .collect();
         ports.into_pyarray(py)
+    }
+
+    /// Every offer of a trade between players, as ndarray (320, 2, 5) i64:
+    /// [i, 0] the cards the offerer gives and [i, 1] the cards it wants, in
+    /// Resource::ALL order. Row i is the offer of action
+    /// BroadcastTradeOffer at index 302 + i. Fixed across games.
+    #[staticmethod]
+    fn trade_offers<'py>(py: Python<'py>) -> Bound<'py, PyArray3<i64>> {
+        let flat: Vec<i64> = (0..TradeOffer::COUNT)
+            .map(TradeOffer::from_index)
+            .flat_map(|offer| {
+                offer
+                    .gives()
+                    .into_iter()
+                    .chain(offer.wants())
+                    .map(i64::from)
+            })
+            .collect();
+        Array3::from_shape_vec((TradeOffer::COUNT, 2, 5), flat)
+            .expect("each offer has 2 sides of 5 counts")
+            .into_pyarray(py)
     }
 
     #[classattr]
