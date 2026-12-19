@@ -38,6 +38,8 @@ pub struct State {
     // Dev cards left in the deck (the total only: which kinds remain is
     // hidden information).
     pub dev_cards_left: u8,
+    /// Offers the turn owner may still initiate, even when another player is responding.
+    pub trade_offers_left: u8,
     // The current player's estimate of the other players' hands: expected
     // count of each resource, from public information only. Rows in relative
     // order (index 0 = the next player).
@@ -116,6 +118,8 @@ pub struct FullState {
     // Dev cards left in the deck (the total only: which kinds remain is
     // hidden information).
     pub dev_cards_left: u8,
+    /// Offers the turn owner may still initiate, even when another player is responding.
+    pub trade_offers_left: u8,
     pub last_dice_roll: Option<u8>,
     pub phase: Phase,
     pub winner: Option<PlayerId>,

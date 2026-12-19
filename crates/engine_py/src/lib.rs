@@ -203,13 +203,24 @@ impl PyEngine {
     // Returns a boolean action mask per game of shape (batch_size,
     // NUM_ACTIONS). Idempotent — calling twice in a row returns the same mask
     // without changing engine state.
+    //
+    // With `direct_offers`, a game where InitiateTrade is legal lists the
+    // offers it leads to instead, and `step` takes one of them straight
+    // away: one decision for a trade offer instead of two (see
+    // `Game::get_actions_with_direct_offers`). `step` accepts both routes
+    // whichever mask was asked for.
+    #[pyo3(signature = (direct_offers=false))]
     fn get_action_mask<'py>(
         &self,
         py: Python<'py>,
+        direct_offers: bool,
     ) -> PyResult<Bound<'py, PyArray2<bool>>> {
-        let masks: Vec<bool> = self
-            .inner
-            .get_actions()
+        let actions = if direct_offers {
+            self.inner.get_actions_with_direct_offers()
+        } else {
+            self.inner.get_actions()
+        };
+        let masks: Vec<bool> = actions
             .into_iter()
             .map(|actions| {
                 let mut mask = vec![false; NUM_ACTIONS];
@@ -305,6 +316,7 @@ impl PyEngine {
     ///                         dev_cards, cards: {brick, lumber, ore, grain, wool}},
     ///     "bank": {brick, lumber, ore, grain, wool},
     ///     "dev_cards_left": int,
+    ///     "trade_offers_left": int,
     ///   }
     fn full_state<'py>(
         &self,

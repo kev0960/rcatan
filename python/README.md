@@ -52,11 +52,37 @@ before bank limits. The current player keeps the full breakdown by resource
 and dice number. The other 37 cover the bank, development deck, pieces left
 and robber tile (see `crates/engine/src/encoding.rs`).
 
-The final 21 floats describe the trade phase, offer, proposer and acceptances.
-Training uses the full 2106 floats (198 global features). A privileged critic
-receives its 33 private features after the public state. For play and
-comparison, `load_actor` wraps older 301-action actors in `NoTradeActor`,
-which never initiates a trade and rejects incoming offers.
+The next 21 floats describe the trade phase, offer, proposer and acceptances.
+The final float is the turn owner's remaining offer allowance divided by three.
+It falls when the player initiates a trade. If nobody accepts or the proposer
+chooses nobody, the engine masks those terms until a trade succeeds or a
+non-trade action occurs. Only a new turn restores the allowance.
+
+Training uses 2107 floats (199 global features). A privileged critic receives
+its 33 private features after the public state. Actors trained on 2106 floats
+still work for play and comparison. Start a new run to train with the allowance.
+For older 301-action actors, `load_actor` uses `NoTradeActor`, which never
+initiates a trade and rejects incoming offers.
+
+`--direct-offers` makes a trade offer one decision. It is on for new runs
+since 2026-12-18. Before that the policy played InitiateTrade, the engine
+moved the same player to the propose phase, and the network ran again to
+pick the offer. Nothing happens between those two steps, and in self-play
+the second look was 17% of all decisions. Now the engine lists the legal
+offers in the main phase (`Engine.get_action_mask(direct_offers=True)`) and
+the policy picks among "build, end turn, ..., this offer" in one step.
+
+The policy is still two-level: the InitiateTrade logit scores trading as a
+single option, and a softmax over the legal offers splits that probability
+(`fold_offers` in `train/ppo.py`, which also says why). An untrained policy
+therefore trades as often as before, and the trade metrics count each offer
+as the two decisions it replaces, so they compare with older runs.
+
+Matches, validation, the server and the browser client still play the
+two-step route. `load_actor` wraps a direct-offer actor in
+`DirectOfferActor`, which makes it play that route with the same policy.
+A resume keeps the run's setting; `--no-direct-offers` trains a new run on
+the two-step route.
 
 `--critic-hidden-size` sets the width of the graph critic's encoder and
 value head. The default is 128. Choose a positive multiple of 4 so the
@@ -134,14 +160,24 @@ debugging or stepping through the model:
 uv run python -m train --no-compile
 ```
 
-Choose how advantages and the critic's targets are computed with
-`--advantage` (default `gae`):
+PPO discounts rewards by 0.996 per completed turn. Each `EndTurn` advances
+time for all four players. A trade, a discard or any other action within a
+turn adds no discount. If three turns pass between a player's decisions,
+the next value gets a factor of `0.996 ** 3`. Each reward in between gets
+the discount for the turns elapsed when it was earned.
 
-- `gae`: generalized advantage estimation. `--gae-lambda` (default `0.95`)
-  sets how far it looks ahead with real rewards before trusting the critic:
-  `0` is one-step TD, `1` is Monte Carlo. A game the buffer cuts off
-  bootstraps from the critic instead of treating the rest as worth 0.
-- `mc`: Monte Carlo discounted returns to the end of the game (or the buffer).
+New and resumed runs record `"discount_unit": "turn"` in `config.json`.
+Older runs without this field discounted per decision. Resuming one keeps
+the checkpoint weights and switches to turn-based discounting.
+
+Choose how advantages and the critic's targets are computed with
+`--advantage` (default `gae`).
+
+- `gae` uses generalized advantage estimation. `--gae-lambda` (default
+  `0.95`) also applies per completed turn. At `0` the trace stops at a
+  turn boundary. At `1` it gives Monte Carlo returns for complete games.
+  Unfinished games bootstrap from the critic at the rollout cutoff.
+- `mc` uses Monte Carlo discounted returns to the end of the game or buffer.
 
 ```sh
 uv run python -m train --advantage gae --gae-lambda 0.9
@@ -186,6 +222,15 @@ smaller, less noisy changes to a nearly trained policy:
 ```sh
 uv run python -m train --lr-decay linear --iterations 300
 ```
+
+To reach the minimum at iteration 1,000 and hold it for 500 more iterations,
+use `--lr-decay linear --lr-decay-to 1000 --iterations 1500`.
+
+`--trade-proposal-entropy-coef 0.002` changes the entropy bonus only when
+the player chooses offer terms. The default coefficient is 0.01 for every
+decision. PPO averages the weighted bonuses over all decisions in the
+minibatch. Logged entropy remains unweighted. A resume restores both the
+coefficient and the decay endpoint unless you override them.
 
 The training log's `actor_lr` and `critic_lr` columns show the rates used each
 iteration. `config.json` records the schedule: `actor_lr_start`, and for a
@@ -274,6 +319,32 @@ carries the config under `"config"`:
 import torch
 torch.load("checkpoints/<timestamp>/actor_latest.pt", weights_only=True)["config"]
 ```
+
+### Trade and exploration metrics
+
+The training CSV and dashboard report the sampled policy before each update.
+The existing `entropy` column and PPO entropy bonus still use the distribution
+during optimization.
+
+- `normalized_entropy` averages `H / log(number of legal actions)` over
+  decisions with at least two choices. A uniform policy scores 1 and a
+  deterministic policy scores 0. Raw entropy (nats) and normalized entropy
+  are also broken down by decision. `trade_initiation` includes every state
+  where offering is legal, even if the player builds or ends the turn.
+  The other groups are proposal, response, partner selection and all
+  remaining decisions.
+- `trade_initiation_rate` measures how often players start a trade when they
+  can. `trade_acceptance_rate` counts accepts among eligible responses.
+  `trade_completion_rate` counts completed exchanges among offers resolved
+  in the rollout, including offers automatically rejected by everyone.
+- `trade_offers_per_turn` and `trade_completions_per_turn` divide broadcasts
+  and completed exchanges by the number of EndTurn actions.
+- `trade_steps_fraction` includes initiation through partner selection.
+  `non_trade_steps` counts all other actions in the update.
+  `trade_proposal_entropy_share` is the fraction of total rollout entropy
+  contributed by choosing offer terms.
+
+An empty group or zero denominator logs 0.
 
 To also play a checkpoint from another run during validation (for example,
 the feed-forward baseline while training the graph network), set

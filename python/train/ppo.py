@@ -12,22 +12,31 @@ from train.network_ff import FeedForwardNN
 from train.network_graph import (
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
+    END_TURN,
     HIDDEN_SIZE,
+    INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
+    MAX_TRADE_OFFERS_PER_TURN,
+    NORMAL_TURN_PHASE,
     NUM_ACTIONS,
     NUM_LAYERS,
+    OFFERS_LEFT,
+    PRE_TRADE_ALLOWANCE_STATE_LEN,
     PRE_TRADE_NUM_ACTIONS,
     PRE_TRADE_STATE_LEN,
+    PROPOSE_TRADE_PHASE,
     REJECT_TRADE,
     ROLL_DICE,
     SELECT_NO_TRADE_PARTNER,
     STATE_LEN,
+    TRADE_OFFERS,
     TRAINING_STATE_LENS,
     GraphActor,
     GraphCritic,
 )
 from train.network_transformer import TransformerActor
+from train.trade_metrics import rollout_metrics
 
 SEED = 42
 DEVICE = (
@@ -42,6 +51,7 @@ DEVICE = (
 # actor), and the rounding is far below minibatch gradient noise. Runs from
 # before 2026-11-04 used full float32.
 torch.set_float32_matmul_precision("high")
+# Both gamma and GAE lambda apply once per EndTurn, for all four players.
 DISCOUNT_FACTOR = 0.996
 EPSILON = 0.2
 # Gradient-norm clipping, applied to the actor's and the critic's gradients
@@ -74,6 +84,134 @@ EPSILON = 0.2
 # capped. The critic's norm (about 0.2-0.3) is then practically never clipped.
 MAX_GRAD_NORM = 2.0
 GAE_LAMBDA = 0.95
+ENTROPY_COEF = 0.01
+
+
+# Direct offers: a trade offer is one decision instead of two. On for new
+# runs since 2026-12-18; a checkpoint without a "direct_offers" entry was
+# trained on the two-step route.
+#
+# Why. On the two-step route the policy first plays InitiateTrade, the engine
+# moves the same player to ProposeTrade, and the network runs again to pick
+# the offer. Nothing happens in between (no dice, no new information), and
+# the network already scores all 320 offers on every call: in the main phase
+# those scores were simply masked. In self-play that second look was 17% of
+# all decisions (2026-12-17), so every iteration covered that many fewer
+# games. With direct offers the engine lists the legal offers in the main
+# phase (`get_action_mask(direct_offers=True)`), one forward pass picks
+# between "build / end turn / ... / this offer", and InitiateTrade is never
+# played.
+DIRECT_OFFERS = True
+
+
+def fold_offers(
+    logits: torch.Tensor, masks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine the two-level trade policy into one masked logit vector per row
+    (see DIRECT_OFFERS).
+
+    In a direct-offer mask, `InitiateTrade` is masked out and legal offers in
+    `TRADE_OFFERS` appear alongside the other main-phase actions. Putting raw
+    offer logits directly into one flat softmax over ~12 main actions and ~45
+    legal offers would make an untrained policy trade ~80% of the time, and
+    the entropy bonus would keep pushing probability toward trading just
+    because there are many offers.
+
+    Instead, we keep the decision two-level:
+    1. Whether to trade: `logit(InitiateTrade)` competes as a single option
+       against the other legal main-phase actions, giving `P(trade)`.
+    2. Which offer: a softmax over the legal offers alone gives
+       `P(offer | trade)`.
+
+    Replacing each legal offer's logit with
+
+        logit(InitiateTrade) + log P(offer | trade)
+
+    packs both levels into a single softmax. Summing `exp(...)` over the legal
+    offers gives `exp(logit(InitiateTrade)) * sum P(offer | trade) =
+    exp(logit(InitiateTrade))`, the exact weight `InitiateTrade` would have
+    had on its own. In the full-row softmax:
+    - non-trade actions keep the same probabilities as if trading were one
+      option,
+    - all legal offers together sum to `P(trade)`, and
+    - each legal offer gets `P(offer) = P(trade) * P(offer | trade)`.
+
+    Folding both levels into one distribution lets PPO store one action and
+    one log-prob per step: `log P(offer) = log P(trade) + log P(offer | trade)`,
+    so gradients from a chosen offer update both how often to trade
+    (`InitiateTrade`) and which offer to pick (matching the two buffer rows of
+    the two-step route).
+
+    Returns `(folded_logits, offer_log_probs)`, where `folded_logits` is ready
+    for `Categorical(logits=...)` and `offer_log_probs` is
+    `log P(offer | trade)` over `TRADE_OFFERS` (for `offer_entropy`).
+
+    Expects direct-offer masks (`Engine.get_action_mask(direct_offers=True)`).
+    In rows with no legal offers, all offer slots are masked to `-inf` and the
+    other logits pass through unchanged."""
+    offer_mask = masks[:, TRADE_OFFERS]
+    scores = logits[:, TRADE_OFFERS].masked_fill(~offer_mask, -float("inf"))
+    # Rows with no legal offers would be all -inf and give NaN in log_softmax.
+    # Substituting zeros keeps log_softmax finite; those slots are masked back
+    # to -inf below.
+    has_offers = offer_mask.any(dim=-1, keepdim=True)
+    scores = torch.where(has_offers, scores, torch.zeros_like(scores))
+
+    # log P(offer | trade)
+    offer_log_probs = scores.log_softmax(dim=-1)
+
+    folded = torch.cat(
+        [
+            logits[:, : TRADE_OFFERS.start],
+            # Broadcast logit(InitiateTrade) to the log P(offer | trade) rows.
+            offer_log_probs + logits[:, INITIATE_TRADE : INITIATE_TRADE + 1],
+            logits[:, TRADE_OFFERS.stop :],
+        ],
+        dim=-1,
+    )
+    return folded.masked_fill(~masks, -float("inf")), offer_log_probs
+
+
+def offer_entropy(
+    dist: Categorical, offer_log_probs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """For a `fold_offers` distribution: P(trade), and the entropy of the
+    choice among the legal offers. The row's entropy splits exactly into
+
+        H = H(main-phase choice, trading as one option)
+            + P(trade) * H(offer | trade)
+
+    which is what the two-step route spent on its two decisions, on average.
+    Rows without a legal offer have P(trade) = 0."""
+    p_trade = dist.probs[:, TRADE_OFFERS].sum(dim=-1)
+    # As Categorical.entropy does: 0 * -inf would be NaN.
+    floor = torch.finfo(offer_log_probs.dtype).min
+    among_offers = -(offer_log_probs.clamp(min=floor) * offer_log_probs.exp()).sum(-1)
+    return p_trade, among_offers
+
+
+def entropy_bonus(
+    entropy: torch.Tensor,
+    actions: torch.Tensor,
+    trade_proposal_entropy_coef: float,
+    proposal_entropy: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Weight offer selection separately, keeping the full minibatch denominator.
+
+    Two-step route: a row is either an offer selection or not, by its action.
+    Direct offers: one row holds both kinds, so pass `proposal_entropy`, the
+    row's P(trade) * H(offer | trade) (see `offer_entropy`); the rest of its
+    entropy keeps ENTROPY_COEF. Both weight the same thing in expectation."""
+    if trade_proposal_entropy_coef == ENTROPY_COEF:
+        return ENTROPY_COEF * entropy.mean()
+    if proposal_entropy is not None:
+        return (
+            ENTROPY_COEF * (entropy - proposal_entropy)
+            + trade_proposal_entropy_coef * proposal_entropy
+        ).mean()
+    proposal = (actions >= TRADE_OFFERS.start) & (actions < TRADE_OFFERS.stop)
+    coef = torch.where(proposal, trade_proposal_entropy_coef, ENTROPY_COEF)
+    return (coef * entropy).mean()
 
 
 def vp_reward_scale(fade: tuple[int, int] | None, iteration: int) -> float:
@@ -133,13 +271,10 @@ CRITIC_PRIVILEGED = True
 # optimizer state is the same with or without it and checkpoints load either
 # way. 0 = off, as in every run before 2026-12-06.
 ACTOR_WEIGHT_DECAY = 0.0
-# State sizes `load_actor` accepts: the current one, the one before trades
-# between players, the one before the opponents' expected production and
-# other board features were appended, the one before the before-roll
-# features, and the one before the card estimates (actors trained on an older
-# state read only its floats).
+# Actors trained on an older state read only the prefix they learned from.
 LOADABLE_STATE_LENS = (
     STATE_LEN,
+    PRE_TRADE_ALLOWANCE_STATE_LEN,
     PRE_TRADE_STATE_LEN,
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
@@ -318,8 +453,45 @@ class NoTradeActor(nn.Module):
         return torch.cat([logits, trade], dim=-1)
 
 
+class DirectOfferActor(nn.Module):
+    """Runs an actor trained with direct offers (see DIRECT_OFFERS) on the
+    two-step route, which matches, validation, the server and the browser
+    client all play.
+
+    Such an actor learned its offer scores in the main phase and never saw
+    a ProposeTrade state. But the two-step route is the same policy read in
+    two calls:
+    - Main phase: its raw logits already hold "trade" as one option, the
+      InitiateTrade logit, so it initiates exactly as often as it would have
+      picked some offer.
+    - ProposeTrade: only offers are legal, so the softmax (or argmax) over
+      its offer scores is its choice among offers. It has to compute them
+      from the state it was trained on, so this wrapper turns the state back
+      into the main-phase one. InitiateTrade changed nothing else: the phase
+      flags and the one offer it used up."""
+
+    def __init__(self, actor: nn.Module):
+        super().__init__()
+        self.actor = actor
+        undo = torch.zeros(STATE_LEN)
+        undo[NORMAL_TURN_PHASE] = 1
+        undo[PROPOSE_TRADE_PHASE] = -1
+        undo[OFFERS_LEFT] = 1 / MAX_TRADE_OFFERS_PER_TURN
+        # Not persistent: derived from the state layout, not a learned weight.
+        self.register_buffer("undo_initiate", undo, persistent=False)
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        # 1 in ProposeTrade and 0 elsewhere, so other states pass unchanged.
+        proposing = state[:, PROPOSE_TRADE_PHASE : PROPOSE_TRADE_PHASE + 1]
+        return self.actor(state + proposing * self.undo_initiate)
+
+
 def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Module:
     """Load a trained actor from `path` for inference (sets eval mode).
+
+    The actor plays the two-step trade route (`Engine.get_action_mask()`
+    without direct offers): one trained with direct offers comes back
+    wrapped in DirectOfferActor.
 
     Checkpoints record their network and state size. Older checkpoints are a
     bare feed-forward state dict. Actors trained on an older state (see
@@ -364,6 +536,8 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         actor = RollFirstActor(actor)
     if num_actions in (LEGACY_NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS):
         actor = NoTradeActor(actor)
+    if checkpoint.get("direct_offers", False):
+        actor = DirectOfferActor(actor)
     actor.to(device)
     actor.eval()
     return actor
@@ -481,6 +655,8 @@ class ResumeCheckpoint(NamedTuple):
     state_len: int
     critic_hidden_size: int | None
     critic_privileged: bool
+    # Whether a trade offer is one decision (see DIRECT_OFFERS).
+    direct_offers: bool
 
 
 def find_resume_checkpoint(run_dir: str | Path) -> ResumeCheckpoint:
@@ -513,6 +689,7 @@ def find_resume_checkpoint(run_dir: str | Path) -> ResumeCheckpoint:
         critic_privileged=checkpoint.get(
             "critic_privileged", config.get("critic_privileged", False)
         ),
+        direct_offers=checkpoint.get("direct_offers", False),
     )
 
 
@@ -534,6 +711,14 @@ def _checkpoint_iter(path: Path) -> int:
     return int(path.stem.rsplit("_", 1)[1])
 
 
+class _DecisionIntervals(NamedTuple):
+    """One entry per decision, up to the same player's next decision or cutoff."""
+
+    rewards: np.ndarray  # Rewards discounted to the start of the interval.
+    turns: np.ndarray  # Number of EndTurn actions in the interval.
+    discounts: np.ndarray  # gamma ** turns
+
+
 class PPO:
     def __init__(
         self,
@@ -552,6 +737,8 @@ class PPO:
         actor_weight_decay: float = ACTOR_WEIGHT_DECAY,
         state_len: int = ACTOR_INPUT_SIZE,
         critic_hidden_size: int | None = None,
+        trade_proposal_entropy_coef: float = ENTROPY_COEF,
+        direct_offers: bool = DIRECT_OFFERS,
     ):
         if state_len not in TRAINING_STATE_LENS.values():
             raise ValueError(
@@ -583,6 +770,12 @@ class PPO:
             raise ValueError(
                 f"max_grad_norm must be positive or None, got {max_grad_norm}"
             )
+        if not 0 <= trade_proposal_entropy_coef < float("inf"):
+            raise ValueError(
+                "trade_proposal_entropy_coef must be finite and nonnegative"
+            )
+        self.trade_proposal_entropy_coef = trade_proposal_entropy_coef
+        self.direct_offers = direct_offers
         self.actor_passes = actor_passes
         self.critic_passes = critic_passes
         self.max_grad_norm = max_grad_norm
@@ -593,9 +786,14 @@ class PPO:
         # The feed-forward actor has a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
         self.state_len = state_len
-        self.actor = build_actor(
-            network, actor_layers, self.actor_head, state_len
-        ).to(DEVICE)
+        self.actor = build_actor(network, actor_layers, self.actor_head, state_len).to(
+            DEVICE
+        )
+        # The actor as matches play it: on the two-step route (see
+        # DirectOfferActor). Shares the actor's parameters.
+        self.match_actor = (
+            DirectOfferActor(self.actor).to(DEVICE) if direct_offers else self.actor
+        )
         self.critic_privileged = critic_privileged
         self.critic_hidden_size = critic_hidden_size
         self.actor_weight_decay = actor_weight_decay
@@ -633,6 +831,11 @@ class PPO:
         self.buf_states = []
         self.buf_players = []
         self.buf_actions = []
+        # Per step, the entropy of the decision. With direct offers, of the
+        # main-phase choice with trading as one option; the choice among the
+        # legal offers is in `buf_offer_entropies` (see `offer_entropy`).
+        self.buf_entropies = []
+        self.buf_offer_entropies = []
         self.buf_log_probs = []
         self.buf_values = []
         self.buf_rewards = []
@@ -651,6 +854,7 @@ class PPO:
             "state_len": self.state_len,
             "num_actions": ACTOR_OUTPUT_SIZE,
             "critic_privileged": self.critic_privileged,
+            "direct_offers": self.direct_offers,
             "config": self.config,
         }
         if self.network == "graph":
@@ -744,6 +948,14 @@ class PPO:
                 f"{path} has critic_hidden_size={saved_width}, "
                 f"but this run uses {self.critic_hidden_size}"
             )
+        saved_direct = checkpoint.get("direct_offers", False)
+        if saved_direct != self.direct_offers:
+            # The offer scores were learned in a different phase.
+            raise ValueError(
+                f"{path} was trained with direct_offers={saved_direct}, but "
+                f"this run uses direct_offers={self.direct_offers}; resume "
+                "with the checkpoint's setting or start a new run"
+            )
         saved_actions = checkpoint.get("num_actions", LEGACY_NUM_ACTIONS)
         if saved_actions != ACTOR_OUTPUT_SIZE:
             raise ValueError(
@@ -784,7 +996,9 @@ class PPO:
                 rewards,
                 game_ended_mask,
                 masks,
+                entropy,
                 privileged,
+                offer_entropies,
             ) = self.step()
 
             self.buf_states.append(states)
@@ -792,6 +1006,9 @@ class PPO:
                 self.buf_privileged.append(privileged)
             self.buf_players.append(players)
             self.buf_actions.append(actions)
+            self.buf_entropies.append(entropy)
+            if offer_entropies is not None:
+                self.buf_offer_entropies.append(offer_entropies)
             self.buf_log_probs.append(log_probs)
             self.buf_values.append(value)
             self.buf_rewards.append(rewards)
@@ -827,14 +1044,18 @@ class PPO:
         # stack(values) is (T, B, 1)
         values = torch.stack(self.buf_values).squeeze(-1).to(DEVICE)
 
-        # Monte Carlo discounted returns: what actually happened.
-        mc_returns = torch.from_numpy(self.compute_discounted_rewards()).to(DEVICE)
+        # Both return estimators use the same per-player reward intervals.
+        actions = torch.stack(self.buf_actions)
+        intervals = self._decision_intervals(actions)
+        mc_returns = torch.from_numpy(self.compute_discounted_rewards(intervals)).to(
+            DEVICE
+        )
 
         # `returns` are the critic's targets: lambda-returns for GAE, discounted
         # returns for Monte Carlo.
         if self.advantage == "gae":
             advantages, returns = self.compute_gae(
-                values.cpu().numpy(), self.gae_lambda
+                values.cpu().numpy(), self.gae_lambda, intervals=intervals
             )
             advantages = torch.from_numpy(advantages).to(DEVICE)
             returns = torch.from_numpy(returns).to(DEVICE)
@@ -862,7 +1083,16 @@ class PPO:
             else None
         )
         flat_mask = torch.stack(self.buf_masks).flatten(0, 1)
-        flat_actions = torch.stack(self.buf_actions).flatten(0, 1)
+        diagnostics = rollout_metrics(
+            actions,
+            flat_mask,
+            torch.stack(self.buf_entropies),
+            torch.as_tensor(self.engine.get_action_mask(), device=DEVICE),
+            offer_entropy=(
+                torch.stack(self.buf_offer_entropies) if self.direct_offers else None
+            ),
+        )
+        flat_actions = actions.flatten(0, 1)
         flat_log_probs_old = torch.stack(self.buf_log_probs).flatten(0, 1)
 
         flat_returns = returns.flatten(0, 1)
@@ -922,9 +1152,7 @@ class PPO:
                     mb_critic_states = (
                         mb_states
                         if flat_privileged is None
-                        else torch.cat(
-                            [mb_states, flat_privileged[micro_idx]], dim=-1
-                        )
+                        else torch.cat([mb_states, flat_privileged[micro_idx]], dim=-1)
                     )
                     mb_mask = flat_mask[micro_idx]
                     mb_actions = flat_actions[micro_idx]
@@ -937,7 +1165,11 @@ class PPO:
                     # wait on the GPU to count the masked entries. Argument
                     # validation would too (it checks values on the CPU);
                     # collection keeps it.
-                    logits = self._actor(mb_states).masked_fill(~mb_mask, -float("inf"))
+                    logits = self._actor(mb_states)
+                    if self.direct_offers:
+                        logits, offer_log_probs = fold_offers(logits, mb_mask)
+                    else:
+                        logits = logits.masked_fill(~mb_mask, -float("inf"))
                     dist = Categorical(logits=logits, validate_args=False)
                     logp_new = dist.log_prob(mb_actions)
 
@@ -952,9 +1184,17 @@ class PPO:
                     # Minimize the PPO-Clip objective.
                     actor_loss = -torch.min(unclipped, clipped).mean()
 
-                    entropy = dist.entropy().mean()
-
-                    loss = actor_loss - 0.01 * entropy
+                    entropy = dist.entropy()
+                    proposal_entropy = None
+                    if self.direct_offers:
+                        p_trade, among_offers = offer_entropy(dist, offer_log_probs)
+                        proposal_entropy = p_trade * among_offers
+                    loss = actor_loss - entropy_bonus(
+                        entropy,
+                        mb_actions,
+                        self.trade_proposal_entropy_coef,
+                        proposal_entropy,
+                    )
                     if train_critic:
                         # Value function fitting.
                         critic_loss = (
@@ -971,7 +1211,7 @@ class PPO:
                     if train_critic:
                         sum_critic_loss += critic_loss.detach() * weight
                     sum_actor_loss += actor_loss.detach() * weight
-                    sum_entropy += entropy.detach() * weight
+                    sum_entropy += entropy.detach().mean() * weight
                     sum_loss += loss.detach() * weight
 
                     # How far this update moved the policy: KL(old || new)
@@ -1013,6 +1253,8 @@ class PPO:
         self.buf_privileged.clear()
         self.buf_players.clear()
         self.buf_actions.clear()
+        self.buf_entropies.clear()
+        self.buf_offer_entropies.clear()
         self.buf_log_probs.clear()
         self.buf_values.clear()
         self.buf_rewards.clear()
@@ -1038,6 +1280,7 @@ class PPO:
             "critic_grad_norm": sum_critic_grad_norm.item() / n_critic_updates,
             "critic_grad_norm_max": max_critic_grad_norm.item(),
             "actor_weight_norm": self.actor_weight_norm(),
+            **diagnostics,
         }
 
     @torch.no_grad()
@@ -1063,255 +1306,135 @@ class PPO:
             return torch.nn.utils.get_total_norm([p.grad for p in params])
         return torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
 
-    # Denote the state as s_(player)_(turn) where player is 0-3.
-    # Denote the action as a_(player)_(turn) where player is 0-3.
-    #
-    # Each state change returns a reward for each player.
-    #
-    #  s_0_0, a_0_0 -> (r_0_0, r_1_0, r_2_0, r_3_0)
-    #  s_1_1, a_1_1 -> (r_0_1, r_1_1, r_2_1, r_3_1)
-    #
-    # The player may not change after the action is taken. That means the next
-    # state can still be
-    #
-    #  s_1_2, a_1_2 -> (r_0_2, r_1_2, r_2_2, r_3_2)
-    #  s_1_3, a_1_3 -> (r_0_3, r_1_3, r_2_3, r_3_3)
-    #  s_2_4, a_2_4 -> (r_0_4, r_1_4, r_2_4, r_3_4)
-    #  s_3_5, a_3_5 -> (r_0_5, r_1_5, r_2_5, r_3_5)
-    #
-    # Now when the player 0's turn starts again, then we can finally calculate the
-    # reward from the initial state s_0_0, a_0_0.
-    #
-    # Reward for s_0_0, a_0_0 =
-    #    r_0_0 + r_0_1 + r_0_2 + r_0_3 + r_0_4 + r_0_5
-    #
-    #  s_0_6, a_0_6 -> (r_0_6, r_1_6, r_2_6, r_3_6)
-    #
-    # Reward for s_1_1, a_1_1 = r_1_0 + r_1_1 and
-    #            s_1_2, a_1_2 = r_1_2 + r_1_3 + r_1_4 + r_1_5 + r_1_6
-    #
-    # And so on until the game ends.
-    #  s_1_7, a_1_7 -> (r_0_7, r_1_7, r_2_7, r_3_7)
-    #  s_2_8, a_2_8 -> (r_0_8, r_1_8, r_2_8, r_3_8) <-- Game ends, player 2 wins
-    #
-    # Then we immediately resolve all rewards for each player.
-    def compute_rewards(self):
-        T = len(self.buf_states)
-        B = len(self.buf_players[0])
+    def _decision_intervals(
+        self, actions: torch.Tensor | None = None
+    ) -> _DecisionIntervals:
+        """Group rewards between decisions, measuring time in completed turns.
 
-        players = np.asarray(self.buf_players)
-        gamed_ended_mask = np.asarray(self.buf_game_ended_mask, dtype=bool)
-
-        accum = np.zeros((B, 4), dtype=np.float32)
-        prev_action_index = np.full((B, 4), -1, dtype=np.int32)
-        result = np.ndarray((T, B), dtype=np.float32)
-        b_arr = np.arange(B)
-
-        for i in range(T):
-            """
-            current_players = self.buf_players[i]
-            for batch in range(B):
-                current_player = current_players[batch]
-
-                last_action_index = prev_player_last_action_index[batch][current_player]
-                reward = self.buf_rewards[i][batch]
-
-                if last_action_index is None:
-                    prev_player_last_action_index[batch][current_player] = i
-                    current_per_player_rewards[batch] += reward
-                    continue
-
-                # Compute the rewards for the last (state, action).
-                actual_rewards_for_steps[(last_action_index, batch)] = (
-                    current_per_player_rewards[batch][current_player]
-                )
-
-                current_per_player_rewards[batch][current_player] = 0
-
-                # This should be the numpy sum.
-                current_per_player_rewards[batch] += reward
-                prev_player_last_action_index[batch][current_player] = i
-            """
-
-            # Below is the vectorized version of the above.
-
-            # Pick the last action index
-            current_players = players[i]  # [B] int
-
-            # Pick the previous actions corresponding to each player.
-            prev_actions = prev_action_index[b_arr, current_players]
-
-            # We are using -1 to denote None.
-            need_to_finalize = prev_actions >= 0
-            if need_to_finalize.any():
-                batch_index_to_finalize = b_arr[need_to_finalize]
-                player_index_to_finalize = current_players[need_to_finalize]
-
-                result[
-                    prev_actions[batch_index_to_finalize], batch_index_to_finalize
-                ] = accum[batch_index_to_finalize, player_index_to_finalize]
-
-                accum[batch_index_to_finalize, player_index_to_finalize] = 0
-
-            accum += self.buf_rewards[i]
-            prev_action_index[b_arr, current_players] = i
-
-            """
-            # Handle the game ending condition.
-            for batch in range(B):
-                # The game is either ended or it is the last step of the batch,
-                # we have to finalize the rewards.
-                if self.buf_game_ended_mask[i][batch] or i == len(self.buf_states) - 1:
-                    for player in range(4):
-                        last_action_index = prev_player_last_action_index[batch][player]
-
-                        # Rare case where the player has never acted before the
-                        # batch ends.
-                        if last_action_index is None:
-                            continue
-
-                        # When the game ends, then the last action index won't be None.
-                        actual_rewards_for_steps[(last_action_index, batch)] = (
-                            current_per_player_rewards[batch][player]
-                        )
-
-                        current_per_player_rewards[batch][player] = 0
-                        prev_player_last_action_index[batch][player] = None
-            """
-
-            # Below is the vectorized version of the above.
-            game_ended = gamed_ended_mask[i]
-            if i == T - 1:
-                game_ended = np.ones_like(game_ended)
-
-            # Makes (B, 4).
-            end_mask = game_ended[:, None] & (prev_action_index >= 0)
-
-            # When the game ends or the batch ends, we have to finalize all
-            # rewards.
-            if end_mask.any():
-                batch_index, player_index = np.where(end_mask)
-
-                result[prev_action_index[batch_index, player_index], batch_index] = (
-                    accum[batch_index, player_index]
-                )
-
-                accum[batch_index, player_index] = 0
-                prev_action_index[batch_index, player_index] = -1
-
-        return result
-
-    def compute_discounted_rewards(self):
-        B = len(self.buf_players[0])
-
-        # Compute the discounted rewards for each step.
-        actual_rewards_for_steps = self.compute_rewards()
-
-        # Here R_i_j is the actual reward computed through compute_rewards.
-        # s_0_0, a_0_0 -> R_0_0    <-- R_0_0 + r R_0_5 + r^2 R_0_10
-        # s_1_1, a_1_1 -> R_1_1    <-- R_1_1 + r R_1_2 + r^2 R_1_6
-        # s_1_2, a_1_2 -> R_1_2    <-- R_1_2 + r R_1_6
-        # s_2_3, a_2_3 -> R_2_3    <-- R_2_3 + r R_2_7 + r^2 R_2_8
-        # s_3_4, a_3_4 -> R_3_4    <-- R_3_4 + r R_3_9
-        # s_0_5, a_0_5 -> R_0_5    <-- R_0_5 + r R_0_10
-        # s_1_6, a_1_6 -> R_1_6    <-- R_1_6
-        # s_2_7, a_2_7 -> R_2_7    <-- R_2_7 + r R_2_8
-        # s_2_8, a_2_8 -> R_2_8    <-- R_2_8
-        # s_3_9, a_3_9 -> R_3_9    <-- R_3_9
-        # s_0_10, a_0_10 -> R_0_10 <-- R_0_10
-
-        players = np.asarray(self.buf_players)
-        game_ended_mask = np.asarray(self.buf_game_ended_mask, dtype=bool)
-        accum = np.zeros((B, 4), dtype=np.float32)
-        b_arr = np.arange(B)
-
-        for i in reversed(range(len(self.buf_rewards))):
-            # Handle the game ending condition.
-            if game_ended_mask[i].any():
-                # If the game ends, reset rewards.
-                finished_batch = np.where(game_ended_mask[i])
-                accum[finished_batch, :] = 0
-
-            current_players = players[i]
-
-            # For all batch, update the accumulator.
-            accum[b_arr, current_players] = (
-                DISCOUNT_FACTOR * accum[b_arr, current_players]
-                + actual_rewards_for_steps[i]
-            )
-
-            actual_rewards_for_steps[i] = accum[b_arr, current_players]
-
-        return actual_rewards_for_steps
-
-    def compute_gae(
-        self, values: np.ndarray, gae_lambda: float = GAE_LAMBDA
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Generalized Advantage Estimation over the buffer.
-
-        Args:
-            values: (T, B) critic values V(s) recorded during collection, each
-                from the perspective of the player acting at that step.
-            gae_lambda: 0 = one-step TD, 1 = Monte Carlo returns.
-
-        Returns:
-            advantages (T, B) and critic targets (T, B) = advantages + values.
-
-        Works per (game, player) like `compute_discounted_rewards`: "next"
-        means the same player's next decision, and the reward is everything
-        that happened to that player in between (from `compute_rewards`).
-        Walking backwards, for the player acting at step i:
-
-            delta_i = R_i + gamma * V_next - V_i
-            A_i     = delta_i + gamma * lambda * A_next
-
-        After a game ends the future is worth 0. A game still running when the
-        buffer ends has no next state for its players; the engine only encodes
-        the state for the player to move, so each player's own last value
-        stands in for their next one.
+        Each EndTurn advances every player's clock after its immediate reward.
+        Answering an offer or discarding changes the actor without advancing
+        time. A seat can also go several turns without a decision.
         """
-        T, B = values.shape
-        rewards = self.compute_rewards()
         players = np.asarray(self.buf_players)
-        game_ended_mask = np.asarray(self.buf_game_ended_mask, dtype=bool)
+        ended = np.asarray(self.buf_game_ended_mask, dtype=bool)
+        if actions is None:
+            actions = torch.stack(self.buf_actions)
+        end_turn = (actions == END_TURN).cpu().numpy()
+        T, B = players.shape
+        gamma = (DISCOUNT_FACTOR ** np.arange(T + 1)).astype(np.float32)
+        rewards = np.empty((T, B), dtype=np.float32)
+        turns = np.empty((T, B), dtype=np.int32)
 
-        next_value = np.zeros((B, 4), dtype=np.float32)
-        next_advantage = np.zeros((B, 4), dtype=np.float32)
-        # Whether the player has a later decision in the same game.
-        has_next = np.zeros((B, 4), dtype=bool)
-        # Still inside the game that the buffer cut off.
-        unfinished = np.ones((B, 4), dtype=bool)
+        # One pending decision per game and seat. A reward on another
+        # player's turn gets the discount at the time it was earned.
+        previous = np.full((B, 4), -1, dtype=np.int32)
+        accum = np.zeros((B, 4), dtype=np.float32)
+        elapsed = np.zeros((B, 4), dtype=np.int32)
+        batch = np.arange(B)
 
-        advantages = np.zeros((T, B), dtype=np.float32)
-        b_arr = np.arange(B)
+        def finish(b, p):
+            rows = previous[b, p]
+            rewards[rows, b] = accum[b, p]
+            turns[rows, b] = elapsed[b, p]
+            accum[b, p] = 0
+            elapsed[b, p] = 0
+            previous[b, p] = -1
+
+        for i, p in enumerate(players):
+            seen = previous[batch, p] >= 0
+            finish(batch[seen], p[seen])
+            previous[batch, p] = i
+
+            # As before, rewards before a seat's first decision in the
+            # buffer go to that decision. Its clock starts when it acts.
+            accum += self.buf_rewards[i] * gamma[elapsed]
+            elapsed += end_turn[i, :, None] & (previous >= 0)
+
+            if ended[i].any():
+                finish(*np.where(ended[i, :, None] & (previous >= 0)))
+                # Clear rewards even for seats that never acted in this game.
+                accum[ended[i]] = 0
+
+        finish(*np.where(previous >= 0))
+        return _DecisionIntervals(rewards, turns, gamma[turns])
+
+    def compute_rewards(self) -> np.ndarray:
+        """Discounted rewards up to each acting player's next decision."""
+        return self._decision_intervals().rewards
+
+    def compute_discounted_rewards(
+        self, intervals: _DecisionIntervals | None = None
+    ) -> np.ndarray:
+        """Monte Carlo returns through the game end or rollout cutoff."""
+        if intervals is None:
+            intervals = self._decision_intervals()
+        players = np.asarray(self.buf_players)
+        ended = np.asarray(self.buf_game_ended_mask, dtype=bool)
+        T, B = players.shape
+        returns = np.empty_like(intervals.rewards)
+        future = np.zeros((B, 4), dtype=np.float32)
+        batch = np.arange(B)
 
         for i in reversed(range(T)):
-            # Step i ended its game: rows after it belong to the next game.
-            ended = game_ended_mask[i]
-            if ended.any():
-                has_next[ended] = False
-                unfinished[ended] = False
+            future[ended[i]] = 0
+            p = players[i]
+            returns[i] = (
+                intervals.rewards[i] + intervals.discounts[i] * future[batch, p]
+            )
+            future[batch, p] = returns[i]
 
-            # p = player acting at step i; i' = p's next decision in this game.
+        return returns
+
+    def compute_gae(
+        self,
+        values: np.ndarray,
+        gae_lambda: float = GAE_LAMBDA,
+        *,
+        intervals: _DecisionIntervals | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return advantages and critic targets, each shaped (steps, games).
+
+        For d completed turns up to the same player's next decision,
+
+            delta = R + gamma**d * V_next - V
+            A     = delta + (gamma * lambda)**d * A_next
+
+        R discounts each intervening reward by its own elapsed turns. When
+        d is zero both multipliers are one, even for lambda = 0. At a rollout
+        cutoff, bootstrap from the seat's own last value as before, discounted
+        only by the turns that elapsed from its decision to the cutoff.
+        """
+        if intervals is None:
+            intervals = self._decision_intervals()
+        T, B = values.shape
+        players = np.asarray(self.buf_players)
+        ended = np.asarray(self.buf_game_ended_mask, dtype=bool)
+        trace = intervals.discounts * np.power(
+            gae_lambda, intervals.turns, dtype=np.float32
+        )
+        advantages = np.empty_like(intervals.rewards)
+        next_value = np.zeros((B, 4), dtype=np.float32)
+        next_advantage = np.zeros((B, 4), dtype=np.float32)
+        bootstrap = np.ones((B, 4), dtype=bool)
+        batch = np.arange(B)
+
+        for i in reversed(range(T)):
+            # A terminal transition has no continuation for any seat. Only
+            # the unfinished game at the end of each slot can bootstrap.
+            if ended[i].any():
+                next_value[ended[i]] = 0
+                next_advantage[ended[i]] = 0
+                bootstrap[ended[i]] = False
+
             p = players[i]
             v = values[i]
-            # V(s_i'): p's value at i' if there is one; otherwise 0 when the
-            # game ended, or p's own V(s_i) when the buffer cut the game off.
-            bootstrap = np.where(unfinished[b_arr, p], v, 0)
-            v_next = np.where(has_next[b_arr, p], next_value[b_arr, p], bootstrap)
-            # A_i': 0 when p has no later decision.
-            a_next = np.where(has_next[b_arr, p], next_advantage[b_arr, p], 0)
+            v_next = np.where(bootstrap[batch, p], v, next_value[batch, p])
+            delta = intervals.rewards[i] + intervals.discounts[i] * v_next - v
+            advantages[i] = delta + trace[i] * next_advantage[batch, p]
 
-            # delta_i = R_i + gamma * V(s_i') - V(s_i)
-            delta = rewards[i] + DISCOUNT_FACTOR * v_next - v
-            # A_i = delta_i + gamma * lambda * A_i'
-            #     = delta_i + (gamma*lambda) delta_i' + (gamma*lambda)^2 delta_i'' + ...
-            advantages[i] = delta + DISCOUNT_FACTOR * gae_lambda * a_next
-
-            # Step i is p's "next" decision for p's earlier steps.
-            next_value[b_arr, p] = v
-            next_advantage[b_arr, p] = advantages[i]
-            has_next[b_arr, p] = True
+            next_value[batch, p] = v
+            next_advantage[batch, p] = advantages[i]
+            bootstrap[batch, p] = False
 
         return advantages, advantages + values
 
@@ -1321,7 +1444,7 @@ class PPO:
         opponent_actor: nn.Module | None,
         desc: str,
     ) -> dict[str, float]:
-        return play_matches(self.actor, opponent_actor, num_matches, desc)
+        return play_matches(self.match_actor, opponent_actor, num_matches, desc)
 
     def validate(
         self,
@@ -1404,7 +1527,7 @@ class PPO:
 
         if baseline_checkpoint is not None:
             metrics = play_matches(
-                self.actor,
+                self.match_actor,
                 load_actor(baseline_checkpoint, DEVICE),
                 num_matches_checkpoint,
                 desc="validate 2 vs 2 baseline",
@@ -1427,8 +1550,15 @@ class PPO:
         else:
             states, players = self.engine.state()
 
-        # (batch_size, NUM_ACTIONS) bool
-        masks = torch.from_numpy(self.engine.get_action_mask()).bool().to(DEVICE)
+        # (batch_size, NUM_ACTIONS) bool. With direct offers the main phase
+        # lists the legal offers instead of InitiateTrade (see DIRECT_OFFERS).
+        masks = (
+            torch.from_numpy(
+                self.engine.get_action_mask(direct_offers=self.direct_offers)
+            )
+            .bool()
+            .to(DEVICE)
+        )
 
         # Cut the public state before appending private features and buffering
         # it. Otherwise the critic would read the extra board features instead.
@@ -1437,12 +1567,22 @@ class PPO:
         logits = self._actor(state_tensor)
 
         # Set invalid actions to -inf.
-        logits[~masks] = -float("inf")
+        if self.direct_offers:
+            logits, offer_log_probs = fold_offers(logits, masks)
+        else:
+            logits[~masks] = -float("inf")
         dist = Categorical(logits=logits)
 
         # (batch_size,)
         actions = dist.sample()
         log_probs = dist.log_prob(actions)
+        entropy = dist.entropy()
+        offer_entropies = None
+        if self.direct_offers:
+            # Logged as the two decisions the row replaces: the main-phase
+            # choice and the choice among offers.
+            p_trade, offer_entropies = offer_entropy(dist, offer_log_probs)
+            entropy = entropy - p_trade * offer_entropies
 
         if self.critic_privileged:
             privileged = torch.from_numpy(privileged).to(DEVICE)
@@ -1463,5 +1603,7 @@ class PPO:
             rewards,
             game_ended_mask,
             masks,
+            entropy,
             privileged,
+            offer_entropies,
         )

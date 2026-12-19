@@ -214,7 +214,8 @@ pub fn index_to_action(index: usize) -> Action {
 //   [2098, 2102) Offerer: one-hot[4], rotated (index 0 when the current
 //                player is the offerer, as in select partner)
 //   [2102, 2106) Players who accepted: multi-hot[4], rotated
-pub const STATE_VEC_LEN: usize = 2106;
+//   [2106]       Remaining offers this turn / maximum offers per turn
+pub const STATE_VEC_LEN: usize = 2107;
 
 // Cards of each resource in the bank, dev cards in the deck, and the pieces
 // each player starts with.
@@ -527,6 +528,10 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         }
     }
 
+    v.push(
+        state.trade_offers_left as f32
+            / crate::player::MAX_TRADE_OFFERS_PER_TURN as f32,
+    );
     debug_assert_eq!(v.len(), STATE_VEC_LEN);
     v
 }

@@ -3,15 +3,15 @@
 Default actor (`entity-trade-shared` in train/ppo.py). Shapes below are
 per game. The engine rotates players so seat 0 is the player acting now.
 
-    Observation (2106)
-      -> split_state: 54 nodes x 30, 72 roads x 4, 198 global features
+    Observation (2107)
+      -> split_state: 54 nodes x 30, 72 roads x 4, 199 global features
       -> GraphEncoder: append globals to each node, project to 128,
          then pass messages along roads (3 layers, 4 attention heads each)
       -> Node embeddings (54 x 128)
          |-- road_head: both endpoints + road features -> 72 road logits
          |-- node_head: each node -> 54 settlement + 54 city logits
          |-- robber_head: six corners per tile + globals -> 19 robber logits
-         +-- _pool: node mean (128) + node max (128) + globals (198) = 454
+         +-- _pool: node mean (128) + node max (128) + globals (199) = 455
              -> Linear + ReLU -> shared hidden vector (128)
                 |-- General readout -> 107 logits, including trade
                 |   initiation and partner selection
@@ -27,7 +27,8 @@ and pooled hidden layer. Only the final readouts differ.
 
 GraphActor assembles all 628 logits in engine action order. PPO applies
 the legal action mask before sampling. Of the 320 proposal slots, 120
-encode enabled ratios (1:1, 1:2, 2:1), further limited by the hand.
+encode enabled ratios (1:1, 1:2, 2:1). The mask also excludes unaffordable
+terms and failed offers until a trade succeeds or a non-trade action occurs.
 
 GraphCritic has its own GraphEncoder and weights. By default PPO appends
 33 private opponent features to the critic's observation during training.
@@ -45,7 +46,9 @@ from train.dense_conv import DenseTransformerConv
 
 NUM_NODES = 54
 NUM_ROADS = 72
-STATE_LEN = 2106
+STATE_LEN = 2107
+# The last public float is the turn owner's remaining offer allowance.
+PRE_TRADE_ALLOWANCE_STATE_LEN = 2106
 # The state before trades between players were appended (2026-12-15): the
 # trade phase, the offer, the offerer and who accepted. Checkpoints trained on
 # it still load and read only the first 2085 floats; they never trade (see
@@ -74,35 +77,43 @@ NODE_FEATURES = slice(732, 1920)  # 54 * [22]: production, robber, port
 # Per-game values: 12, then everything from 1920 to the end of the state
 # (96, plus 15 card estimates, 2 before-roll features, 15 expected production
 # values for opponents, 37 for the bank, dev deck, pieces and robber, and 21
-# for the trade in progress).
+# for the trade in progress, plus the remaining offer allowance).
 GLOBALS_HEAD = slice(720, 732)
 GLOBALS_TAIL_START = 1920
+
+# What tells a ProposeTrade state from the main-phase state before it (see
+# `state_to_vec` and `train.ppo.DirectOfferActor`): the phase flags and the
+# offer InitiateTrade already used up.
+NORMAL_TURN_PHASE = 1981  # phase one-hot [1976, 1982), slot 5
+PROPOSE_TRADE_PHASE = 2085  # trade phase one-hot [2085, 2088), slot 0
+OFFERS_LEFT = 2106  # remaining offers this turn / MAX_TRADE_OFFERS_PER_TURN
+MAX_TRADE_OFFERS_PER_TURN = 3
 
 ROAD_DIM = 4
 NODE_DIM = 4 + 4 + 22
 
 
 def global_dim(state_len: int = STATE_LEN) -> int:
-    """Global features per game: 198 on the current state, 177 on the
-    2085-float one, 125 on the 2033-float one, 123 on the 2031-float one, 108
-    on the legacy one."""
+    """199 global features per game, including the remaining trade allowance."""
     return GLOBALS_HEAD.stop - GLOBALS_HEAD.start + state_len - GLOBALS_TAIL_START
 
 
 GLOBAL_DIM = global_dim()
-# Public states a run can train on. Only the full state: a shorter prefix
-# would hide the trade offer the actor has to answer.
+# Train on the full state, including the remaining trade allowance.
 TRAINING_STATE_LENS = {global_dim(STATE_LEN): STATE_LEN}
 
 # Action space layout (see `action_to_index` in crates/engine/src/encoding.rs).
 NUM_ACTIONS = 628
+END_TURN = 283
 # The action space before trades between players (2026-12-15): [301, 628)
 # are InitiateTrade, the 320 offers, AcceptTrade, RejectTrade and the 4
 # SelectTradePartner choices. Actors trained on it still load; see
 # `train.ppo.NoTradeActor`.
 PRE_TRADE_NUM_ACTIONS = 301
+INITIATE_TRADE = 301
 TRADE_OFFERS = slice(302, 622)  # BroadcastTradeOffer, in Engine.trade_offers() order
 NUM_TRADE_OFFERS = TRADE_OFFERS.stop - TRADE_OFFERS.start
+ACCEPT_TRADE = 622
 REJECT_TRADE = 623
 SELECT_NO_TRADE_PARTNER = 624
 # The action space before RollDice (300) was added on 2026-12-04. Actors

@@ -85,6 +85,7 @@ fn per_resource(counts: &[u8; 5]) -> Value {
 ///                  dev_bought: {same keys: bought this turn}}],
 ///     "bank": {brick, lumber, ore, grain, wool},
 ///     "dev_cards_left": int,
+///     "trade_offers_left": int,
 ///   }
 pub fn full_state_json(fs: &FullState) -> Value {
     let (phase, phase_data) = match &fs.phase {
@@ -204,5 +205,6 @@ pub fn full_state_json(fs: &FullState) -> Value {
         "players": players,
         "bank": per_resource(&fs.bank),
         "dev_cards_left": fs.dev_cards_left,
+        "trade_offers_left": fs.trade_offers_left,
     })
 }

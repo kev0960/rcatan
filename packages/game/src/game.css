@@ -577,3 +577,88 @@ header h1 { margin: 0; font-size: 22px; }
   .player { padding: 6px 8px; min-width: 0; }
   .player .cards { flex-wrap: wrap; gap: 4px 8px; font-size: 12px; }
 }
+
+/* ---------- incoming trade offer ---------- */
+.trade-offer {
+  background: #fdf8ee;
+  border: 2px solid #e5c98a;
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+  animation: count-pop 300ms ease-out;
+}
+.trade-offer-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+.trade-offer-body { display: flex; align-items: stretch; gap: 10px; }
+.trade-rows { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.trade-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.trade-row.get { background: #e3f4e5; }
+.trade-row.give { background: #fbe4e1; }
+.trade-arrow { font-size: 18px; font-weight: 700; width: 16px; text-align: center; }
+.trade-row.get .trade-arrow { color: #2e9e44; }
+.trade-row.give .trade-arrow { color: #d13b2e; }
+.trade-row-label {
+  width: 56px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #4a5568;
+}
+.trade-cards { display: flex; gap: 6px; }
+.trade-card {
+  position: relative;
+  width: 30px;
+  height: 40px;
+  border-radius: 5px;
+  border: 2px solid #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+.trade-card-n {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: #1f4f8a;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+.trade-nothing { font-size: 12px; color: #6a7280; font-style: italic; }
+.trade-buttons { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+.trade-buttons button {
+  min-width: 72px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.trade-yes { background: #2e9e44; }
+.trade-yes:hover:not(:disabled) { background: #268a3a; }
+.trade-no { background: #d13b2e; }
+.trade-no:hover:not(:disabled) { background: #b53126; }
+.trade-buttons button:disabled { opacity: 0.4; cursor: not-allowed; }
+.trade-offer .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }

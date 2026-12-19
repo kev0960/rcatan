@@ -26,9 +26,11 @@ from train.ppo import (
     CRITIC_PRIVILEGED,
     ACTOR_WEIGHT_DECAY,
     DEFAULT_ACTOR_HEAD,
+    DIRECT_OFFERS,
     DEFAULT_ADVANTAGE,
     DEFAULT_NETWORK,
     DISCOUNT_FACTOR,
+    ENTROPY_COEF,
     GAE_LAMBDA,
     LEARNING_RATE,
     MAX_GRAD_NORM,
@@ -39,6 +41,7 @@ from train.ppo import (
     find_resume_checkpoint,
     vp_reward_scale,
 )
+from train.trade_metrics import ROLLOUT_METRICS
 
 BATCH_SIZE = 64
 SEED = 42
@@ -178,13 +181,36 @@ def parse_args() -> argparse.Namespace:
         + ", capped at --actor-passes; or the resumed run's)",
     )
     parser.add_argument(
+        "--direct-offers",
+        action=argparse.BooleanOptionalAction,
+        help="a trade offer is one decision: the policy picks the offer in "
+        "the main phase instead of playing InitiateTrade and then choosing "
+        "it in a second step that shows nothing new (17%% of all decisions "
+        "on the two-step route). --no-direct-offers trains on the two-step "
+        "route, as every run before 2026-12-18 did (default: on for a new "
+        "run, or the resumed run's)",
+    )
+    parser.add_argument(
+        "--trade-proposal-entropy-coef",
+        type=float,
+        help="entropy bonus coefficient when choosing offer terms. All other "
+        f"decisions keep {ENTROPY_COEF:g} (default: {ENTROPY_COEF:g}, or the resumed run's)",
+    )
+    parser.add_argument(
         "--lr-decay",
         choices=LR_DECAYS,
         help=f"constant: keep the learning rate where it starts ({LEARNING_RATE:g}, "
         "or where a resumed run stopped). linear: lower it linearly from "
-        f"{LEARNING_RATE:g} to --actor-lr-min over --iterations. A resumed run "
+        f"{LEARNING_RATE:g} to --actor-lr-min by --lr-decay-to. A resumed run "
         "continues its own schedule, and stays at --actor-lr-min past its end "
         "(default: constant, or the resumed run's)",
+    )
+    parser.add_argument(
+        "--lr-decay-to",
+        type=int,
+        help="absolute iteration at which linear decay reaches --actor-lr-min. "
+        "Later iterations stay at the minimum (default: the last iteration "
+        "of a new run, or the saved endpoint on resume).",
     )
     parser.add_argument(
         "--actor-lr-min",
@@ -249,7 +275,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gae-lambda",
         type=float,
-        help="GAE lambda: 0 = one-step TD, 1 = Monte Carlo; only used with "
+        help="GAE lambda per completed turn. 0 stops the trace at a turn "
+        "boundary and 1 keeps it through game end. Only used with "
         f"--advantage gae (default: {GAE_LAMBDA:g}, or the resumed run's)",
     )
     args = parser.parse_args()
@@ -261,6 +288,12 @@ def parse_args() -> argparse.Namespace:
         parser.error(f"--critic-hidden-size must be a positive multiple of {NUM_HEADS}")
     if args.actor_weight_decay is not None and args.actor_weight_decay < 0:
         parser.error("--actor-weight-decay must be 0 or positive")
+    if args.trade_proposal_entropy_coef is not None and not (
+        0 <= args.trade_proposal_entropy_coef < float("inf")
+    ):
+        parser.error("--trade-proposal-entropy-coef must be finite and nonnegative")
+    if args.lr_decay_to is not None and args.lr_decay_to < 2:
+        parser.error("--lr-decay-to must be at least 2")
     if args.critic_lr_scale is not None and args.critic_lr_scale <= 0:
         parser.error("--critic-lr-scale must be positive")
     if args.actor_lr_min is not None and args.actor_lr_min <= 0:
@@ -330,6 +363,8 @@ def resolve_network_settings(
             "actor_head": resume.actor_head,
             "global_features": global_dim(resume.state_len),
             "critic_hidden_size": resume.critic_hidden_size,
+            # The offer scores were learned in a different phase.
+            "direct_offers": resume.direct_offers,
         }
         for name, value in saved.items():
             requested = getattr(args, name)
@@ -346,6 +381,8 @@ def resolve_network_settings(
         args.global_features = args.global_features or GLOBAL_DIM
         if args.network == "graph":
             args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
+        if args.direct_offers is None:
+            args.direct_offers = DIRECT_OFFERS
     if args.critic_privileged is None:
         args.critic_privileged = (
             resume.critic_privileged if resume else CRITIC_PRIVILEGED
@@ -380,6 +417,10 @@ def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -
         args.advantage = prev.get("advantage", DEFAULT_ADVANTAGE)
     if args.gae_lambda is None:
         args.gae_lambda = prev.get("gae_lambda", GAE_LAMBDA)
+    if args.trade_proposal_entropy_coef is None:
+        args.trade_proposal_entropy_coef = prev.get(
+            "trade_proposal_entropy_coef", ENTROPY_COEF
+        )
 
     if args.batch_size < 1:
         raise SystemExit("--batch-size must be at least 1")
@@ -408,6 +449,8 @@ def resolve_lr_settings(
     prev = previous or {}
     if args.lr_decay is None:
         args.lr_decay = prev.get("lr_decay", "constant")
+    if args.lr_decay_to is not None and args.lr_decay != "linear":
+        raise SystemExit("--lr-decay-to requires --lr-decay linear")
     if args.actor_lr_min is None:
         # Runs from before --actor-lr-min recorded only where the decay ended.
         legacy_end = prev.get("lr_end") if prev.get("lr_decay") == "linear" else None
@@ -442,9 +485,7 @@ def resolve_lr_settings(
 def lr_schedule(
     args: argparse.Namespace, previous: dict | None, start_iter: int, current_lr: float
 ) -> dict:
-    """The actor's learning-rate schedule as config fields. A resumed linear
-    run keeps its start rate and iteration range (only the end follows
-    --actor-lr-min), so an interrupted run carries on as planned."""
+    """A resumed linear schedule keeps its original range unless overridden."""
     if args.lr_decay == "constant":
         return {"actor_lr_start": max(current_lr, args.actor_lr_min)}
     prev = previous or {}
@@ -460,7 +501,7 @@ def lr_schedule(
                 "actor_lr_start": start,
                 "actor_lr_end": args.actor_lr_min,
                 "lr_decay_from": decay_from,
-                "lr_decay_to": decay_to,
+                "lr_decay_to": args.lr_decay_to or decay_to,
             }
     # A new decay: from here (a fresh run's 1e-4, or where a resumed run
     # stopped) down to --actor-lr-min over this invocation.
@@ -468,7 +509,7 @@ def lr_schedule(
         "actor_lr_start": max(current_lr, args.actor_lr_min),
         "actor_lr_end": args.actor_lr_min,
         "lr_decay_from": start_iter,
-        "lr_decay_to": start_iter + args.iterations,
+        "lr_decay_to": args.lr_decay_to or start_iter + args.iterations,
     }
 
 
@@ -489,6 +530,9 @@ def write_config(checkpoint_dir: Path, config: dict, start_iter: int) -> dict:
     path = checkpoint_dir / RUN_CONFIG
     now = datetime.now().isoformat(timespec="seconds")
     previous = json.loads(path.read_text()) if path.is_file() else None
+    if previous is not None:
+        # Older runs applied gamma and lambda at each of a player's decisions.
+        previous.setdefault("discount_unit", "decision")
     resumes = previous["resumes"] if previous else []
     if start_iter:
         changed = {
@@ -542,6 +586,8 @@ def main():
         critic_privileged=args.critic_privileged,
         state_len=TRAINING_STATE_LENS[args.global_features],
         critic_hidden_size=args.critic_hidden_size,
+        trade_proposal_entropy_coef=args.trade_proposal_entropy_coef,
+        direct_offers=args.direct_offers,
     )
     start_iter = 0
     if resume:
@@ -576,6 +622,7 @@ def main():
         "advantage": args.advantage,
         "gae_lambda": args.gae_lambda,
         "discount_factor": DISCOUNT_FACTOR,
+        "discount_unit": "turn",
         "batch_size": args.batch_size,
         "num_steps": NUM_STEPS,
         "mini_batch_size": args.mini_batch_size,
@@ -597,6 +644,10 @@ def main():
         "critic_privileged": ppo.critic_privileged,
         # Decoupled weight decay on the actor's weight matrices; absent: 0.
         "actor_weight_decay": args.actor_weight_decay,
+        "trade_proposal_entropy_coef": ppo.trade_proposal_entropy_coef,
+        # A trade offer is one decision instead of two (see
+        # `train.ppo.DIRECT_OFFERS`). Absent: the two-step route.
+        "direct_offers": ppo.direct_offers,
         # [start, end] of the VP reward fade-out (0-based iterations), or
         # null: the full +0.1 per VP the whole run.
         "vp_reward_fade": args.vp_reward_fade,
@@ -640,6 +691,7 @@ def main():
             # 2026-12-06: it grows as the policy sharpens unless the weight
             # decay holds it back.
             "actor_weight_norm",
+            *ROLLOUT_METRICS,
         ],
     )
     val_file, val_writer = _open_csv(
@@ -677,9 +729,12 @@ def main():
             + f", compile: {args.compile}, "
             f"advantage: {args.advantage}"
             + (f" (lambda {args.gae_lambda})" if args.advantage == "gae" else "")
+            + f", discount: {DISCOUNT_FACTOR:g} per turn"
             + f", lr: actor {ppo.actor_lr:g} / critic {ppo.critic_lr:g} ({args.lr_decay})"
             + f", games: {args.batch_size} x {NUM_STEPS} steps"
             + f", passes: actor {ppo.actor_passes} / critic {ppo.critic_passes}"
+            + f", proposal entropy coefficient: {ppo.trade_proposal_entropy_coef:g}"
+            + f", direct offers: {ppo.direct_offers}"
             + (
                 f", actor weight decay: {args.actor_weight_decay:g}"
                 if args.actor_weight_decay else ""
@@ -710,6 +765,8 @@ def main():
                 actor=f"{metrics['actor_loss']:.3f}",
                 critic=f"{metrics['critic_loss']:.3f}",
                 entropy=f"{metrics['entropy']:.3f}",
+                norm_entropy=f"{metrics['normalized_entropy']:.2f}",
+                trades_done=f"{metrics['trade_completion_rate']:.1%}",
                 ev=f"{metrics['explained_var']:.2f}",
                 ev_mc=f"{metrics['explained_var_mc']:.2f}",
                 actor_lr=f"{ppo.actor_lr:.2g}",
@@ -742,6 +799,7 @@ def main():
                     f"{metrics['critic_grad_norm_max']:.6f}",
                     f"{ppo.vp_reward_scale:.4f}",
                     f"{metrics['actor_weight_norm']:.4f}",
+                    *(f"{metrics[key]:.6f}" for key in ROLLOUT_METRICS),
                 ]
             )
             train_file.flush()

@@ -71,9 +71,9 @@ def test_wider_critic_sees_private_features_after_public_state():
         critic_privileged=True,
         critic_hidden_size=192,
     )
-    assert ppo.actor.encoder.global_dim == 198
+    assert ppo.actor.encoder.global_dim == 199
     assert ppo.actor.encoder.input.out_features == 128
-    assert ppo.critic.encoder.global_dim == 198 + PRIVILEGED_LEN
+    assert ppo.critic.encoder.global_dim == 199 + PRIVILEGED_LEN
     assert ppo.critic.value_head[0].out_features == 192
     for conv in ppo.critic.encoder.convs:
         assert (conv.heads, conv.out_channels) == (4, 48)
@@ -83,7 +83,7 @@ def test_wider_critic_sees_private_features_after_public_state():
     public = states
     inputs = []
     ppo.critic.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
-    collected, _, _, _, values, *_, privileged = ppo.step()
+    collected, _, _, _, values, *_, privileged, _ = ppo.step()
     np.testing.assert_array_equal(collected.cpu().numpy(), public)
     np.testing.assert_array_equal(privileged.cpu().numpy(), private)
     np.testing.assert_array_equal(inputs[0].cpu().numpy(), np.hstack([public, private]))

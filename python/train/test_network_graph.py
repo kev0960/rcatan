@@ -1,3 +1,4 @@
+import csv
 import json
 import sys
 
@@ -10,9 +11,11 @@ from train.network_graph import (
     CARD_ESTIMATE_STATE_LEN,
     CITIES,
     GLOBAL_DIM,
+    INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
     NUM_ACTIONS,
+    PRE_TRADE_ALLOWANCE_STATE_LEN,
     PRE_TRADE_NUM_ACTIONS,
     PRE_TRADE_STATE_LEN,
     REJECT_TRADE,
@@ -35,12 +38,14 @@ from train.ppo import (
     PPO,
     ResumeCheckpoint,
     TRAINING_STATE,
+    DirectOfferActor,
     NoTradeActor,
     RollFirstActor,
     build_actor,
     find_resume_checkpoint,
     load_actor,
 )
+from train.trade_metrics import ROLLOUT_METRICS
 
 
 @pytest.fixture
@@ -68,7 +73,7 @@ def _real_states(batch_size: int, steps: int = 40) -> torch.Tensor:
 
 def test_state_len_matches_engine():
     assert STATE_LEN == ACTOR_INPUT_SIZE
-    assert GLOBAL_DIM == 198
+    assert GLOBAL_DIM == 199
     assert _real_states(1, steps=0).shape == (1, STATE_LEN)
 
 
@@ -264,9 +269,6 @@ def test_roll_first_actor_always_rolls_before_the_roll(endpoints, tile_nodes):
     assert logits.shape == (len(states), NUM_ACTIONS)
     logits[~masks] = -float("inf")
     assert torch.all(logits.argmax(-1) == ROLL_DICE)
-
-
-INITIATE_TRADE = PRE_TRADE_NUM_ACTIONS
 
 
 def _states_in_trades(batch_size: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
@@ -663,9 +665,13 @@ def test_ppo_smoke_and_checkpoint_round_trip(network, head, tmp_path):
         saved["global_fusion"] = False
         torch.save(saved, path)
     width = 128 if network == "graph" else None
-    saved_arch = ResumeCheckpoint(path, network, 3, head, STATE_LEN, width, True)
+    saved_arch = ResumeCheckpoint(path, network, 3, head, STATE_LEN, width, True, True)
     assert find_resume_checkpoint(tmp_path) == saved_arch
+    # Trained with direct offers, so it loads ready for the two-step route.
     loaded = load_actor(path, device="cpu")
+    assert type(loaded) is DirectOfferActor
+    # The wrapper only rewrites ProposeTrade states; compare the actor itself.
+    loaded = loaded.actor
     assert type(loaded) is type(ppo.actor)
 
     states = _real_states(2).to(next(ppo.actor.parameters()).device)
@@ -703,7 +709,7 @@ def test_graph_sizes_round_trip(tmp_path, monkeypatch):
         return args
 
     defaults = settings()
-    assert (defaults.global_features, defaults.critic_hidden_size) == (198, 128)
+    assert (defaults.global_features, defaults.critic_hidden_size) == (199, 128)
     # Training always uses the full state: a shorter one would hide the
     # trade offer the actor has to answer.
     with pytest.raises(SystemExit):
@@ -716,14 +722,16 @@ def test_graph_sizes_round_trip(tmp_path, monkeypatch):
     )
     actor_path = tmp_path / "actor_iter_3.pt"
     ppo.save_actor(actor_path)
-    actor = load_actor(actor_path)
+    actor = load_actor(actor_path).actor
     assert actor.encoder.state_len == STATE_LEN
     torch.testing.assert_close(actor.state_dict(), ppo.actor.state_dict())
 
     ppo.save_training_state(tmp_path / TRAINING_STATE, iteration=3)
     resume = find_resume_checkpoint(tmp_path)
+    with pytest.raises(SystemExit, match="cannot resume"):
+        settings(resume=resume._replace(state_len=PRE_TRADE_ALLOWANCE_STATE_LEN))
     restored = settings(resume=resume)
-    assert (restored.global_features, restored.critic_hidden_size) == (198, 192)
+    assert (restored.global_features, restored.critic_hidden_size) == (199, 192)
     resumed = PPO(
         batch_size=2,
         state_len=resume.state_len,
@@ -767,7 +775,7 @@ def test_checkpoints_without_a_head_load_as_entity(tmp_path):
     saved = torch.load(actor_path, weights_only=True)
     del saved["actor_head"]
     torch.save(saved, actor_path)
-    loaded = load_actor(actor_path, device="cpu")
+    loaded = load_actor(actor_path, device="cpu").actor
     assert isinstance(loaded, GraphActor) and loaded.robber_head is None
 
 
@@ -805,15 +813,39 @@ def test_cli_resume_continues_the_run(flags, tmp_path, monkeypatch):
     cli.main()
 
     run_dir = cli.CHECKPOINT_ROOT / cli.RUN_TIMESTAMP
+    with (cli.LOG_DIR / f"train-{run_dir.name}.csv").open() as f:
+        row = next(csv.DictReader(f))
+        assert all(float(row[key]) >= 0 for key in ROLLOUT_METRICS)
     config_path = run_dir / cli.RUN_CONFIG
-    assert "global_fusion" not in json.loads(config_path.read_text())
+    config = json.loads(config_path.read_text())
+    assert "global_fusion" not in config
+    # Simulate resuming a run that predates turn-based discounting.
+    assert config.pop("discount_unit") == "turn"
+    config_path.write_text(json.dumps(config))
     monkeypatch.setattr(sys, "argv", ["train", *common, "--resume", str(run_dir)])
     cli.main()
     config = json.loads(config_path.read_text())
     assert config["iterations"] == 2
+    assert config["discount_unit"] == "turn"
+    assert config["resumes"][-1]["changed"]["discount_unit"] == ["decision", "turn"]
     assert config["network"] == (flags[1] if flags else "graph")
     saved = torch.load(run_dir / TRAINING_STATE, weights_only=True)
     assert saved["iteration"] == 2
+
+
+def test_linear_decay_can_end_before_training(monkeypatch):
+    from train import __main__ as cli
+
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--iterations", "1500", "--lr-decay", "linear", "--lr-decay-to", "1000",
+    ])
+    args = cli.parse_args()
+    cli.resolve_lr_settings(args, None, 0)
+    schedule = cli.lr_schedule(args, None, 0, 1e-4)
+    assert cli.scheduled_actor_lr(schedule, 0, 3e-5) == 1e-4
+    assert cli.scheduled_actor_lr(schedule, 998, 3e-5) > 3e-5
+    for i in (999, 1000, 1499):
+        assert cli.scheduled_actor_lr(schedule, i, 3e-5) == pytest.approx(3e-5)
 
 
 def test_cli_resume_keeps_the_runs_training_settings(tmp_path, monkeypatch):
@@ -825,12 +857,15 @@ def test_cli_resume_keeps_the_runs_training_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "NUM_STEPS", 6)
     monkeypatch.setattr(cli, "BASELINE_CHECKPOINT", None)
     settings = {
-        "global_features": 198,
+        "global_features": 199,
         "critic_hidden_size": 192,
         "batch_size": 3,
         "mini_batch_size": 8,
         "micro_batch_size": 4,
         "max_grad_norm": 1.5,
+        "trade_proposal_entropy_coef": 0.002,
+        "lr_decay": "linear",
+        "lr_decay_to": 1000,
         "actor_passes": 2,
         "critic_passes": 1,
         "gae_lambda": 0.9,

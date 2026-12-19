@@ -305,6 +305,89 @@ function BankPanel({ state }: { state: FullState }) {
   );
 }
 
+type ResourceCounts = Partial<Record<string, number>>;
+
+/** A row of resource cards, one per kind, with a count badge. */
+function TradeCards({ counts }: { counts: ResourceCounts }) {
+  const kinds = BANK_RESOURCES.filter((r) => (counts[r] ?? 0) > 0);
+  if (kinds.length === 0) return <span className="trade-nothing">nothing</span>;
+  return (
+    <div className="trade-cards">
+      {kinds.map((r) => (
+        <div key={r} className={`trade-card bank-card-${r}`} title={`${counts[r]} ${r}`}>
+          {RESOURCE_GLYPHS[r]}
+          <span className="trade-card-n">{counts[r]}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Another player's offer to the human: what the human gets on top, what
+ * they give below, and yes / no on the right. */
+function TradeOfferCard({
+  view,
+  state,
+  onPick,
+}: {
+  view: GameView;
+  state: FullState;
+  onPick: (idx: number) => void;
+}) {
+  if (state.phase !== "respond_to_trade" || !state.phase_data) return null;
+  const accept = view.legal_actions.find((a) => a.kind === "accept_trade");
+  const reject = view.legal_actions.find((a) => a.kind === "reject_trade");
+  if (!accept && !reject) return null;
+  const data = state.phase_data as {
+    offerer: number;
+    gives: ResourceCounts;
+    wants: ResourceCounts;
+  };
+  const me = view.human_seat;
+  return (
+    <div className="trade-offer">
+      <div className="trade-offer-title">
+        <span className="dot" style={{ background: PLAYER_COLORS[data.offerer] }} />
+        P{data.offerer} offers you a trade
+      </div>
+      <div className="trade-offer-body">
+        <div className="trade-rows">
+          <div className="trade-row get">
+            <span className="dot" style={{ background: PLAYER_COLORS[me] }} />
+            <span className="trade-arrow" aria-hidden>⬇</span>
+            <span className="trade-row-label">You get</span>
+            <TradeCards counts={data.gives} />
+          </div>
+          <div className="trade-row give">
+            <span className="dot" style={{ background: PLAYER_COLORS[data.offerer] }} />
+            <span className="trade-arrow" aria-hidden>⬆</span>
+            <span className="trade-row-label">You give</span>
+            <TradeCards counts={data.wants} />
+          </div>
+        </div>
+        <div className="trade-buttons">
+          <button
+            className="trade-yes"
+            disabled={!accept}
+            title={accept ? "Accept the trade" : "You don't have the cards for this trade"}
+            onClick={() => accept && onPick(accept.index)}
+          >
+            ✔ Yes
+          </button>
+          <button
+            className="trade-no"
+            disabled={!reject}
+            title="Reject the trade"
+            onClick={() => reject && onPick(reject.index)}
+          >
+            ✖ No
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const ACTION_KIND_LABELS: Record<string, string> = {
   roll_dice: "Roll dice",
   build_road: "Build road",
@@ -337,16 +420,19 @@ function LegalActionsPanel({
   view: GameView;
   onPick: (idx: number) => void;
 }) {
-  if (view.legal_actions.length === 0) return null;
   const byKind = new Map<string, DecodedAction[]>();
   for (const a of view.legal_actions) {
+    // Answered on the trade offer card instead.
+    if (a.kind === "accept_trade" || a.kind === "reject_trade") continue;
     const list = byKind.get(a.kind) ?? [];
     list.push(a);
     byKind.set(a.kind, list);
   }
+  if (byKind.size === 0) return null;
+  const total = Array.from(byKind.values()).reduce((n, l) => n + l.length, 0);
   return (
     <div className="action-list">
-      <h4>Available actions ({view.legal_actions.length})</h4>
+      <h4>Available actions ({total})</h4>
       {Array.from(byKind.entries()).map(([kind, acts]) => {
         const label = ACTION_KIND_LABELS[kind] ?? kind;
         const onBoard = !NON_BOARD_KINDS.has(kind) && isBoardAction(acts[0]);
@@ -667,6 +753,9 @@ export function GamePage({
                 current={actor}
               />
               <BankPanel state={state} />
+              {humanTurn && (
+                <TradeOfferCard view={view} state={state} onPick={act} />
+              )}
               {humanTurn && showBotHints && <TopAiPanel view={view} onHover={setHoveredHint} />}
               {humanTurn && <LegalActionsPanel view={view} onPick={act} />}
               <ActionHistory view={view} historyLen={historyLen} />

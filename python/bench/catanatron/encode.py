@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-STATE_LEN = 2106
+STATE_LEN = 2107
 # Trades between players: [2085, 2106) stays zero, since our seats never
 # trade with each other in a catanatron game.
 TRADE_FEATURES_START = 2085
@@ -103,13 +103,15 @@ class Snapshot:
     # in the deck.
     bank: list[int] = field(default_factory=lambda: [BANK_PER_RESOURCE] * 5)
     dev_cards_left: int = DEV_DECK_SIZE
+    # Catanatron seats cannot initiate player trades.
+    trade_offers_left: int = 0
 
     def with_changes(self, **changes) -> "Snapshot":
         return replace(self, **changes)
 
 
 def encode(s: Snapshot) -> np.ndarray:
-    """(2106,) float32 state vector, as the engine's `state_to_vec`."""
+    """(2107,) float32 state vector, as the engine's `state_to_vec`."""
     v = np.zeros(STATE_LEN, dtype=np.float32)
     cur = s.current
 
@@ -227,4 +229,5 @@ def encode(s: Snapshot) -> np.ndarray:
     v[2066 + s.robber_tile] = 1.0
 
     # [2085, 2106) the trade in progress: never one (see TRADE_FEATURES_START).
+    v[2106] = s.trade_offers_left / 3
     return v

@@ -118,7 +118,8 @@ def test_ppo_checkpoint_round_trip(tmp_path, head):
 
     actor_path = tmp_path / "actor.pt"
     ppo.save_actor(actor_path)
-    loaded = load_actor(actor_path, device="cpu")
+    # Saved by a direct-offer run, so it loads inside DirectOfferActor.
+    loaded = load_actor(actor_path, device="cpu").actor
     assert isinstance(loaded, TransformerActor)
     assert loaded.wired == (head == "transformer-wired")
 

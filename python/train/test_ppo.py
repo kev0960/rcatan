@@ -1,20 +1,33 @@
 import pytest
 import numpy as np
+import torch
 
-from train.ppo import PPO
+from train.ppo import DISCOUNT_FACTOR, END_TURN, PPO, entropy_bonus
 
 
-def _make_ppo(buf_players, buf_rewards, buf_game_ended_mask):
+def test_proposal_entropy_only_weights_offer_selection():
+    # End turn, initiate, first and last proposal, accept, reject, partner.
+    actions = torch.tensor([END_TURN, 301, 302, 621, 622, 623, 625])
+    entropy = torch.linspace(0.1, 0.7, len(actions), requires_grad=True)
+    torch.testing.assert_close(entropy_bonus(entropy, actions, 0.01), 0.01 * entropy.mean())
+    entropy_bonus(entropy, actions, 0.002).backward()
+    expected = torch.tensor([0.01, 0.01, 0.002, 0.002, 0.01, 0.01, 0.01])
+    torch.testing.assert_close(entropy.grad, expected / len(actions))
+
+
+def _make_ppo(buf_players, buf_rewards, buf_game_ended_mask, actions=None):
     # Skip __init__ so we don't construct Engine/networks.
     p = PPO.__new__(PPO)
-    p.buf_states = [None] * len(buf_players)
+    if actions is None:
+        actions = np.zeros_like(buf_players)  # No EndTurn in this buffer.
+    p.buf_actions = list(torch.as_tensor(actions))
     p.buf_players = buf_players
     p.buf_rewards = buf_rewards
     p.buf_game_ended_mask = buf_game_ended_mask
     return p
 
 
-# Reproduce the example in compute_rewards's docstring (single game, B=1):
+# Single game, B=1. All these decisions occur in the same turn.
 #
 #   step  player   rewards at this step: r_p_t = 100*p + t
 #   0     0        (  0, 100, 200, 300)
@@ -24,7 +37,7 @@ def _make_ppo(buf_players, buf_rewards, buf_game_ended_mask):
 #   4     2        (  4, 104, 204, 304)
 #   5     3        (  5, 105, 205, 305)
 #   6     0        (  6, 106, 206, 306)  <-- last step, truncation finalizes
-def test_compute_rewards_matches_docstring_example():
+def test_compute_rewards_within_one_turn():
     players = [[0], [1], [1], [1], [2], [3], [0]]
     rewards = [
         np.array([[100 * p + t for p in range(4)]], dtype=np.float32) for t in range(7)
@@ -36,7 +49,7 @@ def test_compute_rewards_matches_docstring_example():
 
     expected = np.array(
         [
-            [0 + 1 + 2 + 3 + 4 + 5],  # t=0, player 0: turns 0..5
+            [0 + 1 + 2 + 3 + 4 + 5],  # t=0, player 0: steps 0..5
             [100 + 101],  # t=1, player 1: finalized at step 2
             [102],  # t=2, player 1: finalized at step 3
             [103 + 104 + 105 + 106],  # t=3, player 1: finalized at truncation
@@ -57,9 +70,9 @@ def test_compute_rewards_matches_docstring_example():
     discounted_result = ppo.compute_discounted_rewards()
     expected = np.array(
         [
-            [expected[0][0] + expected[6][0] * 0.99],
-            [expected[1][0] + expected[2][0] * 0.99 + expected[3][0] * 0.99**2],
-            [expected[2][0] + expected[3][0] * 0.99],
+            [expected[0][0] + expected[6][0]],
+            [expected[1][0] + expected[2][0] + expected[3][0]],
+            [expected[2][0] + expected[3][0]],
             [expected[3][0]],
             [expected[4][0]],
             [expected[5][0]],
@@ -107,16 +120,16 @@ def test_compute_rewards_complex_case():
     expected = np.array(
         [
             [
-                expected[0][0] + expected[6][0] * 0.99,
-                expected[0][1] + expected[1][1] * 0.99 + expected[5][1] * 0.99**2,
+                expected[0][0] + expected[6][0],
+                expected[0][1] + expected[1][1] + expected[5][1],
             ],
             [
-                expected[1][0] + expected[2][0] * 0.99 + expected[3][0] * 0.99**2,
-                expected[1][1] + expected[5][1] * 0.99,
+                expected[1][0] + expected[2][0] + expected[3][0],
+                expected[1][1] + expected[5][1],
             ],
             [
-                expected[2][0] + expected[3][0] * 0.99,
-                expected[2][1] + expected[6][1] * 0.99,
+                expected[2][0] + expected[3][0],
+                expected[2][1] + expected[6][1],
             ],
             [expected[3][0], expected[3][1]],
             [expected[4][0], expected[4][1]],
@@ -157,7 +170,7 @@ def test_compute_rewards_finalizes_on_game_end():
     discounted_result = ppo.compute_discounted_rewards()
     expected = np.array(
         [
-            [expected[0][0] + expected[2][0] * 0.99],
+            [expected[0][0] + expected[2][0]],
             [expected[1][0]],
             [expected[2][0]],
             [expected[3][0]],
@@ -179,13 +192,15 @@ def test_compute_rewards_handles_batch_independence():
     ]
     ended = [[False, False], [False, False], [False, False]]
 
-    ppo = _make_ppo(players, rewards, ended)
+    # Only game 0 crosses a turn boundary before its second P0 decision.
+    actions = [[END_TURN, 302], [302, 623], [623, 301]]
+    ppo = _make_ppo(players, rewards, ended, actions)
     result = ppo.compute_rewards()
 
-    # Columns are (batch=0, batch=1); both batches behave symmetrically.
+    # P0's reward on step 1 is earned after the turn boundary in game 0.
     expected = np.array(
         [
-            [3.0, 3.0],  # t=0
+            [1.0 + 2 * DISCOUNT_FACTOR, 3.0],  # t=0
             [0.0, 0.0],  # t=1
             [4.0, 4.0],  # t=2
         ],
@@ -199,14 +214,38 @@ def test_compute_rewards_handles_batch_independence():
     expected = np.array(
         [
             [
-                expected[0][0] + expected[2][0] * 0.99,
-                expected[0][1] + expected[2][1] * 0.99,
+                expected[0][0] + expected[2][0] * DISCOUNT_FACTOR,
+                expected[0][1] + expected[2][1],
             ],
             [expected[1][0], expected[1][1]],
             [expected[2][0], expected[2][1]],
         ]
     )
     np.testing.assert_allclose(discounted_result, expected, atol=1e-6)
+
+
+def test_rewards_during_other_turns_and_at_game_end():
+    # P0 answers an offer, earns a reward on P2's turn, then loses to P3
+    # without acting again. Both rewards belong to the answer, at different times.
+    players = [[0], [1], [2], [3], [2]]
+    actions = [[623], [END_TURN], [END_TURN], [72], [301]]
+    rewards = np.zeros((5, 1, 4), dtype=np.float32)
+    rewards[2, 0, 0] = 0.2
+    rewards[3, 0] = [-1, -1, -1, 1]
+    ended = [[False], [False], [False], [True], [False]]
+    ppo = _make_ppo(players, rewards, ended, actions)
+    g = DISCOUNT_FACTOR
+    expected = [g * 0.2 - g**2, -(g**2), -g, 1.0, 0.0]
+    np.testing.assert_allclose(
+        ppo.compute_discounted_rewards()[:, 0], expected, atol=1e-6
+    )
+
+
+def test_rewards_for_a_seat_that_never_acted_do_not_leak_to_next_game():
+    rewards = np.zeros((2, 1, 4), dtype=np.float32)
+    rewards[0, 0] = [1, -1, -1, -1]
+    ppo = _make_ppo([[0], [1]], rewards, [[True], [False]])
+    np.testing.assert_array_equal(ppo.compute_discounted_rewards()[:, 0], [1, 0])
 
 
 def test_vp_reward_scale_fades_linearly_between_start_and_end():

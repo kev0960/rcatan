@@ -26,7 +26,7 @@ pub enum Port {
     ThreeToOne,
 }
 
-pub static MAX_TRADE_OFFERS_PER_TURN: u8 = 3;
+pub const MAX_TRADE_OFFERS_PER_TURN: u8 = 3;
 
 static NODE_TO_PORTS: Lazy<[Option<Port>; 54]> =
     Lazy::new(build_node_to_ports_table);

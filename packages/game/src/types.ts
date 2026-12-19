@@ -78,6 +78,7 @@ export interface FullState {
   // Missing from servers built before the engine exported them.
   bank?: Record<"brick" | "lumber" | "ore" | "grain" | "wool", number>;
   dev_cards_left?: number;
+  trade_offers_left?: number;
 }
 
 export interface DecodedAction {

@@ -45,6 +45,15 @@ impl Engine {
         self.games.iter().map(|g| g.get_actions()).collect()
     }
 
+    /// `get_actions` with each game's offers moved into the main phase; see
+    /// `Game::get_actions_with_direct_offers`.
+    pub fn get_actions_with_direct_offers(&self) -> Vec<Vec<Action>> {
+        self.games
+            .iter()
+            .map(|g| g.get_actions_with_direct_offers())
+            .collect()
+    }
+
     // Returns reward and VPs (only when the corresponding game has ended)
     pub fn run_actions(
         &mut self,

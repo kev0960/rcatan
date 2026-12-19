@@ -18,6 +18,7 @@ use crate::action::Action;
 use crate::action::Building;
 use crate::action::Resource;
 use crate::board::Board;
+use crate::player::MAX_TRADE_OFFERS_PER_TURN;
 use crate::player::Player;
 use crate::table::TILE_TO_NODE;
 use crate::util::id::PlayerId;
@@ -198,6 +199,9 @@ pub struct Game {
     // Number of trades offered in a current player's turn. We cap the maximum
     // number of trades to avoid bots spamming trades in the turn.
     num_trade_offered_in_turn: u8,
+    // Unsuccessful terms since the last non-trade action or completed trade.
+    failed_trade_offers:
+        ArrayVec<TradeOffer, { MAX_TRADE_OFFERS_PER_TURN as usize }>,
 }
 
 impl Game {
@@ -214,6 +218,7 @@ impl Game {
             state: GameState::InitialBoardSetup(0),
             last_dice_roll: None,
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             rng,
         }
     }
@@ -300,6 +305,8 @@ impl Game {
             road_lengths: self.game_detail.road_lengths,
             bank: self.bank,
             dev_cards_left: self.dev_cards.iter().sum(),
+            trade_offers_left: MAX_TRADE_OFFERS_PER_TURN
+                - self.num_trade_offered_in_turn,
             card_estimates: self
                 .other_player_card_estimates
                 .expected_cards(self.current_player_id()),
@@ -329,6 +336,7 @@ impl Game {
             dev_bought: s.dev_cards_bought,
             bank: s.bank,
             dev_cards_left: s.dev_cards_left,
+            trade_offers_left: s.trade_offers_left,
             last_dice_roll: self.last_dice_roll,
             phase: self.phase(),
             winner: self.is_game_ended(),
@@ -488,20 +496,10 @@ impl Game {
                     &self.num_trade_offered_in_turn,
                 )
             }
-            GameState::TradeInitiated => {
-                let current_player = self.current_player_ref();
-
-                TradeOffer::all_possible_offers(&current_player.get_resources())
-                    .into_iter()
-                    .map(|offer| Action::BroadcastTradeOffer(offer))
-                    .collect()
-            }
+            GameState::TradeInitiated => self.legal_trade_offers(),
             GameState::TradeOffered(state) => {
                 let mut actions = vec![Action::RejectTrade];
-                if state.offer.can_accept_offer(
-                    &self.players[usize::from(state.current_player_to_ask)]
-                        .get_resources(),
-                ) {
+                if self.can_accept(&state) {
                     actions.push(Action::AcceptTrade);
                 }
 
@@ -526,9 +524,55 @@ impl Game {
         }
     }
 
+    // The offers the current player may broadcast: those the hand covers,
+    // minus the ones that already failed since the last change of hand.
+    fn legal_trade_offers(&self) -> Vec<Action> {
+        TradeOffer::all_possible_offers(
+            &self.current_player_ref().get_resources(),
+        )
+        .into_iter()
+        .filter(|offer| !self.failed_trade_offers.contains(offer))
+        .map(Action::BroadcastTradeOffer)
+        .collect()
+    }
+
+    /// `get_actions`, with InitiateTrade replaced by the offers it leads to.
+    ///
+    /// Why: InitiateTrade only moves the same player to ProposeTrade. No
+    /// dice are rolled and nobody learns anything in between, so a policy
+    /// that pays one decision to initiate and a second to pick the offer
+    /// looks at the same position twice. In self-play that was 17% of all
+    /// decisions (2026-12-17). Training asks for this list instead and
+    /// sends the offer straight from the main phase (see `run_action`), so
+    /// one decision covers both choices.
+    ///
+    /// The two-step route stays legal, and `get_actions` still lists it:
+    /// the game UI and actors trained on it keep using it.
+    pub fn get_actions_with_direct_offers(&self) -> Vec<Action> {
+        let mut actions = self.get_actions();
+        if let Some(initiate) =
+            actions.iter().position(|a| *a == Action::InitiateTrade)
+        {
+            actions.remove(initiate);
+            actions.extend(self.legal_trade_offers());
+        }
+        actions
+    }
+
     pub fn run_action(&mut self, action: Action) -> Reward {
         #[cfg(debug_assertions)]
         let cards_before = self.total_resource_cards();
+
+        if !matches!(
+            action,
+            Action::InitiateTrade
+                | Action::BroadcastTradeOffer(_)
+                | Action::AcceptTrade
+                | Action::RejectTrade
+                | Action::SelectTradePartner(_)
+        ) {
+            self.failed_trade_offers.clear();
+        }
 
         let mut should_recompute_vp = false;
 
@@ -808,6 +852,17 @@ impl Game {
                 self.num_trade_offered_in_turn += 1;
             }
             Action::BroadcastTradeOffer(offer) => {
+                // An offer sent straight from the main phase (see
+                // `get_actions_with_direct_offers`) initiates the trade as
+                // well, so it uses up one of the turn's offers here.
+                if !matches!(self.state, GameState::TradeInitiated) {
+                    debug_assert!(
+                        self.get_actions().contains(&Action::InitiateTrade),
+                        "a direct offer needs InitiateTrade to be legal"
+                    );
+                    self.num_trade_offered_in_turn += 1;
+                }
+
                 // Only offers the hand can cover are legal, so offering
                 // reveals the offerer holds at least `gives`.
                 let offerer = self.current_player_id();
@@ -823,52 +878,14 @@ impl Game {
                 });
 
                 self.current_player = next_player;
+                self.skip_forced_trade_steps();
             }
             Action::AcceptTrade | Action::RejectTrade => {
-                let GameState::TradeOffered(state) = &mut self.state else {
-                    panic!(
-                        "{action:?} can only be used when the game state is set as TradeOffered"
-                    )
-                };
-
-                if action == Action::AcceptTrade {
-                    // Accepting is only legal when the hand covers `wants`,
-                    // so it reveals that much. Rejecting is always legal and
-                    // reveals nothing.
-                    state
-                        .accepted_players
-                        .set(usize::from(state.current_player_to_ask), true);
-                    self.other_player_card_estimates.observe_holds_at_least(
-                        state.current_player_to_ask,
-                        &state.offer.wants(),
-                    );
-                }
-
-                let next_player = (self.current_player + 1) % 4;
-                self.current_player = next_player;
-                if PlayerId::from(next_player) == state.player_offered_trade {
-                    // Everyone answered: back to the offerer to pick.
-                    self.state = GameState::TradeResponseReceived(*state);
-                } else {
-                    state.current_player_to_ask = PlayerId::from(next_player);
-                }
+                self.answer_trade(action == Action::AcceptTrade);
+                self.skip_forced_trade_steps();
             }
             Action::SelectTradePartner(partner_id) => {
-                let GameState::TradeResponseReceived(state) = &self.state
-                else {
-                    panic!(
-                        "SelectTradePartner can only be used when the game state is set as TradeResponseReceived"
-                    )
-                };
-
-                if let Some(partner_id) = partner_id {
-                    let offer = state.offer;
-                    let offerer = state.player_offered_trade;
-                    let partner = PlayerId::from(partner_id.to(offerer));
-                    self.trade(&offer, offerer, partner);
-                }
-
-                self.resume_turn();
+                self.select_trade_partner(partner_id);
             }
         }
 
@@ -930,12 +947,95 @@ impl Game {
         player_set
     }
 
+    // Whether the player being asked holds what the offer wants.
+    fn can_accept(&self, state: &TradeOfferState) -> bool {
+        state.offer.can_accept_offer(
+            &self.players[usize::from(state.current_player_to_ask)]
+                .get_resources(),
+        )
+    }
+
+    // The player being asked answers the offer; after the last answer the
+    // offerer gets to pick a partner.
+    fn answer_trade(&mut self, accept: bool) {
+        let GameState::TradeOffered(state) = &mut self.state else {
+            panic!(
+                "AcceptTrade and RejectTrade can only be used when the game state is set as TradeOffered"
+            )
+        };
+
+        if accept {
+            // Accepting is only legal when the hand covers `wants`, so it
+            // reveals that much. Rejecting reveals nothing.
+            state
+                .accepted_players
+                .set(usize::from(state.current_player_to_ask), true);
+            self.other_player_card_estimates.observe_holds_at_least(
+                state.current_player_to_ask,
+                &state.offer.wants(),
+            );
+        }
+
+        let next_player = (self.current_player + 1) % 4;
+        self.current_player = next_player;
+        if PlayerId::from(next_player) == state.player_offered_trade {
+            // Everyone answered: back to the offerer to pick.
+            self.state = GameState::TradeResponseReceived(*state);
+        } else {
+            state.current_player_to_ask = PlayerId::from(next_player);
+        }
+    }
+
+    fn select_trade_partner(&mut self, partner_id: Option<RelativePlayerId>) {
+        let GameState::TradeResponseReceived(state) = &self.state else {
+            panic!(
+                "SelectTradePartner can only be used when the game state is set as TradeResponseReceived"
+            )
+        };
+
+        if let Some(partner_id) = partner_id {
+            let offer = state.offer;
+            let offerer = state.player_offered_trade;
+            let partner = PlayerId::from(partner_id.to(offerer));
+            self.trade(&offer, offerer, partner);
+            self.failed_trade_offers.clear();
+        } else {
+            // Includes automatic resolution when nobody accepts.
+            self.failed_trade_offers.push(state.offer);
+        }
+
+        self.resume_turn();
+    }
+
+    // Play the trade steps that leave no choice, so no player (and no
+    // training step) spends a decision on them: a player whose hand can't
+    // cover what the offer wants can only reject, and an offer nobody
+    // accepted can only go to no one. Both are public: everyone sees who
+    // couldn't accept.
+    fn skip_forced_trade_steps(&mut self) {
+        loop {
+            match self.state {
+                GameState::TradeOffered(state) if !self.can_accept(&state) => {
+                    self.answer_trade(false);
+                }
+                GameState::TradeResponseReceived(state)
+                    if state.accepted_players.not_any() =>
+                {
+                    self.select_trade_partner(None);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
     // Begin `self.current_player`'s turn. If they hold a dev card they can
     // play, stop in BeforeRoll so they can play it before the dice; else
     // roll right away, so turns without a choice cost no extra step.
     fn start_turn(&mut self) {
         self.last_dice_roll = None;
         self.num_trade_offered_in_turn = 0;
+        self.failed_trade_offers.clear();
 
         let player = self.current_player_ref();
         if player
@@ -1203,6 +1303,7 @@ mod tests {
             // Mid-turn, after the roll.
             last_dice_roll: Some(8),
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             rng,
         }
     }
@@ -1452,10 +1553,7 @@ mod tests {
         game.run_action(Action::BroadcastTradeOffer(offer));
         assert!(game.get_actions().contains(&Action::AcceptTrade));
         game.run_action(Action::AcceptTrade);
-        for _ in 2..4 {
-            assert!(!game.get_actions().contains(&Action::AcceptTrade));
-            game.run_action(Action::RejectTrade);
-        }
+        // Players 2 and 3 hold no ore, so they reject without being asked.
 
         // Every player answered: player 0 picks a partner.
         assert_eq!(game.current_player_id(), p(0));
@@ -1506,6 +1604,12 @@ mod tests {
         assert_eq!(game.players[0].get_resources(), [2, 0, 0, 0, 0]);
         assert_eq!(game.players[1].get_resources(), [0, 0, 1, 0, 0]);
         assert!(matches!(game.state, GameState::ContinueAction));
+        game.run_action(Action::InitiateTrade);
+        assert!(
+            !game
+                .get_actions()
+                .contains(&Action::BroadcastTradeOffer(offer))
+        );
     }
 
     #[test]
@@ -1587,25 +1691,253 @@ mod tests {
     }
 
     #[test]
+    fn players_who_cannot_accept_are_skipped() {
+        // Player 0 offers a brick for an ore: players 1 and 3 hold one,
+        // player 2 doesn't.
+        let mut game = game_with_empty_board();
+        game.gain_from_bank(p(0), Resource::Brick, 1);
+        game.gain_from_bank(p(1), Resource::Ore, 1);
+        game.gain_from_bank(p(3), Resource::Ore, 1);
+        game.run_action(Action::InitiateTrade);
+        game.run_action(Action::BroadcastTradeOffer(TradeOffer::new(
+            [1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+        )));
+
+        assert_eq!(game.current_player_id(), p(1));
+        game.run_action(Action::RejectTrade);
+        // Player 2 is passed over.
+        assert_eq!(game.current_player_id(), p(3));
+        game.run_action(Action::AcceptTrade);
+
+        assert_eq!(game.current_player_id(), p(0));
+        assert_eq!(
+            game.phase(),
+            Phase::SelectTradePartner {
+                offer: TradeOffer::new([1, 0, 0, 0, 0], [0, 0, 1, 0, 0]),
+                accepted: [false, false, false, true],
+            }
+        );
+    }
+
+    #[test]
+    fn offer_nobody_accepts_goes_back_to_the_offerer() {
+        // Player 1 could accept but rejects; nobody else can. The offerer
+        // isn't asked to pick from an empty list.
+        let mut game = game_with_empty_board();
+        game.gain_from_bank(p(0), Resource::Brick, 1);
+        game.gain_from_bank(p(1), Resource::Ore, 1);
+        game.run_action(Action::InitiateTrade);
+        let offer = Action::BroadcastTradeOffer(TradeOffer::new(
+            [1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+        ));
+        game.run_action(offer);
+        assert_eq!(game.state().trade_offers_left, 2);
+        game.run_action(Action::RejectTrade);
+
+        assert_eq!(game.current_player_id(), p(0));
+        assert!(matches!(game.state, GameState::ContinueAction));
+        assert_eq!(game.players[0].get_resources(), [1, 0, 0, 0, 0]);
+        assert_eq!(game.players[1].get_resources(), [0, 0, 1, 0, 0]);
+        game.run_action(Action::InitiateTrade);
+        assert!(!game.get_actions().contains(&offer));
+    }
+
+    #[test]
+    fn failed_offer_can_be_retried_after_a_completed_trade_or_another_action() {
+        for trade_with_player in [false, true] {
+            let mut game = game_with_empty_board();
+            game.gain_from_bank(p(0), Resource::Brick, 5);
+            game.gain_from_bank(p(1), Resource::Ore, 1);
+            let failed = Action::BroadcastTradeOffer(TradeOffer::new(
+                [1, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+            ));
+            game.run_action(Action::InitiateTrade);
+            game.run_action(failed);
+            if trade_with_player {
+                game.run_action(Action::InitiateTrade);
+                game.run_action(Action::BroadcastTradeOffer(TradeOffer::new(
+                    [1, 0, 0, 0, 0],
+                    [0, 0, 1, 0, 0],
+                )));
+                game.run_action(Action::AcceptTrade);
+                game.run_action(Action::SelectTradePartner(Some(
+                    RelativePlayerId::from(p(0), p(1)),
+                )));
+            } else {
+                game.run_action(Action::MaritimeTrade(
+                    (Resource::Brick, 4),
+                    Resource::Ore,
+                ));
+            }
+            assert_eq!(
+                game.state().trade_offers_left,
+                if trade_with_player { 1 } else { 2 }
+            );
+            game.run_action(Action::InitiateTrade);
+            assert!(game.get_actions().contains(&failed));
+        }
+    }
+
+    #[test]
+    fn direct_offers_replace_initiate_trade_with_its_offers() {
+        let new_game = || {
+            let mut game = game_with_empty_board();
+            game.gain_from_bank(p(0), Resource::Brick, 2);
+            game
+        };
+        let game = new_game();
+
+        let two_step = game.get_actions();
+        let direct = game.get_actions_with_direct_offers();
+        assert!(two_step.contains(&Action::InitiateTrade));
+        assert!(!direct.contains(&Action::InitiateTrade));
+
+        // Everything else is unchanged, and the offers are exactly the ones
+        // InitiateTrade would lead to.
+        let mut after_initiate = new_game();
+        after_initiate.run_action(Action::InitiateTrade);
+        let offers = after_initiate.get_actions();
+        assert!(!offers.is_empty());
+        let expected: Vec<Action> = two_step
+            .iter()
+            .filter(|a| **a != Action::InitiateTrade)
+            .chain(offers.iter())
+            .copied()
+            .collect();
+        assert_eq!(direct, expected);
+
+        // Outside the main phase the two lists are the same.
+        assert_eq!(
+            after_initiate.get_actions_with_direct_offers(),
+            after_initiate.get_actions()
+        );
+    }
+
+    #[test]
+    fn direct_offer_plays_like_initiate_then_offer() {
+        let offer = Action::BroadcastTradeOffer(TradeOffer::new(
+            [1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+        ));
+        let play = |direct: bool| {
+            let mut game = game_with_empty_board();
+            game.gain_from_bank(p(0), Resource::Brick, 2);
+            game.gain_from_bank(p(1), Resource::Ore, 1);
+            if !direct {
+                game.run_action(Action::InitiateTrade);
+            }
+            game.run_action(offer);
+            game
+        };
+        let (direct, two_step) = (play(true), play(false));
+
+        // Player 1 is asked either way, with one offer used up.
+        assert_eq!(direct.current_player_id(), p(1));
+        assert_eq!(direct.phase(), two_step.phase());
+        assert_eq!(direct.get_actions(), two_step.get_actions());
+        assert_eq!(
+            direct.state().trade_offers_left,
+            MAX_TRADE_OFFERS_PER_TURN - 1
+        );
+        assert_eq!(
+            direct.state().trade_offers_left,
+            two_step.state().trade_offers_left
+        );
+    }
+
+    #[test]
+    fn direct_offers_respect_the_cap_and_failed_offers() {
+        let mut game = game_with_empty_board();
+        game.gain_from_bank(p(0), Resource::Brick, 1);
+        let is_offer = |a: &Action| matches!(a, Action::BroadcastTradeOffer(_));
+        let mut rejected = Vec::new();
+        for left in (0..MAX_TRADE_OFFERS_PER_TURN).rev() {
+            let actions = game.get_actions_with_direct_offers();
+            let offers: Vec<Action> =
+                actions.iter().copied().filter(is_offer).collect();
+            assert!(!offers.is_empty());
+            assert!(rejected.iter().all(|offer| !offers.contains(offer)));
+            // Nobody holds any cards, so every offer ends right away.
+            rejected.push(offers[0]);
+            game.run_action(offers[0]);
+            assert_eq!(game.state().trade_offers_left, left);
+            assert!(matches!(game.state, GameState::ContinueAction));
+        }
+        assert!(!game.get_actions_with_direct_offers().iter().any(is_offer));
+    }
+
+    #[test]
+    fn random_play_with_direct_offers_never_needs_initiate_trade() {
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        let mut offers = 0;
+        for seed in 0..8 {
+            let mut game = Game::new(seed);
+            for _ in 0..3000 {
+                if game.is_game_ended().is_some() {
+                    break;
+                }
+                let actions = game.get_actions_with_direct_offers();
+                assert!(!actions.contains(&Action::InitiateTrade));
+                assert!(!matches!(game.state, GameState::TradeInitiated));
+                let action = actions[rng.random_range(0..actions.len())];
+                offers +=
+                    matches!(action, Action::BroadcastTradeOffer(_)) as u32;
+                game.run_action(action);
+            }
+        }
+        assert!(offers > 0);
+    }
+
+    #[test]
+    fn trade_steps_always_leave_a_choice() {
+        // Random play: whenever a trade step is up, it has a real choice.
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
+        for seed in 0..8 {
+            let mut game = Game::new(seed);
+            for _ in 0..3000 {
+                if game.is_game_ended().is_some() {
+                    break;
+                }
+                let actions = game.get_actions();
+                if matches!(
+                    game.state,
+                    GameState::TradeOffered(_)
+                        | GameState::TradeResponseReceived(_)
+                ) {
+                    assert!(actions.len() >= 2, "{:?}", game.state);
+                }
+                let action = actions[rng.random_range(0..actions.len())];
+                game.run_action(action);
+            }
+        }
+    }
+
+    #[test]
     fn trade_offers_are_capped_per_turn() {
         let mut game = game_with_empty_board();
         game.gain_from_bank(p(0), Resource::Brick, 1);
-        let offer = TradeOffer::new([1, 0, 0, 0, 0], [0, 1, 0, 0, 0]);
-
-        for _ in 0..crate::player::MAX_TRADE_OFFERS_PER_TURN {
+        let mut rejected = Vec::new();
+        for left in (0..MAX_TRADE_OFFERS_PER_TURN).rev() {
             assert!(game.get_actions().contains(&Action::InitiateTrade));
             game.run_action(Action::InitiateTrade);
-            game.run_action(Action::BroadcastTradeOffer(offer));
-            for _ in 1..4 {
-                game.run_action(Action::RejectTrade);
-            }
-            game.run_action(Action::SelectTradePartner(None));
+            assert_eq!(game.state().trade_offers_left, left);
+            let actions = game.get_actions();
+            assert!(rejected.iter().all(|offer| !actions.contains(offer)));
+            // Nobody holds any cards, so every offer ends right away.
+            rejected.push(actions[0]);
+            game.run_action(actions[0]);
+            assert_eq!(game.current_player_id(), p(0));
+            assert!(matches!(game.state, GameState::ContinueAction));
         }
         assert!(!game.get_actions().contains(&Action::InitiateTrade));
 
         // The next turn starts with a fresh allowance.
         game.start_turn();
-        assert_eq!(game.num_trade_offered_in_turn, 0);
+        assert_eq!(game.state().trade_offers_left, MAX_TRADE_OFFERS_PER_TURN);
+        assert!(game.failed_trade_offers.is_empty());
     }
 
     #[test]
@@ -1984,6 +2316,7 @@ mod tests {
         // Tile 0 nodes: [0, 3, 4, 7, 8, 12].
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2011,6 +2344,7 @@ mod tests {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(8, TileType::Mountains)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2058,6 +2392,7 @@ mod tests {
         // Tile 1: Forest.                      Nodes: [1, 4, 5, 8, 9, 13]
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2226,6 +2561,7 @@ mod tests {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2253,6 +2589,7 @@ mod tests {
         let rng = ChaCha8Rng::seed_from_u64(0);
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
@@ -2641,6 +2978,7 @@ mod tests {
         // Tile 0 desert (robber start), tile 1 forest with player 2 settlement.
         let mut game = Game {
             num_trade_offered_in_turn: 0,
+            failed_trade_offers: ArrayVec::new(),
             board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
             players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),

@@ -100,6 +100,7 @@ def snapshot_from_engine(fs: dict) -> Snapshot:
         and fs["phase"] != "game_ended",
         bank=[fs["bank"][name] for name in RESOURCE_INDEX],
         dev_cards_left=fs["dev_cards_left"],
+        trade_offers_left=fs["trade_offers_left"],
     )
 
 
