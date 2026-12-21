@@ -279,6 +279,25 @@ class TradeHead(nn.Module):
         return torch.cat([proposals, responses], dim=-1)
 
 
+class TradeBranch(nn.Module):
+    """All player-trade actions, in engine order. A separate projection lets
+    new global features influence trading even when the encoder and the
+    original pooled head are frozen."""
+
+    def __init__(self, state_len: int, offers: torch.Tensor):
+        super().__init__()
+        self.project = nn.Linear(pooled_dim(state_len), HIDDEN_SIZE)
+        self.readout = nn.Linear(HIDDEN_SIZE, 1 + NUM_ACTIONS - SELECT_NO_TRADE_PARTNER)
+        self.evaluator = TradeHead(offers)
+
+    def forward(self, pooled: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        hidden = torch.relu(self.project(pooled))
+        choices = self.readout(hidden)
+        return torch.cat(
+            [choices[:, :1], self.evaluator(hidden, state), choices[:, 1:]], dim=-1
+        )
+
+
 class GraphActor(nn.Module):
     """Policy over the 628 actions. Each action is scored by the part of the
     board it acts on: a road by its two end nodes, a settlement or city by its
@@ -295,7 +314,8 @@ class GraphActor(nn.Module):
     With `trade_offers`, the trade evaluator shares the pooled hidden
     layer and scores proposals and responses. Initiation and partner
     selection use the general readout. The earlier "entity-trade" actor
-    has a separate proposal-only head.
+    has a separate proposal-only head. With `split_trade`, the entire
+    trading policy has its own hidden layer and readouts.
     """
 
     def __init__(
@@ -307,6 +327,7 @@ class GraphActor(nn.Module):
         num_actions: int = NUM_ACTIONS,
         trade_offers: torch.Tensor | None = None,
         proposal_only: bool = False,
+        split_trade: bool = False,
     ):
         super().__init__()
         self.encoder = GraphEncoder(road_endpoints, num_layers, state_len)
@@ -345,18 +366,26 @@ class GraphActor(nn.Module):
             num_pooled -= NUM_TILES
 
         self.trade_head = None
+        self.trade_branch = None
+        self.board_frozen = False
+        if split_trade and (trade_offers is None or proposal_only):
+            raise ValueError("split trading requires the full trade evaluator")
         if trade_offers is not None:
             if num_actions != NUM_ACTIONS:
                 raise ValueError("the trade head requires the full action space")
             if not proposal_only and state_len < OFFER_WANTS.stop:
                 raise ValueError("the shared trade head requires offer features")
-            self.trade_head = TradeHead(
-                trade_offers,
-                proposal_only_dim=pooled_dim(state_len) if proposal_only else None,
-            )
-            num_pooled -= NUM_TRADE_OFFERS
-            if not proposal_only:
-                num_pooled -= 2  # AcceptTrade and RejectTrade
+            if split_trade:
+                self.trade_branch = TradeBranch(state_len, trade_offers)
+                num_pooled -= NUM_ACTIONS - PRE_TRADE_NUM_ACTIONS
+            else:
+                self.trade_head = TradeHead(
+                    trade_offers,
+                    proposal_only_dim=pooled_dim(state_len) if proposal_only else None,
+                )
+                num_pooled -= NUM_TRADE_OFFERS
+                if not proposal_only:
+                    num_pooled -= 2  # AcceptTrade and RejectTrade
 
         self.pooled_head = nn.Sequential(
             nn.Linear(pooled_dim(state_len), HIDDEN_SIZE),
@@ -403,7 +432,15 @@ class GraphActor(nn.Module):
                 dim=-1,
             )
 
-        if self.trade_head is not None:
+        if self.trade_branch is not None:
+            # Make the freeze explicit in the forward graph. torch.compile
+            # can reuse a backward graph without board gradients if only
+            # the parameters' requires_grad flags change at unfreezing.
+            trade_input = pooled.detach() if self.board_frozen else pooled
+            other_logits = torch.cat(
+                [other_logits, self.trade_branch(trade_input, state)], dim=-1
+            )
+        elif self.trade_head is not None:
             # Insert proposals and, for the shared evaluator, the two
             # responses immediately after InitiateTrade.
             start = TRADE_OFFERS.start - OTHER_ACTIONS_START

@@ -102,6 +102,9 @@ uv run python -m train --actor-head entity-trade-shared --critic-hidden-size 192
   Separate outputs score proposals and accept/reject decisions. The general
   head still handles initiation and partner selection. The engine masks the
   320 proposal slots to affordable 1:1, 1:2 and 2:1 offers.
+- `entity-trade-split` gives trading its own 128-wide projection of the board
+  summary and public features. It handles initiation, proposals, responses
+  and partner selection. Staged trading selects this head automatically.
 - `entity-trade` keeps the earlier proposal-only scorer. It reads the board
   summary directly and leaves responses to the general head. Resuming one of
   these runs keeps this architecture.
@@ -202,6 +205,19 @@ iterations to train. Without it, a resume finishes what the run had planned
 uv run python -m train --resume 20261101-125508 --iterations 100
 ```
 
+Every 500th iteration also keeps the full training state as
+`train_iter_N.pt` (about 9 MB), since `train_latest.pt` only holds the newest
+one. Give a snapshot to `--resume` to go back to that iteration:
+
+```sh
+uv run python -m train --resume 20261218-161303/train_iter_2000.pt --iterations 500
+```
+
+Training continues in the same run, so the run's later checkpoints and
+snapshots are overwritten as it reaches them. To branch off without touching
+the run, start a new one with `--init-from` and the snapshot instead; that
+keeps the weights but starts the optimizers and iteration count fresh.
+
 The run keeps its checkpoint directory, so the 50%/75% self-play checks
 still find its earlier checkpoints, and iteration numbers carry on from where
 it stopped. Logs go to new files ending in `-from<iter>`. Every validation
@@ -213,7 +229,86 @@ learn from noisy advantages. The network comes from the checkpoint, and
 `--network` must match it if given. `--advantage` and `--gae-lambda` can
 change between invocations.
 
-The actor's learning rate is 1e-4 by default and stays there. The critic's
+Start a new run from another model's weights with `--init-from`, giving a
+run name under `checkpoints/`, a run directory or a checkpoint file:
+
+```sh
+uv run python -m train --init-from 20261213-092119 --actor-lr 3e-5
+```
+
+A trading game takes over three times the decisions of a game without
+trades, so a trading run started from scratch gets about a third of the
+board-play practice per iteration. Starting from a model that never trades
+keeps its board play and leaves only trading to learn.
+
+- Everything the model has is copied. Global features it never read get zero
+  weights, so the new actor and critic start out computing what it did.
+- A model from before trading has no `InitiateTrade` logit. It starts 2 below
+  `EndTurn`'s, so the actor trades about 1/7 as often as it would end its
+  turn. The trade head and partner selection start fresh.
+- A run uses its `train_latest.pt`, which holds the critic. An actor file
+  leaves the critic fresh, and the first iterations learn from noisy
+  advantages.
+- `--actor-layers` defaults to the model's. Optimizers and the iteration
+  count start fresh, and `config.json` records the checkpoint as `init_from`.
+
+`--actor-lr` sets the learning rate a new run starts at. The copied weights
+finished their own run at 3e-5; starting them at 1e-4 can undo what they
+learned.
+
+### Staged trading
+
+To teach a pretrained board policy to trade, start a new run with
+
+```sh
+uv run python -m train --init-from 20261213-092119 --staged-trading
+```
+
+The default schedule lasts 1,500 iterations. The trading rate decays
+linearly within each stage, reaching 3e-5 at the end of the run. The board
+rate stays at 3e-5 once the board unfreezes.
+
+| Stage | Iterations in the log | Board LR | Trading LR |
+| --- | ---: | ---: | ---: |
+| 1. Learn trading | 1–500 | Frozen | 1e-4 → 6e-5 |
+| 2. Joint | 501–1,500 | 3e-5 | 6e-5 → 3e-5 |
+
+During stage 1, the graph encoder and all 301 original action scores stay
+fixed. The trading branch starts with a copy of the board projection and
+can learn to read new trade features immediately. The critic trains in
+every stage at the trading rate times `--critic-lr-scale`. Adam keeps its
+state across stages. `--actor-weight-decay` uses each active group's own
+rate and skips frozen weights. Staged runs default to win/loss rewards only
+(`--vp-reward-fade 0:0`). Use `--vp-reward-fade off` for full VP shaping.
+
+Each stage flag takes a length. Optionally append the trading rate for
+`--learn-trading`, or the board and trading rates in that order for
+`--joint`. A single rate stays constant. `START:END` decays linearly
+from the first to the last iteration of that stage. For example,
+
+```sh
+uv run python -m train --init-from 20261213-092119 \
+  --learn-trading 300 1e-4:5e-5 \
+  --joint 800 3e-5 5e-5:3e-5
+```
+
+Either stage flag enables staged training. Omitted stages keep their defaults.
+Set a stage length to zero to skip it. For example, `--learn-trading 0`
+starts joint training immediately. Use `--joint 0` to train
+only trading and the critic. The single-rate flags `--actor-lr`,
+`--actor-lr-min`, `--lr-decay` and `--lr-decay-to` are incompatible with stages.
+
+`--iterations` runs just that many additional iterations, leaving the stage
+boundaries intact. `--resume RUN` picks up at the next iteration and runs
+the remaining stages by default. Stage overrides on resume use absolute
+lengths from the start of the run. Extra iterations after the plan keep
+the last active stage's final rates. The checkpoint and `config.json`
+record `trade_stages`. The numeric training log records `trade_stage` (1 or 2),
+`actor_lr` (board), `trade_lr` and `critic_lr`.
+
+### Single learning rate
+
+Without staging, the actor's learning rate is 1e-4 by default and stays there. The critic's
 is always `--critic-lr-scale` times the actor's (default 1, the same rate), and
 follows the same schedule. With `--lr-decay linear` it falls linearly over
 `--iterations` to `--actor-lr-min` (default 3e-5), so late updates make

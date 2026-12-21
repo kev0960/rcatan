@@ -62,6 +62,8 @@ export interface TrainingRunSummary {
   name: string;
   timestamp: string;
   tag: string | null;
+  /** When this log's invocation started (YYYYMMDD-HHMMSS): the resume time for a resumed run. The list is ordered by it. */
+  started: string;
   has_train: boolean;
   /** checkpoints/<run>/config.json parsed; null for runs without one. */
   config: RunConfig | null;

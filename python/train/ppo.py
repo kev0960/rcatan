@@ -21,7 +21,9 @@ from train.network_graph import (
     NORMAL_TURN_PHASE,
     NUM_ACTIONS,
     NUM_LAYERS,
+    NUM_TILES,
     OFFERS_LEFT,
+    OTHER_ACTIONS_START,
     PRE_TRADE_ALLOWANCE_STATE_LEN,
     PRE_TRADE_NUM_ACTIONS,
     PRE_TRADE_STATE_LEN,
@@ -293,6 +295,8 @@ DEFAULT_NETWORK = "graph"
 # How the graph actor turns the encoder's output into the 628 logits:
 # - "entity-trade-shared": proposals and responses share a trade evaluator
 #   fed by the pooled hidden layer.
+# - "entity-trade-split": a separate projection and readouts for all trades
+#   so the rest of the actor can be frozen.
 # - "entity-trade": entity-robber with a separate proposal-only scorer.
 # - "entity-robber" (GraphActor with tile_nodes): per-road, per-node and
 #   per-tile (robber) heads, plus a pooled head for the rest. Added 2026-11-06.
@@ -304,6 +308,7 @@ DEFAULT_NETWORK = "graph"
 #   action token starts from the board tokens it acts on. Added 2026-11-07.
 ACTOR_HEADS = (
     "entity-trade-shared",
+    "entity-trade-split",
     "entity-trade",
     "entity-robber",
     "entity",
@@ -346,7 +351,7 @@ def build_actor(
                 f"unknown actor head: {actor_head!r} (expected {ACTOR_HEADS})"
             )
         road_endpoints = torch.from_numpy(Engine.road_endpoints())
-        uses_trade_head = actor_head in ("entity-trade-shared", "entity-trade")
+        uses_trade_head = actor_head.startswith("entity-trade")
         tile_nodes = (
             torch.from_numpy(Engine.tile_nodes())
             if uses_trade_head or actor_head in ("entity-robber", "transformer-wired")
@@ -366,6 +371,7 @@ def build_actor(
                 torch.from_numpy(Engine.trade_offers()) if uses_trade_head else None
             ),
             proposal_only=actor_head == "entity-trade",
+            split_trade=actor_head == "entity-trade-split",
         )
     if network == "ff":
         return FeedForwardNN(input_size=state_len, output_size=num_actions)
@@ -647,6 +653,97 @@ def play_matches(
     }
 
 
+# `PPO.init_from` starts the InitiateTrade logit this far below EndTurn's
+# when the donor never traded. The donor's logits have no fixed level (a
+# softmax only reads their differences), so a constant would mean nothing;
+# EndTurn is the action "trade" most often competes with. At -2 the new
+# actor trades about 1/7 as often as the donor ended its turn there, and
+# hardly ever where the donor preferred to build: it plays almost as the
+# donor did, and still tries enough trades to learn from.
+INIT_TRADE_LOGIT_OFFSET = -2.0
+
+# Layers whose last inputs are the global features (see `split_state`), in
+# the actor and the critic. A donor trained on fewer globals has narrower
+# ones.
+_GLOBAL_INPUT_WEIGHTS = (
+    "encoder.input.weight",
+    "robber_head.0.weight",
+    "pooled_head.0.weight",
+    "trade_branch.project.weight",
+    "value_head.0.weight",
+)
+# The pooled readout: one row per action outside the entity and trade heads.
+_POOLED_READOUT = ("pooled_head.2.weight", "pooled_head.2.bias")
+
+
+def _split_trade_weights(donor: dict) -> dict:
+    """Move an entity-trade-shared actor's trading outputs to their own
+    branch. Duplicating the shared projection preserves all 628 logits."""
+    weights = {
+        name.replace("trade_head.", "trade_branch.evaluator."): value
+        for name, value in donor.items()
+    }
+    start = INITIATE_TRADE - OTHER_ACTIONS_START - NUM_TILES
+    for key in ("weight", "bias"):
+        weights[f"trade_branch.project.{key}"] = donor[f"pooled_head.0.{key}"]
+        readout = donor[f"pooled_head.2.{key}"]
+        weights[f"pooled_head.2.{key}"] = readout[:start]
+        weights[f"trade_branch.readout.{key}"] = readout[start:]
+    return weights
+
+
+def _adopt_weights(
+    network: nn.Module, donor: dict, path: str | Path, private_inputs: int = 0
+) -> list[str]:
+    """Copy `donor` (a state dict) into `network`, which may read more
+    global features and score more actions than the donor did. Returns the
+    parameters the donor doesn't have, which keep their fresh values.
+
+    - New global features sit after the donor's public ones and before the
+      last `private_inputs` (the critic's privileged features, always at
+      the end). Their weights start at zero, so each layer computes exactly
+      what it did in the donor until training gives them a use.
+    - New pooled actions come after the donor's (see PRE_TRADE_NUM_ACTIONS),
+      so its readout rows are copied in place and the new rows stay fresh.
+
+    Raises ValueError for any other difference in shape."""
+    weights = network.state_dict()
+    unknown = sorted(donor.keys() - weights.keys())
+    if unknown:
+        raise ValueError(f"{path} has weights this network lacks: {unknown}")
+    fresh = []
+    for name, own in weights.items():
+        if name not in donor:
+            fresh.append(name)
+            continue
+        given = donor[name].to(own)
+        if given.shape == own.shape:
+            weights[name] = given
+        elif (
+            name in _GLOBAL_INPUT_WEIGHTS
+            and given.shape[0] == own.shape[0]
+            and private_inputs <= given.shape[1] < own.shape[1]
+        ):
+            public = given.shape[1] - private_inputs
+            added = given.new_zeros(own.shape[0], own.shape[1] - given.shape[1])
+            weights[name] = torch.cat(
+                [given[:, :public], added, given[:, public:]], dim=1
+            )
+        elif (
+            name in _POOLED_READOUT
+            and given.shape[1:] == own.shape[1:]
+            and given.shape[0] < own.shape[0]
+        ):
+            weights[name] = torch.cat([given, own[given.shape[0] :]])
+        else:
+            raise ValueError(
+                f"{path}: {name} is {tuple(given.shape)}, but this run needs "
+                f"{tuple(own.shape)}"
+            )
+    network.load_state_dict(weights)
+    return fresh
+
+
 class ResumeCheckpoint(NamedTuple):
     path: Path
     network: str
@@ -657,13 +754,16 @@ class ResumeCheckpoint(NamedTuple):
     critic_privileged: bool
     # Whether a trade offer is one decision (see DIRECT_OFFERS).
     direct_offers: bool
+    config: dict | None = None
 
 
-def find_resume_checkpoint(run_dir: str | Path) -> ResumeCheckpoint:
-    """Read the architecture from the full training state or, for older
-    runs, the newest `actor_iter_N.pt` (actor only)."""
-    run_dir = Path(run_dir)
-    path = run_dir / TRAINING_STATE
+def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
+    """Read the architecture of the checkpoint a resume starts from. For a
+    run directory that is its full training state or, for older runs, the
+    newest `actor_iter_N.pt` (actor only). A file is used as given: one of
+    the run's `train_iter_N.pt` snapshots, to go back to iteration N."""
+    run_dir = Path(run)
+    path = run_dir if run_dir.is_file() else run_dir / TRAINING_STATE
     if not path.is_file():
         actors = sorted(
             run_dir.glob("actor_iter_*.pt"), key=lambda p: _checkpoint_iter(p)
@@ -690,6 +790,7 @@ def find_resume_checkpoint(run_dir: str | Path) -> ResumeCheckpoint:
             "critic_privileged", config.get("critic_privileged", False)
         ),
         direct_offers=checkpoint.get("direct_offers", False),
+        config=checkpoint.get("config"),
     )
 
 
@@ -812,11 +913,19 @@ class PPO:
             self._actor, self._critic = self.actor, self.critic
         self.engine = Engine(batch_size=batch_size, seed=SEED)
 
-        self.actor_optimizer = torch.optim.Adam(
-            self.actor.parameters(), lr=LEARNING_RATE
-        )
-        # The actor's weight matrices, which `actor_weight_decay` shrinks.
-        self._decayed_params = [p for p in self.actor.parameters() if p.ndim >= 2]
+        # Keep the groups and Adam state across stage changes. The first
+        # group is board play, the optional second one is all trading.
+        if self.actor_head == "entity-trade-split":
+            trade = list(self.actor.trade_branch.parameters())
+            trade_set = set(trade)
+            board = [p for p in self.actor.parameters() if p not in trade_set]
+            groups = [{"params": board}, {"params": trade}]
+        else:
+            groups = [{"params": list(self.actor.parameters())}]
+        self.actor_optimizer = torch.optim.Adam(groups, lr=LEARNING_RATE)
+        self._decayed_params = [
+            [p for p in group["params"] if p.ndim >= 2] for group in groups
+        ]
         self.critic_lr_scale = critic_lr_scale
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(), lr=LEARNING_RATE * critic_lr_scale
@@ -873,20 +982,36 @@ class PPO:
 
     @property
     def actor_lr(self) -> float:
-        """The actor's current learning rate."""
+        """The board rate, or the whole actor's rate for a single group."""
         return self.actor_optimizer.param_groups[0]["lr"]
+
+    @property
+    def trade_lr(self) -> float:
+        return self.actor_optimizer.param_groups[-1]["lr"]
 
     @property
     def critic_lr(self) -> float:
         return self.critic_optimizer.param_groups[0]["lr"]
 
-    def set_actor_lr(self, lr: float) -> None:
-        """Set the actor's learning rate to `lr` and the critic's to
-        `lr * critic_lr_scale`."""
-        for group in self.actor_optimizer.param_groups:
-            group["lr"] = lr
+    def _set_board_frozen(self, frozen: bool) -> None:
+        if self.actor.board_frozen != frozen:
+            self.actor.board_frozen = frozen
+            for param in self.actor_optimizer.param_groups[0]["params"]:
+                param.requires_grad_(not frozen)
+                param.grad = None
+
+    def set_actor_lr(self, lr: float, *, trade_lr: float | None = None) -> None:
+        """A zero board rate freezes that group, including its Adam moments.
+        The critic follows the trading rate throughout staged training."""
+        groups = self.actor_optimizer.param_groups
+        if trade_lr is not None and len(groups) != 2:
+            raise ValueError("separate trading rates require entity-trade-split")
+        groups[0]["lr"] = lr
+        if len(groups) == 2:
+            self._set_board_frozen(lr == 0)
+            groups[1]["lr"] = lr if trade_lr is None else trade_lr
         for group in self.critic_optimizer.param_groups:
-            group["lr"] = lr * self.critic_lr_scale
+            group["lr"] = self.trade_lr * self.critic_lr_scale
 
     def save_training_state(self, path: str | Path, iteration: int) -> None:
         """Persist everything needed to resume training after `iteration`
@@ -963,25 +1088,131 @@ class PPO:
                 f"has {ACTOR_OUTPUT_SIZE}; start a new run"
             )
 
-        if (
-            "critic" in checkpoint
-            and checkpoint.get("critic_privileged", False) != self.critic_privileged
-        ):
-            # The critic's input changed size: keep the actor and its
-            # optimizer, and start the critic fresh.
-            self.actor.load_state_dict(checkpoint["actor"])
-            self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
-            return checkpoint["iteration"], False
-
         if "critic" in checkpoint:
             self.actor.load_state_dict(checkpoint["actor"])
-            self.critic.load_state_dict(checkpoint["critic"])
             self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
+            if self.actor_head == "entity-trade-split":
+                # requires_grad isn't part of a state dict.
+                self._set_board_frozen(self.actor_lr == 0)
+            if checkpoint.get("critic_privileged", False) != self.critic_privileged:
+                # The critic's input changed size. Start it fresh.
+                return checkpoint["iteration"], False
+            self.critic.load_state_dict(checkpoint["critic"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
             return checkpoint["iteration"], True
 
         self.actor.load_state_dict(checkpoint.get("state_dict", checkpoint))
         return _checkpoint_iter(path), False
+
+    def init_from(self, path: str | Path) -> bool:
+        """Start a new run from the weights of another model, which may
+        predate trading: `path` is a training state or an actor checkpoint.
+        Returns whether the critic was copied too.
+
+        Why: a trading game takes over three times the decisions of a game
+        without trades, most of them about trades, so a trading run started
+        from scratch gets about a third of the board-play practice per
+        iteration. The trading runs of 2026-12-17 and 12-18 ended about 150
+        Elo below the best actors that never trade. Starting from one of
+        those keeps its board play and leaves only trading to learn.
+
+        What is copied and what starts fresh:
+        - Everything the donor has is copied. Global features it never read
+          get zero weights (see `_adopt_weights`), so on states it knew the
+          new networks compute what the donor did.
+        - A donor that never traded has no InitiateTrade logit: it starts
+          INIT_TRADE_LOGIT_OFFSET below EndTurn's. The trade head and the
+          partner-selection logits start at their fresh values.
+        - The critic is copied from a training state when it is the same
+          kind (privileged or not, same width). Otherwise it starts fresh,
+          and its first advantages are noise.
+        - Both optimizers start fresh and the run starts at iteration 0.
+
+        Unlike `load_checkpoint`, this never continues the donor's run."""
+        if self.network != "graph":
+            raise ValueError("init_from only applies to graph networks")
+        path = Path(path)
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        donor_actor = checkpoint.get("actor", checkpoint.get("state_dict"))
+        if checkpoint.get("network", "ff") != "graph" or donor_actor is None:
+            raise ValueError(f"{path} is not a graph checkpoint")
+        _reject_global_fusion(checkpoint, path)
+        donor_layers = checkpoint.get("num_layers", NUM_LAYERS)
+        if donor_layers != self.actor_layers:
+            raise ValueError(
+                f"{path} has a {donor_layers}-layer actor, but this run uses "
+                f"{self.actor_layers}; pass --actor-layers {donor_layers}"
+            )
+        donor_len = checkpoint.get("state_len", ACTOR_INPUT_SIZE)
+        if donor_len not in LOADABLE_STATE_LENS or donor_len > self.state_len:
+            raise ValueError(
+                f"{path} was trained on a {donor_len}-float state, which this "
+                f"run's {self.state_len} floats don't start with"
+            )
+        donor_actions = checkpoint.get("num_actions", LEGACY_NUM_ACTIONS)
+        if donor_actions not in (ACTOR_OUTPUT_SIZE, PRE_TRADE_NUM_ACTIONS):
+            raise ValueError(
+                f"{path} outputs {donor_actions} actions; only actors with "
+                f"{PRE_TRADE_NUM_ACTIONS} or {ACTOR_OUTPUT_SIZE} can start a run"
+            )
+        trades = donor_actions == ACTOR_OUTPUT_SIZE
+        if trades and checkpoint.get("direct_offers", False) != self.direct_offers:
+            # The offer scores were learned in a different phase.
+            raise ValueError(
+                f"{path} was trained with direct_offers="
+                f"{checkpoint.get('direct_offers', False)}, but this run uses "
+                f"direct_offers={self.direct_offers}"
+            )
+
+        split = self.actor_head == "entity-trade-split"
+        if split and trades and checkpoint.get("actor_head") == "entity-trade-shared":
+            donor_actor = _split_trade_weights(donor_actor)
+        fresh = _adopt_weights(self.actor, donor_actor, path)
+        # Only a head the donor lacks may start fresh: anything else missing
+        # means a different architecture.
+        allowed = "trade_branch." if split and not trades else "trade_head."
+        missing = [name for name in fresh if not name.startswith(allowed)]
+        if missing:
+            raise ValueError(f"{path} lacks actor weights: {missing}")
+        if not trades:
+            # Pooled rows follow the action order without the robber moves:
+            # [180, 185) discards, then [204, 302).
+            def row(action: int) -> int:
+                return action - OTHER_ACTIONS_START - NUM_TILES
+
+            board = self.actor.pooled_head[-1]
+            if split:
+                # Start from the same features as EndTurn. The new projection
+                # can learn the extra global inputs while board play is frozen.
+                branch = self.actor.trade_branch
+                branch.project.load_state_dict(self.actor.pooled_head[0].state_dict())
+                readout, gate = branch.readout, 0
+            else:
+                readout, gate = board, row(INITIATE_TRADE)
+            with torch.no_grad():
+                readout.weight[gate] = board.weight[row(END_TURN)]
+                readout.bias[gate] = board.bias[row(END_TURN)] + INIT_TRADE_LOGIT_OFFSET
+
+        config = checkpoint.get("config") or {}
+        donor_privileged = checkpoint.get(
+            "critic_privileged", config.get("critic_privileged", False)
+        )
+        if (
+            "critic" not in checkpoint
+            or donor_privileged != self.critic_privileged
+            or checkpoint.get("critic_hidden_size", HIDDEN_SIZE)
+            != self.critic_hidden_size
+        ):
+            return False
+        fresh = _adopt_weights(
+            self.critic,
+            checkpoint["critic"],
+            path,
+            private_inputs=PRIVILEGED_LEN if self.critic_privileged else 0,
+        )
+        if fresh:
+            raise ValueError(f"{path} lacks critic weights: {fresh}")
+        return True
 
     # Collection never backpropagates, so skip building autograd graphs.
     @torch.no_grad()
@@ -1285,10 +1516,10 @@ class PPO:
 
     @torch.no_grad()
     def _decay_actor_weights(self) -> None:
-        """Scale the actor's weight matrices by (1 - lr * decay)."""
-        torch._foreach_mul_(
-            self._decayed_params, 1 - self.actor_lr * self.actor_weight_decay
-        )
+        """Shrink each active group's matrices at its own learning rate."""
+        for group, matrices in zip(self.actor_optimizer.param_groups, self._decayed_params):
+            if group["lr"]:
+                torch._foreach_mul_(matrices, 1 - group["lr"] * self.actor_weight_decay)
 
     @torch.no_grad()
     def actor_weight_norm(self) -> float:

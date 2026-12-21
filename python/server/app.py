@@ -24,6 +24,7 @@ import os
 import random
 import re
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -119,8 +120,32 @@ def parse_run_config(timestamp: str) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
+_RESUME_TAG_RE = re.compile(r"^from(\d+)$")
+
+
+def run_started(timestamp: str, tag: str | None, config: dict[str, Any] | None) -> str:
+    """When the log's invocation started, as `%Y%m%d-%H%M%S`. A resumed run
+    logs to `<run>-from<iter>` (see `train.__main__`), and its config records
+    when each resume began; any other log started at its own timestamp. Two
+    resumes from the same iteration share a log, which the later one
+    overwrote."""
+    resumed = _RESUME_TAG_RE.match(tag or "")
+    if not resumed or not config:
+        return timestamp
+    resumes = config.get("resumes")
+    for resume in reversed(resumes if isinstance(resumes, list) else []):
+        if not isinstance(resume, dict) or resume.get("from_iter") != int(resumed[1]):
+            continue
+        try:
+            return datetime.fromisoformat(resume["at"]).strftime("%Y%m%d-%H%M%S")
+        except (KeyError, TypeError, ValueError):
+            break
+    return timestamp
+
+
 def list_training_runs(root: Path | None = None) -> list[dict[str, Any]]:
-    """Training runs discovered from `validation-<run>.csv` files, newest first."""
+    """Training runs discovered from `validation-<run>.csv` files, most
+    recently started first: a resumed run sorts by when it was resumed."""
     root = root if root is not None else LOG_ROOT
     if not root.is_dir():
         return []
@@ -130,18 +155,20 @@ def list_training_runs(root: Path | None = None) -> list[dict[str, Any]]:
         if not m or not p.is_file():
             continue
         name = p.name[len("validation-") : -len(".csv")]
+        config = parse_run_config(m.group(1))
         runs.append(
             {
                 "name": name,
                 "timestamp": m.group(1),
                 "tag": m.group(2),
+                "started": run_started(m.group(1), m.group(2), config),
                 "has_train": (root / f"train-{name}.csv").is_file(),
                 # Parsed, so the run list can show the settings as badges.
-                "config": parse_run_config(m.group(1)),
+                "config": config,
                 "modified": p.stat().st_mtime,
             }
         )
-    runs.sort(key=lambda r: r["name"], reverse=True)
+    runs.sort(key=lambda r: (r["started"], r["name"]), reverse=True)
     return runs
 
 
