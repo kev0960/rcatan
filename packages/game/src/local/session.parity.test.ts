@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Game, initSync } from "@rcatan/engine-wasm";
 import { describe, expect, it } from "vitest";
 import type { GameView } from "../types";
+import { INITIATE_TRADE, NUM_ACTIONS } from "./actions";
 import { LocalSession, type EngineLike, type Policy } from "./session";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -30,10 +31,12 @@ function parityLogits(state: Float32Array): Float32Array {
   let cards = 0;
   for (let i = 720; i < 725; i++) cards += Math.round(state[i] * 10);
   pieces = Math.round(pieces);
-  const out = new Float32Array(301);
-  for (let i = 0; i < 301; i++) {
+  const out = new Float32Array(NUM_ACTIONS);
+  for (let i = 0; i < NUM_ACTIONS; i++) {
     out[i] = (i * 7919 + pieces * 104729 + cards * 1299709) % 1000;
   }
+  // Start a trade only now and then (see parity_dump.py).
+  if ((pieces + cards) % 16) out[INITIATE_TRADE] = -1;
   return out;
 }
 

@@ -5,6 +5,8 @@ import { RESOURCE_GLYPHS } from "./fx/flights";
 import { DiceOverlay, Toast } from "./fx/Overlay";
 import { usePlayback, type Speed } from "./fx/playback";
 import { isMuted, setMuted } from "./fx/sound";
+import { ownTradeOffer, type TradeAnswer } from "./trade";
+import { tradeOptions, type TradeDraft } from "./tradeDraft";
 import type {
   DecodedAction,
   DevCardKind,
@@ -31,7 +33,7 @@ export interface GamePageProps {
   /** The bot's top picks for the human, in a panel and outlined on the
    * board. */
   showBotHints?: boolean;
-  /** Engine phase names and node ids on the board. */
+  /** Show the engine phase and its details above the board. */
   showDebug?: boolean;
 }
 
@@ -49,6 +51,11 @@ const NON_BOARD_KINDS = new Set([
   "play_monopoly",
   "year_of_plenty_select",
   "monopoly_select",
+  "initiate_trade",
+  "broadcast_trade_offer",
+  "accept_trade",
+  "reject_trade",
+  "select_trade_partner",
 ]);
 
 // Kinds with at most one legal instance — render as a single inline button
@@ -62,6 +69,9 @@ const SINGLE_BUTTON_KINDS = new Set([
   "play_road_building",
   "play_year_of_plenty",
   "play_monopoly",
+  "initiate_trade",
+  "accept_trade",
+  "reject_trade",
 ]);
 
 function isBoardAction(a: DecodedAction): boolean {
@@ -297,6 +307,256 @@ function BankPanel({ state }: { state: FullState }) {
   );
 }
 
+type ResourceCounts = Partial<Record<string, number>>;
+
+/** A row of resource cards, one per kind, with a count badge. */
+function TradeCards({ counts }: { counts: ResourceCounts }) {
+  const kinds = BANK_RESOURCES.filter((r) => (counts[r] ?? 0) > 0);
+  if (kinds.length === 0) return <span className="trade-nothing">nothing</span>;
+  return (
+    <div className="trade-cards">
+      {kinds.map((r) => (
+        <div key={r} className={`trade-card bank-card-${r}`} title={`${counts[r]} ${r}`}>
+          {RESOURCE_GLYPHS[r]}
+          <span className="trade-card-n">{counts[r]}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const EMPTY_TRADE: TradeDraft = { gives: [], wants: [] };
+
+function TradeComposer({
+  offers,
+  seat,
+  busy,
+  onPick,
+}: {
+  offers: DecodedAction[];
+  seat: number;
+  busy: boolean;
+  onPick: (idx: number) => void;
+}) {
+  const [draft, setDraft] = useState(EMPTY_TRADE);
+  const composer = useRef<HTMLElement>(null);
+  // The button that opened the picker disappears when the phase changes.
+  useEffect(() => {
+    composer.current?.focus({ preventScroll: true });
+    composer.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+
+  const { allowsPair, canAdd, match } = tradeOptions(offers, draft);
+  const { gives, wants } = draft;
+  return (
+    <section
+      ref={composer}
+      tabIndex={-1}
+      className="trade-offer trade-composer"
+      aria-label="Offer a trade"
+    >
+      <div className="trade-offer-title">
+        <span className="dot" style={{ background: PLAYER_COLORS[seat] }} />
+        Offer a trade
+        <button
+          className="trade-clear"
+          disabled={busy || (!gives.length && !wants.length)}
+          onClick={() => setDraft(EMPTY_TRADE)}
+        >
+          Clear
+        </button>
+      </div>
+      {(["gives", "wants"] as const).map((side) => {
+        const giving = side === "gives";
+        const label = giving ? "You give" : "You get";
+        const cards = draft[side];
+        return (
+          <div key={side} role="group" aria-label={label} className="trade-picker">
+            <div className={`trade-row ${giving ? "give" : "get"}`}>
+              <span className="trade-arrow" aria-hidden>{giving ? "⬆" : "⬇"}</span>
+              <strong>{label}</strong>
+              <div className="trade-picks" aria-live="polite">
+                {!cards.length && (allowsPair(side) ? "Pick 1 or 2 cards" : "Pick 1 card")}
+                {cards.map((r, i) => (
+                  <button
+                    key={i}
+                    disabled={busy}
+                    aria-label={`Remove ${r} from ${label}`}
+                    onClick={() => setDraft({ ...draft, [side]: cards.filter((_, j) => j !== i) })}
+                  >
+                    {RESOURCE_GLYPHS[r]} {r} <span aria-hidden>×</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="trade-choices">
+              {BANK_RESOURCES.map((r) => (
+                <button
+                  key={r}
+                  disabled={busy || !canAdd(side, r)}
+                  onClick={() => setDraft({ ...draft, [side]: [...cards, r] })}
+                >
+                  <span className={`bank-card-${r}`} aria-hidden>{RESOURCE_GLYPHS[r]}</span>
+                  {r}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+      <button
+        className="trade-send"
+        aria-live="polite"
+        disabled={busy || !match}
+        onClick={() => match && onPick(match.index)}
+      >
+        {match?.label ?? (gives.length && wants.length ? "Add or change a card" : "Send offer")}
+      </button>
+    </section>
+  );
+}
+
+/** Another player's offer to the human: what the human gets on top, what
+ * they give below, and yes / no on the right. */
+function TradeOfferCard({
+  view,
+  state,
+  onPick,
+}: {
+  view: GameView;
+  state: FullState;
+  onPick: (idx: number) => void;
+}) {
+  if (state.phase !== "respond_to_trade" || !state.phase_data) return null;
+  const accept = view.legal_actions.find((a) => a.kind === "accept_trade");
+  const reject = view.legal_actions.find((a) => a.kind === "reject_trade");
+  if (!accept && !reject) return null;
+  const data = state.phase_data as {
+    offerer: number;
+    gives: ResourceCounts;
+    wants: ResourceCounts;
+  };
+  const me = view.human_seat;
+  return (
+    <div className="trade-offer">
+      <div className="trade-offer-title">
+        <span className="dot" style={{ background: PLAYER_COLORS[data.offerer] }} />
+        P{data.offerer} offers you a trade
+      </div>
+      <div className="trade-offer-body">
+        <div className="trade-rows">
+          <div className="trade-row get">
+            <span className="dot" style={{ background: PLAYER_COLORS[me] }} />
+            <span className="trade-arrow" aria-hidden>⬇</span>
+            <span className="trade-row-label">You get</span>
+            <TradeCards counts={data.gives} />
+          </div>
+          <div className="trade-row give">
+            <span className="dot" style={{ background: PLAYER_COLORS[data.offerer] }} />
+            <span className="trade-arrow" aria-hidden>⬆</span>
+            <span className="trade-row-label">You give</span>
+            <TradeCards counts={data.wants} />
+          </div>
+        </div>
+        <div className="trade-buttons">
+          <button
+            className="trade-yes"
+            disabled={!accept}
+            title={accept ? "Accept the trade" : "You don't have the cards for this trade"}
+            onClick={() => accept && onPick(accept.index)}
+          >
+            ✔ Yes
+          </button>
+          <button
+            className="trade-no"
+            disabled={!reject}
+            title="Reject the trade"
+            onClick={() => reject && onPick(reject.index)}
+          >
+            ✖ No
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const TRADE_ANSWERS: Record<TradeAnswer, { mark: string; text: string }> = {
+  accepted: { mark: "✔", text: "Accepted" },
+  rejected: { mark: "✖", text: "Rejected" },
+};
+
+/** The human's own offer: what they give and get, then how each opponent
+ * answered, with a button on every player who accepted to trade with them.
+ * Stays up after an offer nobody accepted, until the human's next action. */
+function OwnTradeOfferCard({
+  view,
+  onPick,
+}: {
+  view: GameView;
+  onPick: (idx: number) => void;
+}) {
+  const offer = ownTradeOffer(view);
+  if (!offer) return null;
+  const me = view.human_seat;
+  const { decline } = offer;
+  const anyAccepted = offer.responses.some((r) => r.answer === "accepted");
+  return (
+    <div className="trade-offer">
+      <div className="trade-offer-title">
+        <span className="dot" style={{ background: PLAYER_COLORS[me] }} />
+        {decline
+          ? "Your offer: pick who to trade with"
+          : anyAccepted
+            ? "Your offer"
+            : "Your offer: nobody accepted"}
+      </div>
+      <div className="trade-rows">
+        <div className="trade-row give">
+          <span className="trade-arrow" aria-hidden>⬆</span>
+          <span className="trade-row-label">You give</span>
+          <TradeCards counts={offer.gives} />
+        </div>
+        <div className="trade-row get">
+          <span className="trade-arrow" aria-hidden>⬇</span>
+          <span className="trade-row-label">You get</span>
+          <TradeCards counts={offer.wants} />
+        </div>
+      </div>
+      <ul className="trade-responses">
+        {offer.responses.map(({ seat, answer, select }) => (
+          <li key={seat} className={`trade-response ${answer}`}>
+            <span className="dot" style={{ background: PLAYER_COLORS[seat] }} />
+            <span className="trade-response-who">P{seat}</span>
+            <span className="trade-response-answer">
+              <span aria-hidden>{TRADE_ANSWERS[answer].mark}</span>{" "}
+              {TRADE_ANSWERS[answer].text}
+            </span>
+            {select && (
+              <button
+                className="trade-yes"
+                title={`Trade with P${seat}`}
+                onClick={() => onPick(select.index)}
+              >
+                Trade
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {decline && (
+        <button
+          className="trade-cancel"
+          title="Trade with nobody"
+          onClick={() => onPick(decline.index)}
+        >
+          Cancel the trade
+        </button>
+      )}
+    </div>
+  );
+}
+
 const ACTION_KIND_LABELS: Record<string, string> = {
   roll_dice: "Roll dice",
   build_road: "Build road",
@@ -314,6 +574,10 @@ const ACTION_KIND_LABELS: Record<string, string> = {
   steal_card: "Steal card",
   discard_resource: "Discard",
   maritime_trade: "Maritime trade",
+  initiate_trade: "Offer a trade",
+  accept_trade: "Accept the trade",
+  reject_trade: "Reject the trade",
+  select_trade_partner: "Pick a trade partner",
   end_turn: "End turn",
 };
 
@@ -324,16 +588,26 @@ function LegalActionsPanel({
   view: GameView;
   onPick: (idx: number) => void;
 }) {
-  if (view.legal_actions.length === 0) return null;
   const byKind = new Map<string, DecodedAction[]>();
   for (const a of view.legal_actions) {
+    // These actions have dedicated trade controls.
+    if (
+      a.kind === "broadcast_trade_offer" ||
+      a.kind === "accept_trade" ||
+      a.kind === "reject_trade" ||
+      a.kind === "select_trade_partner"
+    ) {
+      continue;
+    }
     const list = byKind.get(a.kind) ?? [];
     list.push(a);
     byKind.set(a.kind, list);
   }
+  if (byKind.size === 0) return null;
+  const total = Array.from(byKind.values()).reduce((n, l) => n + l.length, 0);
   return (
     <div className="action-list">
-      <h4>Available actions ({view.legal_actions.length})</h4>
+      <h4>Available actions ({total})</h4>
       {Array.from(byKind.entries()).map(([kind, acts]) => {
         const label = ACTION_KIND_LABELS[kind] ?? kind;
         const onBoard = !NON_BOARD_KINDS.has(kind) && isBoardAction(acts[0]);
@@ -571,6 +845,9 @@ export function GamePage({
           (playing ? pb.shown?.actor : undefined) ?? state.current_player;
         // Hold input until the replay has caught up with the server.
         const humanTurn = view.is_human_turn && !playing;
+        const offers = humanTurn
+          ? view.legal_actions.filter((a) => a.kind === "broadcast_trade_offer")
+          : [];
         return (
           <div
             className="layout"
@@ -637,7 +914,6 @@ export function GamePage({
                   onAction={act}
                   svgRef={svgRef}
                   fx={pb.boardFx}
-                  showNodeLabels={showDebug}
                   highlight={humanTurn && showBotHints ? hoveredHint : null}
                 />
                 {pb.dice && (
@@ -655,6 +931,19 @@ export function GamePage({
                 current={actor}
               />
               <BankPanel state={state} />
+              {humanTurn && (
+                <TradeOfferCard view={view} state={state} onPick={act} />
+              )}
+              {humanTurn && <OwnTradeOfferCard view={view} onPick={act} />}
+              {offers.length > 0 && (
+                <TradeComposer
+                  key={`${view.game_id}-${historyLen}`}
+                  offers={offers}
+                  seat={view.human_seat}
+                  busy={busy}
+                  onPick={act}
+                />
+              )}
               {humanTurn && showBotHints && <TopAiPanel view={view} onHover={setHoveredHint} />}
               {humanTurn && <LegalActionsPanel view={view} onPick={act} />}
               <ActionHistory view={view} historyLen={historyLen} />

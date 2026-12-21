@@ -11,9 +11,10 @@ use crate::PlayerId;
 use crate::RelativePlayerId;
 use crate::Resource;
 use crate::State;
+use crate::TradeOffer;
 use crate::port_at_node;
 
-// Action space layout (301 total):
+// Action space layout (628 total):
 //   [  0,  72)  BuildRoad(road_id)
 //   [ 72, 126)  BuildStructure(Settlement, node_id)
 //   [126, 180)  BuildStructure(City, node_id)
@@ -31,7 +32,24 @@ use crate::port_at_node;
 //   [295, 300)  MonopolyGetResource(resource)
 //   300         RollDice (added 2026-12-04, at the end so that every older
 //               index keeps its meaning)
-pub const NUM_ACTIONS: usize = 301;
+//   Trades between players, added 2026-12-15 at the end for the same reason:
+//   301         InitiateTrade
+//   [302, 622)  BroadcastTradeOffer(offer), by `TradeOffer::index` (offers
+//               sorted by their packed gives, then wants)
+//   622         AcceptTrade
+//   623         RejectTrade
+//   [624, 628)  SelectTradePartner: 624 = nobody, then the partner relative
+//               to the offerer (625 = next player, ...)
+pub const NUM_ACTIONS: usize = 628;
+
+const BROADCAST_TRADE_OFFER: usize = 302;
+const ACCEPT_TRADE: usize = BROADCAST_TRADE_OFFER + TradeOffer::COUNT;
+const REJECT_TRADE: usize = ACCEPT_TRADE + 1;
+const SELECT_TRADE_PARTNER: usize = REJECT_TRADE + 1;
+// `index_to_action` spells the partner slots out as 625..NUM_ACTIONS.
+const _: () = assert!(
+    SELECT_TRADE_PARTNER == 624 && SELECT_TRADE_PARTNER + 4 == NUM_ACTIONS
+);
 
 fn dev_card_index(d: DevCard) -> usize {
     d as usize - 5
@@ -59,6 +77,16 @@ pub fn action_to_index(action: &Action) -> usize {
         Action::YearOfPlentyGetResource(r) => 290 + *r as usize,
         Action::MonopolyGetResource(r) => 295 + *r as usize,
         Action::RollDice => 300,
+        Action::InitiateTrade => 301,
+        Action::BroadcastTradeOffer(offer) => {
+            BROADCAST_TRADE_OFFER + offer.index()
+        }
+        Action::AcceptTrade => ACCEPT_TRADE,
+        Action::RejectTrade => REJECT_TRADE,
+        Action::SelectTradePartner(None) => SELECT_TRADE_PARTNER,
+        Action::SelectTradePartner(Some(partner)) => {
+            SELECT_TRADE_PARTNER + usize::from(*partner)
+        }
     }
 }
 
@@ -90,6 +118,16 @@ pub fn index_to_action(index: usize) -> Action {
         290..295 => Action::YearOfPlentyGetResource(Resource::ALL[index - 290]),
         295..300 => Action::MonopolyGetResource(Resource::ALL[index - 295]),
         300 => Action::RollDice,
+        301 => Action::InitiateTrade,
+        BROADCAST_TRADE_OFFER..ACCEPT_TRADE => Action::BroadcastTradeOffer(
+            TradeOffer::from_index(index - BROADCAST_TRADE_OFFER),
+        ),
+        ACCEPT_TRADE => Action::AcceptTrade,
+        REJECT_TRADE => Action::RejectTrade,
+        SELECT_TRADE_PARTNER => Action::SelectTradePartner(None),
+        625..NUM_ACTIONS => Action::SelectTradePartner(Some(
+            RelativePlayerId::from_index((index - SELECT_TRADE_PARTNER) as u8),
+        )),
         _ => panic!("invalid action index: {index}"),
     }
 }
@@ -165,7 +203,19 @@ pub fn index_to_action(index: usize) -> Action {
 //                order), the desert included
 //   Added at the end so that checkpoints trained on the
 //   2033-float state can read only the first 2033 floats.
-pub const STATE_VEC_LEN: usize = 2085;
+//   Trades between players, added 2026-12-15 at the end so that checkpoints
+//   trained on the 2085-float state can read only the first 2085 floats.
+//   During a trade the phase one-hot at [1976, 1982) and 2031 are all zero.
+//   [2085, 2088) Trade phase: one-hot over propose (pick an offer), respond
+//                (accept or reject), select partner; all zero otherwise
+//   [2088, 2093) Cards the offerer gives / 3, in Resource::ALL order (zero
+//                outside respond and select partner)
+//   [2093, 2098) Cards the offerer wants / 3, same order
+//   [2098, 2102) Offerer: one-hot[4], rotated (index 0 when the current
+//                player is the offerer, as in select partner)
+//   [2102, 2106) Players who accepted: multi-hot[4], rotated
+//   [2106]       Remaining offers this turn / maximum offers per turn
+pub const STATE_VEC_LEN: usize = 2107;
 
 // Cards of each resource in the bank, dev cards in the deck, and the pieces
 // each player starts with.
@@ -305,8 +355,13 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         Phase::MoveRobber => Some(3),
         Phase::StealResource => Some(4),
         Phase::ContinueAction => Some(5),
-        // Encoded at the end of the state (2031); see the layout.
-        Phase::BeforeRoll | Phase::GameEnded => None,
+        // Encoded at the end of the state (2031 and [2085, 2088)); see the
+        // layout.
+        Phase::BeforeRoll
+        | Phase::GameEnded
+        | Phase::ProposeTrade
+        | Phase::RespondToTrade { .. }
+        | Phase::SelectTradePartner { .. } => None,
     };
     let start = v.len();
     v.extend([0.0f32; 6]);
@@ -439,6 +494,44 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
     v.extend([0.0f32; 19]);
     v[start + u8::from(state.board.get_robber_position()) as usize] = 1.0;
 
+    // The trade in progress, if any.
+    let (trade_slot, offer, offerer, accepted) = match state.phase {
+        Phase::ProposeTrade => (Some(0), None, None, [false; 4]),
+        Phase::RespondToTrade { offerer, offer } => {
+            (Some(1), Some(offer), Some(offerer), [false; 4])
+        }
+        Phase::SelectTradePartner { offer, accepted } => {
+            // Only the offerer selects a partner.
+            (Some(2), Some(offer), Some(state.current_player), accepted)
+        }
+        _ => (None, None, None, [false; 4]),
+    };
+    let start = v.len();
+    v.extend([0.0f32; 3]);
+    if let Some(slot) = trade_slot {
+        v[start + slot] = 1.0;
+    }
+    let (gives, wants) =
+        offer.map_or(([0; 5], [0; 5]), |offer| (offer.gives(), offer.wants()));
+    v.extend(gives.map(|count| count as f32 / 3.0));
+    v.extend(wants.map(|count| count as f32 / 3.0));
+    let start = v.len();
+    v.extend([0.0f32; 4]);
+    if let Some(offerer) = offerer {
+        v[start + rotate(offerer)] = 1.0;
+    }
+    let start = v.len();
+    v.extend([0.0f32; 4]);
+    for (player, &did_accept) in accepted.iter().enumerate() {
+        if did_accept {
+            v[start + rotate(PlayerId::from(player))] = 1.0;
+        }
+    }
+
+    v.push(
+        state.trade_offers_left as f32
+            / crate::player::MAX_TRADE_OFFERS_PER_TURN as f32,
+    );
     debug_assert_eq!(v.len(), STATE_VEC_LEN);
     v
 }
@@ -493,5 +586,94 @@ mod tests {
         expected[5 + Resource::Lumber as usize] = 4.0 / 36.0;
         // Player 1's ore is blocked by the robber.
         assert_eq!(&v[2033..2048], &expected);
+    }
+
+    #[test]
+    fn every_action_index_round_trips() {
+        for index in 0..NUM_ACTIONS {
+            assert_eq!(action_to_index(&index_to_action(index)), index);
+        }
+    }
+
+    #[test]
+    fn trade_actions_sit_after_the_older_ones() {
+        assert_eq!(action_to_index(&Action::InitiateTrade), 301);
+        let first_offer = TradeOffer::from_index(0);
+        assert_eq!(
+            action_to_index(&Action::BroadcastTradeOffer(first_offer)),
+            302
+        );
+        assert_eq!(action_to_index(&Action::AcceptTrade), 622);
+        assert_eq!(action_to_index(&Action::RejectTrade), 623);
+        assert_eq!(action_to_index(&Action::SelectTradePartner(None)), 624);
+        assert_eq!(
+            action_to_index(&Action::SelectTradePartner(Some(
+                RelativePlayerId::from_index(3)
+            ))),
+            627
+        );
+    }
+
+    fn trade_features(phase: Phase, current_player: u8) -> Vec<f32> {
+        let mut state = Game::new(0).state();
+        state.current_player = PlayerId::new(current_player);
+        state.phase = phase;
+        let v = state_to_vec(state);
+        assert_eq!(v.len(), STATE_VEC_LEN);
+        // The older phase encodings stay zero during a trade.
+        assert!(v[1976..1982].iter().all(|&x| x == 0.0));
+        assert_eq!(v[2031], 0.0);
+        v[2085..2106].to_vec()
+    }
+
+    #[test]
+    fn no_trade_features_outside_a_trade() {
+        let v = state_to_vec(Game::new(0).state());
+        assert!(v[2085..2106].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn propose_trade_sets_only_its_phase() {
+        let v = trade_features(Phase::ProposeTrade, 1);
+        assert_eq!(v[0..3], [1.0, 0.0, 0.0]);
+        assert!(v[3..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn respond_to_trade_encodes_offer_and_rotated_offerer() {
+        // Player 2 answers player 0's offer of 2 brick for 1 ore.
+        let offer = TradeOffer::new([2, 0, 0, 0, 0], [0, 0, 1, 0, 0]);
+        let v = trade_features(
+            Phase::RespondToTrade {
+                offerer: PlayerId::new(0),
+                offer,
+            },
+            2,
+        );
+        assert_eq!(v[0..3], [0.0, 1.0, 0.0]);
+        assert_eq!(v[3..8], [2.0 / 3.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(v[8..13], [0.0, 0.0, 1.0 / 3.0, 0.0, 0.0]);
+        // Player 0 is two seats after player 2.
+        assert_eq!(v[13..17], [0.0, 0.0, 1.0, 0.0]);
+        assert!(v[17..21].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn select_trade_partner_encodes_rotated_acceptors() {
+        let offer = TradeOffer::new([0, 0, 0, 0, 1], [0, 1, 1, 0, 0]);
+        let v = trade_features(
+            Phase::SelectTradePartner {
+                offer,
+                accepted: [true, false, true, false],
+            },
+            3,
+        );
+        assert_eq!(v[0..3], [0.0, 0.0, 1.0]);
+        assert_eq!(v[3..8], [0.0, 0.0, 0.0, 0.0, 1.0 / 3.0]);
+        assert_eq!(v[8..13], [0.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0]);
+        // The current player is the offerer.
+        assert_eq!(v[13..17], [1.0, 0.0, 0.0, 0.0]);
+        // Players 0 and 2 are one and three seats after player 3.
+        assert_eq!(v[17..21], [0.0, 1.0, 0.0, 1.0]);
     }
 }

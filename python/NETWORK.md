@@ -128,9 +128,13 @@ Common to all transformer runs:
 
 `--network graph` gives the actor and critic separate graph encoders over 54
 intersections and 72 roads. Both default to three layers of four attention
-heads each. The default `entity-robber` actor scores a road from its two
-endpoints, a settlement or city from its node, a robber move from the six
-corners of its tile, and other actions from a summary of the board.
+heads each. The default `entity-trade-shared` actor scores a road from its two
+endpoints, a settlement or city from its node and a robber move from the six
+corners of its tile. A pooled board summary feeds a 128-wide hidden layer
+shared by the general action head and the trade evaluator. The evaluator
+combines that representation with 20 resource counts from the acting
+player's perspective (current hand, payment, receipt and projected hand).
+It produces a 128-wide embedding with separate proposal and response outputs.
 
 ### 20261212-230558 — Wider privileged critic
 

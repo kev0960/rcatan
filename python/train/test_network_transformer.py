@@ -42,7 +42,7 @@ def states() -> torch.Tensor:
 
 
 def test_sizes_match_the_engine():
-    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 301
+    assert NUM_ACTIONS == Engine.NUM_ACTIONS == 628
     assert NUM_BOARD_TOKENS == 54 + 72 + 1
 
 
@@ -118,7 +118,8 @@ def test_ppo_checkpoint_round_trip(tmp_path, head):
 
     actor_path = tmp_path / "actor.pt"
     ppo.save_actor(actor_path)
-    loaded = load_actor(actor_path, device="cpu")
+    # Saved by a direct-offer run, so it loads inside DirectOfferActor.
+    loaded = load_actor(actor_path, device="cpu").actor
     assert isinstance(loaded, TransformerActor)
     assert loaded.wired == (head == "transformer-wired")
 

@@ -1,3 +1,4 @@
+use crate::trade_offer::TradeOffer;
 use crate::util::id::NodeId;
 use crate::util::id::RelativePlayerId;
 use crate::util::id::RoadId;
@@ -79,4 +80,15 @@ pub enum Action {
     // player could also play a dev card instead; otherwise the engine rolls
     // on its own.
     RollDice,
+
+    // Initiate a trade offer
+    InitiateTrade,
+    BroadcastTradeOffer(TradeOffer),
+
+    AcceptTrade,
+    RejectTrade,
+
+    // It's optional because the proposer can ultimately decline to accept in
+    // the end.
+    SelectTradePartner(Option<RelativePlayerId>),
 }

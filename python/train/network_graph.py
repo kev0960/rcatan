@@ -1,14 +1,42 @@
-"""Graph actor and critic over Catan's board graph.
+"""Graph policy and value networks for PPO.
 
-The board is a fixed graph: 54 intersections (nodes) joined by 72 roads
-(edges). Both networks take the same flat state vector as the feed-forward
-ones, split it into per-node, per-road and global features, and run
-`DenseTransformerConv` layers along the roads. Weights are shared across
-nodes, so what is learned at one spot carries over to every other spot.
+Default actor (`entity-trade-shared` in train/ppo.py). Shapes below are
+per game. The engine rotates players so seat 0 is the player acting now.
 
-The slices below follow the layout documented in `state_to_vec`
-(crates/engine/src/encoding.rs). Owners are already rotated so index 0 is the
-current player.
+    Observation (2107)
+      -> split_state: 54 nodes x 30, 72 roads x 4, 199 global features
+      -> GraphEncoder: append globals to each node, project to 128,
+         then pass messages along roads (3 layers, 4 attention heads each)
+      -> Node embeddings (54 x 128)
+         |-- road_head: both endpoints + road features -> 72 road logits
+         |-- node_head: each node -> 54 settlement + 54 city logits
+         |-- robber_head: six corners per tile + globals -> 19 robber logits
+         +-- _pool: node mean (128) + node max (128) + globals (199) = 455
+             -> Linear + ReLU -> shared hidden vector (128)
+                |-- General readout -> 107 logits, including trade
+                |   initiation and partner selection
+                +-- TradeHead: shared hidden (128) + 4 resource vectors
+                    (5 each) -> Linear + ReLU -> 128 per exchange
+                    |-- score: one logit per proposal      [302, 622)
+                    +-- response: accept or reject         [622, 624)
+
+TradeHead evaluates the current hand, cards given, cards received and
+projected hand from the acting player's perspective. It reverses the
+proposer's terms for the responder. Both roles train the same evaluator
+and pooled hidden layer. Only the final readouts differ.
+
+GraphActor assembles all 628 logits in engine action order. PPO applies
+the legal action mask before sampling. Of the 320 proposal slots, 120
+encode enabled ratios (1:1, 1:2, 2:1). The mask also excludes unaffordable
+terms and failed offers until a trade succeeds or a non-trade action occurs.
+
+GraphCritic has its own GraphEncoder and weights. By default PPO appends
+33 private opponent features to the critic's observation during training.
+The critic pools its node embeddings and globals, then predicts one value
+for the acting player. The actor never sees those private features.
+
+See `state_to_vec` and `action_to_index` in crates/engine/src/encoding.rs
+for the input and output layouts.
 """
 
 import torch
@@ -18,7 +46,14 @@ from train.dense_conv import DenseTransformerConv
 
 NUM_NODES = 54
 NUM_ROADS = 72
-STATE_LEN = 2085
+STATE_LEN = 2107
+# The last public float is the turn owner's remaining offer allowance.
+PRE_TRADE_ALLOWANCE_STATE_LEN = 2106
+# The state before trades between players were appended (2026-12-15): the
+# trade phase, the offer, the offerer and who accepted. Checkpoints trained on
+# it still load and read only the first 2085 floats; they never trade (see
+# `train.ppo.NoTradeActor`).
+PRE_TRADE_STATE_LEN = 2085
 # The state before the opponents' income, bank, dev deck, pieces left and
 # robber tile were appended. Checkpoints trained on it (215919,
 # 222940, ...) still load: their networks read only the first 2033 floats.
@@ -35,39 +70,61 @@ LEGACY_STATE_LEN = 2016
 ROADS = slice(0, 288)  # 72 * owner one-hot[4]
 SETTLEMENTS = slice(288, 504)  # 54 * owner one-hot[4]
 CITIES = slice(504, 720)  # 54 * owner one-hot[4]
+HAND = slice(720, 725)  # current player's resources / 10, clipped at 1
+OFFER_GIVES = slice(2088, 2093)  # proposer gives / 3
+OFFER_WANTS = slice(2093, 2098)  # proposer wants / 3
 NODE_FEATURES = slice(732, 1920)  # 54 * [22]: production, robber, port
 # Per-game values: 12, then everything from 1920 to the end of the state
 # (96, plus 15 card estimates, 2 before-roll features, 15 expected production
-# values for opponents and 37 for the bank, dev deck, pieces and robber).
+# values for opponents, 37 for the bank, dev deck, pieces and robber, and 21
+# for the trade in progress, plus the remaining offer allowance).
 GLOBALS_HEAD = slice(720, 732)
 GLOBALS_TAIL_START = 1920
+
+# What tells a ProposeTrade state from the main-phase state before it (see
+# `state_to_vec` and `train.ppo.DirectOfferActor`): the phase flags and the
+# offer InitiateTrade already used up.
+NORMAL_TURN_PHASE = 1981  # phase one-hot [1976, 1982), slot 5
+PROPOSE_TRADE_PHASE = 2085  # trade phase one-hot [2085, 2088), slot 0
+OFFERS_LEFT = 2106  # remaining offers this turn / MAX_TRADE_OFFERS_PER_TURN
+MAX_TRADE_OFFERS_PER_TURN = 3
 
 ROAD_DIM = 4
 NODE_DIM = 4 + 4 + 22
 
 
 def global_dim(state_len: int = STATE_LEN) -> int:
-    """Global features per game: 177 on the current state, 125 on the
-    2033-float one, 123 on the 2031-float one, 108 on the legacy one."""
+    """199 global features per game, including the remaining trade allowance."""
     return GLOBALS_HEAD.stop - GLOBALS_HEAD.start + state_len - GLOBALS_TAIL_START
 
 
 GLOBAL_DIM = global_dim()
-# Public state prefixes that include the before-roll phase and all 301 actions.
-TRAINING_STATE_LENS = {
-    global_dim(length): length for length in (BEFORE_ROLL_STATE_LEN, STATE_LEN)
-}
+# Train on the full state, including the remaining trade allowance.
+TRAINING_STATE_LENS = {global_dim(STATE_LEN): STATE_LEN}
 
 # Action space layout (see `action_to_index` in crates/engine/src/encoding.rs).
-NUM_ACTIONS = 301
+NUM_ACTIONS = 628
+END_TURN = 283
+# The action space before trades between players (2026-12-15): [301, 628)
+# are InitiateTrade, the 320 offers, AcceptTrade, RejectTrade and the 4
+# SelectTradePartner choices. Actors trained on it still load; see
+# `train.ppo.NoTradeActor`.
+PRE_TRADE_NUM_ACTIONS = 301
+INITIATE_TRADE = 301
+TRADE_OFFERS = slice(302, 622)  # BroadcastTradeOffer, in Engine.trade_offers() order
+NUM_TRADE_OFFERS = TRADE_OFFERS.stop - TRADE_OFFERS.start
+ACCEPT_TRADE = 622
+REJECT_TRADE = 623
+SELECT_NO_TRADE_PARTNER = 624
 # The action space before RollDice (300) was added on 2026-12-04. Actors
 # trained on it still load; see `train.ppo.RollFirstActor`.
 LEGACY_NUM_ACTIONS = 300
 # Roads, then settlements and cities: everything else starts here.
 OTHER_ACTIONS_START = 180
-NUM_OTHER_ACTIONS = NUM_ACTIONS - OTHER_ACTIONS_START  # [180, 301)
+NUM_OTHER_ACTIONS = NUM_ACTIONS - OTHER_ACTIONS_START  # [180, 628)
 # Inside those: [180, 185) discard, then [185, 204) move the robber to tile
-# 0-18, then [204, 301) the rest (steal, trades, end turn, dev cards, roll).
+# 0-18, then [204, 628) the rest (steal, maritime trades, end turn, dev
+# cards, roll, trades between players).
 ROLL_DICE = 300
 NUM_TILES = 19
 NUM_DISCARD_ACTIONS = 5
@@ -170,18 +227,95 @@ def pooled_dim(state_len: int = STATE_LEN, hidden_size: int = HIDDEN_SIZE) -> in
     return 2 * hidden_size + global_dim(state_len)
 
 
+class TradeHead(nn.Module):
+    """Evaluate exchanges from the acting player's perspective. A shared
+    embedding feeds separate proposal and accept/reject readouts."""
+
+    def __init__(
+        self, offers: torch.Tensor, *, proposal_only_dim: int | None = None
+    ):
+        super().__init__()
+        offers = torch.as_tensor(offers, dtype=torch.float32)
+        if offers.shape != (NUM_TRADE_OFFERS, 2, 5):
+            raise ValueError(f"expected ({NUM_TRADE_OFFERS}, 2, 5) trade offers")
+        # Match the scale of the offer in the state. The engine supplies
+        # the catalog in action order, including currently masked ratios.
+        self.register_buffer("terms", offers.flatten(1) / 3, persistent=False)
+
+        # Split the 148 -> 128 layer so the shared hidden vector and current
+        # hand are projected once per game. Only the last 15 inputs vary
+        # across offers. Older proposal-only heads read the raw board pool.
+        context_dim = (
+            HIDDEN_SIZE + 5 if proposal_only_dim is None else proposal_only_dim
+        )
+        self.context = nn.Linear(context_dim, HIDDEN_SIZE)
+        self.cards = nn.Linear(15, HIDDEN_SIZE, bias=False)
+        self.score = nn.Linear(HIDDEN_SIZE, 1)
+        self.response = (
+            nn.Linear(HIDDEN_SIZE, 2) if proposal_only_dim is None else None
+        )
+
+    def forward(self, context: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        hand = state[:, HAND]
+        terms = self.terms.expand(hand.shape[0], -1, -1)
+        if self.response is not None:
+            context = torch.cat([context, hand], dim=-1)
+            # Append the incoming offer as one more exchange. Responders
+            # pay what the proposer wants and receive what the proposer gives.
+            incoming = torch.cat(
+                [state[:, OFFER_WANTS], state[:, OFFER_GIVES]], dim=-1
+            )
+            terms = torch.cat([terms, incoming[:, None, :]], dim=1)
+
+        give, receive = terms.split(5, dim=-1)
+        # The hand is scaled by 1/10 and the offer by 1/3.
+        after = (hand[:, None, :] + (receive - give) * 3 / 10).clamp(0, 1)
+        cards = self.cards(torch.cat([terms, after], dim=-1))
+        hidden = torch.relu(self.context(context)[:, None, :] + cards)
+        proposals = self.score(hidden[:, :NUM_TRADE_OFFERS]).squeeze(-1)
+        if self.response is None:
+            return proposals
+        responses = self.response(hidden[:, NUM_TRADE_OFFERS])
+        return torch.cat([proposals, responses], dim=-1)
+
+
+class TradeBranch(nn.Module):
+    """All player-trade actions, in engine order. A separate projection lets
+    new global features influence trading even when the encoder and the
+    original pooled head are frozen."""
+
+    def __init__(self, state_len: int, offers: torch.Tensor):
+        super().__init__()
+        self.project = nn.Linear(pooled_dim(state_len), HIDDEN_SIZE)
+        self.readout = nn.Linear(HIDDEN_SIZE, 1 + NUM_ACTIONS - SELECT_NO_TRADE_PARTNER)
+        self.evaluator = TradeHead(offers)
+
+    def forward(self, pooled: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        hidden = torch.relu(self.project(pooled))
+        choices = self.readout(hidden)
+        return torch.cat(
+            [choices[:, :1], self.evaluator(hidden, state), choices[:, 1:]], dim=-1
+        )
+
+
 class GraphActor(nn.Module):
-    """Policy over the 301 actions. Each action is scored by the part of the
+    """Policy over the 628 actions. Each action is scored by the part of the
     board it acts on: a road by its two end nodes, a settlement or city by its
     node, and everything else by a pooled summary of the whole board.
 
     With `tile_nodes` (the "entity-robber" head), the 19 robber moves are also
     scored by the part of the board they act on: each tile from its six corner
     nodes. Without it (the "entity" head, every run up to 2026-11-06), they
-    come from the pooled summary like the other 120 actions. That summary is
+    come from the pooled summary like the other global actions. That summary is
     the same for every tile, so the pooled head had to learn, separately for
     each of the 19 outputs, which spot on the board its tile is; and what it
     learned about blocking one tile did not carry over to any other.
+
+    With `trade_offers`, the trade evaluator shares the pooled hidden
+    layer and scores proposals and responses. Initiation and partner
+    selection use the general readout. The earlier "entity-trade" actor
+    has a separate proposal-only head. With `split_trade`, the entire
+    trading policy has its own hidden layer and readouts.
     """
 
     def __init__(
@@ -191,6 +325,9 @@ class GraphActor(nn.Module):
         tile_nodes: torch.Tensor | None = None,
         state_len: int = STATE_LEN,
         num_actions: int = NUM_ACTIONS,
+        trade_offers: torch.Tensor | None = None,
+        proposal_only: bool = False,
+        split_trade: bool = False,
     ):
         super().__init__()
         self.encoder = GraphEncoder(road_endpoints, num_layers, state_len)
@@ -228,6 +365,28 @@ class GraphActor(nn.Module):
             )
             num_pooled -= NUM_TILES
 
+        self.trade_head = None
+        self.trade_branch = None
+        self.board_frozen = False
+        if split_trade and (trade_offers is None or proposal_only):
+            raise ValueError("split trading requires the full trade evaluator")
+        if trade_offers is not None:
+            if num_actions != NUM_ACTIONS:
+                raise ValueError("the trade head requires the full action space")
+            if not proposal_only and state_len < OFFER_WANTS.stop:
+                raise ValueError("the shared trade head requires offer features")
+            if split_trade:
+                self.trade_branch = TradeBranch(state_len, trade_offers)
+                num_pooled -= NUM_ACTIONS - PRE_TRADE_NUM_ACTIONS
+            else:
+                self.trade_head = TradeHead(
+                    trade_offers,
+                    proposal_only_dim=pooled_dim(state_len) if proposal_only else None,
+                )
+                num_pooled -= NUM_TRADE_OFFERS
+                if not proposal_only:
+                    num_pooled -= 2  # AcceptTrade and RejectTrade
+
         self.pooled_head = nn.Sequential(
             nn.Linear(pooled_dim(state_len), HIDDEN_SIZE),
             nn.ReLU(),
@@ -244,7 +403,11 @@ class GraphActor(nn.Module):
         ).squeeze(-1)
 
         node_logits = self.node_head(h)
-        other_logits = self.pooled_head(_pool(h, globals_))
+        pooled = _pool(h, globals_)
+        # Keep the existing sequential layer names for saved actors.
+        project, activate, readout = self.pooled_head
+        shared_hidden = activate(project(pooled))
+        other_logits = readout(shared_hidden)
 
         if self.robber_head is not None:
             # (B, 19, 6, H): the six corner embeddings of each tile.
@@ -266,6 +429,27 @@ class GraphActor(nn.Module):
                     robber_logits,
                     other_logits[:, NUM_DISCARD_ACTIONS:],
                 ],
+                dim=-1,
+            )
+
+        if self.trade_branch is not None:
+            # Make the freeze explicit in the forward graph. torch.compile
+            # can reuse a backward graph without board gradients if only
+            # the parameters' requires_grad flags change at unfreezing.
+            trade_input = pooled.detach() if self.board_frozen else pooled
+            other_logits = torch.cat(
+                [other_logits, self.trade_branch(trade_input, state)], dim=-1
+            )
+        elif self.trade_head is not None:
+            # Insert proposals and, for the shared evaluator, the two
+            # responses immediately after InitiateTrade.
+            start = TRADE_OFFERS.start - OTHER_ACTIONS_START
+            context = (
+                shared_hidden if self.trade_head.response is not None else pooled
+            )
+            trade_logits = self.trade_head(context, state)
+            other_logits = torch.cat(
+                [other_logits[:, :start], trade_logits, other_logits[:, start:]],
                 dim=-1,
             )
 

@@ -44,7 +44,7 @@ play and comparison: they read only the floats they were trained on, and
 `load_actor` wraps them in `RollFirstActor`, which always rolls first,
 exactly as they played before. They can't be resumed for training.
 
-The state now ends with 52 more floats (2085 in all, 177 global features).
+The next 52 floats bring the state to 2085 floats (177 global features).
 The first 15 give each opponent's expected production per roll for each
 resource, starting with the next player. Each unblocked tile contributes
 the number of cards it produces times the probability of rolling its number,
@@ -52,25 +52,62 @@ before bank limits. The current player keeps the full breakdown by resource
 and dice number. The other 37 cover the bank, development deck, pieces left
 and robber tile (see `crates/engine/src/encoding.rs`).
 
-For graph networks, `--global-features 125` selects the first 2033 floats
-for both networks. The default is `--global-features 177`. A privileged
-critic receives its 33 private features after the selected public state.
-The browser client (`play/`) cuts the state to the width an exported model
-takes.
+The next 21 floats describe the trade phase, offer, proposer and acceptances.
+The final float is the turn owner's remaining offer allowance divided by three.
+It falls when the player initiates a trade. If nobody accepts or the proposer
+chooses nobody, the engine masks those terms until a trade succeeds or a
+non-trade action occurs. Only a new turn restores the allowance.
+
+Training uses 2107 floats (199 global features). A privileged critic receives
+its 33 private features after the public state. Actors trained on 2106 floats
+still work for play and comparison. Start a new run to train with the allowance.
+For older 301-action actors, `load_actor` uses `NoTradeActor`, which never
+initiates a trade and rejects incoming offers.
+
+`--direct-offers` makes a trade offer one decision. It is on for new runs
+since 2026-12-18. Before that the policy played InitiateTrade, the engine
+moved the same player to the propose phase, and the network ran again to
+pick the offer. Nothing happens between those two steps, and in self-play
+the second look was 17% of all decisions. Now the engine lists the legal
+offers in the main phase (`Engine.get_action_mask(direct_offers=True)`) and
+the policy picks among "build, end turn, ..., this offer" in one step.
+
+The policy is still two-level: the InitiateTrade logit scores trading as a
+single option, and a softmax over the legal offers splits that probability
+(`fold_offers` in `train/ppo.py`, which also says why). An untrained policy
+therefore trades as often as before, and the trade metrics count each offer
+as the two decisions it replaces, so they compare with older runs.
+
+Matches, validation, the server and the browser client still play the
+two-step route. `load_actor` wraps a direct-offer actor in
+`DirectOfferActor`, which makes it play that route with the same policy.
+A resume keeps the run's setting; `--no-direct-offers` trains a new run on
+the two-step route.
 
 `--critic-hidden-size` sets the width of the graph critic's encoder and
 value head. The default is 128. Choose a positive multiple of 4 so the
 four attention heads have equal width. The actor stays at 128. A resume
-restores both settings from the checkpoint, including the 125 public
-features for runs like `20261206-215919`.
+restores the architecture from the checkpoint.
 
 ```sh
-uv run python -m train --global-features 125 --critic-hidden-size 192
+uv run python -m train --actor-head entity-trade-shared --critic-hidden-size 192
 ```
 
-`--actor-head` picks how the graph actor turns the encoder's output into the
-301 action logits (default `entity-robber`):
+`--actor-head` picks how the graph actor produces its 628 action logits.
 
+- `entity-trade-shared` is the default for new graph runs. The general action
+  head and trade evaluator share a 128-wide hidden layer. The evaluator
+  also receives the acting player's current hand, cards given, cards received
+  and projected hand. For a response, it reverses the proposer's terms.
+  Separate outputs score proposals and accept/reject decisions. The general
+  head still handles initiation and partner selection. The engine masks the
+  320 proposal slots to affordable 1:1, 1:2 and 2:1 offers.
+- `entity-trade-split` gives trading its own 128-wide projection of the board
+  summary and public features. It handles initiation, proposals, responses
+  and partner selection. Staged trading selects this head automatically.
+- `entity-trade` keeps the earlier proposal-only scorer. It reads the board
+  summary directly and leaves responses to the general head. Resuming one of
+  these runs keeps this architecture.
 - `entity-robber`: a road is scored from its two end nodes, a settlement or
   city from its node, a robber move from the six corner nodes of its tile,
   and everything else from a pooled summary of the board (`GraphActor` with
@@ -80,7 +117,7 @@ uv run python -m train --global-features 125 --critic-hidden-size 192
   20261103-115058) used it, and checkpoints that don't record a head load as
   `entity`.
 - `transformer`: a 2-layer transformer lets the 54 node, 72 road and one
-  global token attend to each other. Then 301 learned action tokens go
+  global token attend to each other. Then 628 learned action tokens go
   through 2 cross-attention layers: they read the board tokens but not each
   other. Each logit is read from its action token, so each action learns
   where on the board to look (`train/network_transformer.py`). On the GPU
@@ -126,14 +163,24 @@ debugging or stepping through the model:
 uv run python -m train --no-compile
 ```
 
-Choose how advantages and the critic's targets are computed with
-`--advantage` (default `gae`):
+PPO discounts rewards by 0.996 per completed turn. Each `EndTurn` advances
+time for all four players. A trade, a discard or any other action within a
+turn adds no discount. If three turns pass between a player's decisions,
+the next value gets a factor of `0.996 ** 3`. Each reward in between gets
+the discount for the turns elapsed when it was earned.
 
-- `gae`: generalized advantage estimation. `--gae-lambda` (default `0.95`)
-  sets how far it looks ahead with real rewards before trusting the critic:
-  `0` is one-step TD, `1` is Monte Carlo. A game the buffer cuts off
-  bootstraps from the critic instead of treating the rest as worth 0.
-- `mc`: Monte Carlo discounted returns to the end of the game (or the buffer).
+New and resumed runs record `"discount_unit": "turn"` in `config.json`.
+Older runs without this field discounted per decision. Resuming one keeps
+the checkpoint weights and switches to turn-based discounting.
+
+Choose how advantages and the critic's targets are computed with
+`--advantage` (default `gae`).
+
+- `gae` uses generalized advantage estimation. `--gae-lambda` (default
+  `0.95`) also applies per completed turn. At `0` the trace stops at a
+  turn boundary. At `1` it gives Monte Carlo returns for complete games.
+  Unfinished games bootstrap from the critic at the rollout cutoff.
+- `mc` uses Monte Carlo discounted returns to the end of the game or buffer.
 
 ```sh
 uv run python -m train --advantage gae --gae-lambda 0.9
@@ -158,6 +205,19 @@ iterations to train. Without it, a resume finishes what the run had planned
 uv run python -m train --resume 20261101-125508 --iterations 100
 ```
 
+Every 500th iteration also keeps the full training state as
+`train_iter_N.pt` (about 9 MB), since `train_latest.pt` only holds the newest
+one. Give a snapshot to `--resume` to go back to that iteration:
+
+```sh
+uv run python -m train --resume 20261218-161303/train_iter_2000.pt --iterations 500
+```
+
+Training continues in the same run, so the run's later checkpoints and
+snapshots are overwritten as it reaches them. To branch off without touching
+the run, start a new one with `--init-from` and the snapshot instead; that
+keeps the weights but starts the optimizers and iteration count fresh.
+
 The run keeps its checkpoint directory, so the 50%/75% self-play checks
 still find its earlier checkpoints, and iteration numbers carry on from where
 it stopped. Logs go to new files ending in `-from<iter>`. Every validation
@@ -169,7 +229,86 @@ learn from noisy advantages. The network comes from the checkpoint, and
 `--network` must match it if given. `--advantage` and `--gae-lambda` can
 change between invocations.
 
-The actor's learning rate is 1e-4 by default and stays there. The critic's
+Start a new run from another model's weights with `--init-from`, giving a
+run name under `checkpoints/`, a run directory or a checkpoint file:
+
+```sh
+uv run python -m train --init-from 20261213-092119 --actor-lr 3e-5
+```
+
+A trading game takes over three times the decisions of a game without
+trades, so a trading run started from scratch gets about a third of the
+board-play practice per iteration. Starting from a model that never trades
+keeps its board play and leaves only trading to learn.
+
+- Everything the model has is copied. Global features it never read get zero
+  weights, so the new actor and critic start out computing what it did.
+- A model from before trading has no `InitiateTrade` logit. It starts 2 below
+  `EndTurn`'s, so the actor trades about 1/7 as often as it would end its
+  turn. The trade head and partner selection start fresh.
+- A run uses its `train_latest.pt`, which holds the critic. An actor file
+  leaves the critic fresh, and the first iterations learn from noisy
+  advantages.
+- `--actor-layers` defaults to the model's. Optimizers and the iteration
+  count start fresh, and `config.json` records the checkpoint as `init_from`.
+
+`--actor-lr` sets the learning rate a new run starts at. The copied weights
+finished their own run at 3e-5; starting them at 1e-4 can undo what they
+learned.
+
+### Staged trading
+
+To teach a pretrained board policy to trade, start a new run with
+
+```sh
+uv run python -m train --init-from 20261213-092119 --staged-trading
+```
+
+The default schedule lasts 1,500 iterations. The trading rate decays
+linearly within each stage, reaching 3e-5 at the end of the run. The board
+rate stays at 3e-5 once the board unfreezes.
+
+| Stage | Iterations in the log | Board LR | Trading LR |
+| --- | ---: | ---: | ---: |
+| 1. Learn trading | 1–500 | Frozen | 1e-4 → 6e-5 |
+| 2. Joint | 501–1,500 | 3e-5 | 6e-5 → 3e-5 |
+
+During stage 1, the graph encoder and all 301 original action scores stay
+fixed. The trading branch starts with a copy of the board projection and
+can learn to read new trade features immediately. The critic trains in
+every stage at the trading rate times `--critic-lr-scale`. Adam keeps its
+state across stages. `--actor-weight-decay` uses each active group's own
+rate and skips frozen weights. Staged runs default to win/loss rewards only
+(`--vp-reward-fade 0:0`). Use `--vp-reward-fade off` for full VP shaping.
+
+Each stage flag takes a length. Optionally append the trading rate for
+`--learn-trading`, or the board and trading rates in that order for
+`--joint`. A single rate stays constant. `START:END` decays linearly
+from the first to the last iteration of that stage. For example,
+
+```sh
+uv run python -m train --init-from 20261213-092119 \
+  --learn-trading 300 1e-4:5e-5 \
+  --joint 800 3e-5 5e-5:3e-5
+```
+
+Either stage flag enables staged training. Omitted stages keep their defaults.
+Set a stage length to zero to skip it. For example, `--learn-trading 0`
+starts joint training immediately. Use `--joint 0` to train
+only trading and the critic. The single-rate flags `--actor-lr`,
+`--actor-lr-min`, `--lr-decay` and `--lr-decay-to` are incompatible with stages.
+
+`--iterations` runs just that many additional iterations, leaving the stage
+boundaries intact. `--resume RUN` picks up at the next iteration and runs
+the remaining stages by default. Stage overrides on resume use absolute
+lengths from the start of the run. Extra iterations after the plan keep
+the last active stage's final rates. The checkpoint and `config.json`
+record `trade_stages`. The numeric training log records `trade_stage` (1 or 2),
+`actor_lr` (board), `trade_lr` and `critic_lr`.
+
+### Single learning rate
+
+Without staging, the actor's learning rate is 1e-4 by default and stays there. The critic's
 is always `--critic-lr-scale` times the actor's (default 1, the same rate), and
 follows the same schedule. With `--lr-decay linear` it falls linearly over
 `--iterations` to `--actor-lr-min` (default 3e-5), so late updates make
@@ -178,6 +317,15 @@ smaller, less noisy changes to a nearly trained policy:
 ```sh
 uv run python -m train --lr-decay linear --iterations 300
 ```
+
+To reach the minimum at iteration 1,000 and hold it for 500 more iterations,
+use `--lr-decay linear --lr-decay-to 1000 --iterations 1500`.
+
+`--trade-proposal-entropy-coef 0.002` changes the entropy bonus only when
+the player chooses offer terms. The default coefficient is 0.01 for every
+decision. PPO averages the weighted bonuses over all decisions in the
+minibatch. Logged entropy remains unweighted. A resume restores both the
+coefficient and the decay endpoint unless you override them.
 
 The training log's `actor_lr` and `critic_lr` columns show the rates used each
 iteration. `config.json` records the schedule: `actor_lr_start`, and for a
@@ -266,6 +414,32 @@ carries the config under `"config"`:
 import torch
 torch.load("checkpoints/<timestamp>/actor_latest.pt", weights_only=True)["config"]
 ```
+
+### Trade and exploration metrics
+
+The training CSV and dashboard report the sampled policy before each update.
+The existing `entropy` column and PPO entropy bonus still use the distribution
+during optimization.
+
+- `normalized_entropy` averages `H / log(number of legal actions)` over
+  decisions with at least two choices. A uniform policy scores 1 and a
+  deterministic policy scores 0. Raw entropy (nats) and normalized entropy
+  are also broken down by decision. `trade_initiation` includes every state
+  where offering is legal, even if the player builds or ends the turn.
+  The other groups are proposal, response, partner selection and all
+  remaining decisions.
+- `trade_initiation_rate` measures how often players start a trade when they
+  can. `trade_acceptance_rate` counts accepts among eligible responses.
+  `trade_completion_rate` counts completed exchanges among offers resolved
+  in the rollout, including offers automatically rejected by everyone.
+- `trade_offers_per_turn` and `trade_completions_per_turn` divide broadcasts
+  and completed exchanges by the number of EndTurn actions.
+- `trade_steps_fraction` includes initiation through partner selection.
+  `non_trade_steps` counts all other actions in the update.
+  `trade_proposal_entropy_share` is the fraction of total rollout entropy
+  contributed by choosing offer terms.
+
+An empty group or zero denominator logs 0.
 
 To also play a checkpoint from another run during validation (for example,
 the feed-forward baseline while training the graph network), set

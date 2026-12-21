@@ -558,7 +558,7 @@ header h1 { margin: 0; font-size: 22px; }
 /* Tiles that just paid out on a roll. */
 .fx-produce { animation: tile-glow calc(750ms / var(--fx-speed, 1)) ease-out; }
 @keyframes tile-glow {
-  0%, 100% { filter: brightness(1); stroke: #163b5a; }
+  0%, 100% { filter: brightness(1); }
   30% { filter: brightness(1.45) drop-shadow(0 0 6px #fff6b0); stroke: #fff6b0; }
 }
 
@@ -577,3 +577,205 @@ header h1 { margin: 0; font-size: 22px; }
   .player { padding: 6px 8px; min-width: 0; }
   .player .cards { flex-wrap: wrap; gap: 4px 8px; font-size: 12px; }
 }
+
+/* ---------- trade offers ---------- */
+.trade-offer {
+  background: #fdf8ee;
+  border: 2px solid #e5c98a;
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+  animation: count-pop 300ms ease-out;
+}
+.trade-offer-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+.trade-offer-body { display: flex; align-items: stretch; gap: 10px; }
+.trade-rows { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.trade-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.trade-row.get { background: #e3f4e5; }
+.trade-row.give { background: #fbe4e1; }
+.trade-arrow { font-size: 18px; font-weight: 700; width: 16px; text-align: center; }
+.trade-row.get .trade-arrow { color: #2e9e44; }
+.trade-row.give .trade-arrow { color: #d13b2e; }
+.trade-row-label {
+  width: 56px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #4a5568;
+}
+.trade-cards { display: flex; gap: 6px; }
+.trade-card {
+  position: relative;
+  width: 30px;
+  height: 40px;
+  border-radius: 5px;
+  border: 2px solid #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+.trade-card-n {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: #1f4f8a;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+.trade-nothing { font-size: 12px; color: #6a7280; font-style: italic; }
+.trade-buttons { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+.trade-buttons button {
+  min-width: 72px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.trade-yes { background: #2e9e44; }
+.trade-yes:hover:not(:disabled) { background: #268a3a; }
+.trade-no { background: #d13b2e; }
+.trade-no:hover:not(:disabled) { background: #b53126; }
+.trade-buttons button:disabled { opacity: 0.4; cursor: not-allowed; }
+.trade-offer .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
+
+/* ---------- compose an offer ---------- */
+.trade-composer { animation: none; scroll-margin-block: 10px; }
+.trade-composer button {
+  font: inherit;
+  font-weight: 600;
+  color: #24364b;
+  background: #fff;
+  border: 1px solid #cfd6e0;
+  border-radius: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.trade-composer button:focus-visible { outline: 2px solid #1f4f8a; outline-offset: 2px; }
+.trade-composer button:disabled { cursor: not-allowed; }
+.trade-composer .trade-clear {
+  margin-left: auto;
+  padding: 6px 8px;
+  font-size: 12px;
+  background: transparent;
+  border: none;
+}
+.trade-clear:disabled { opacity: 0.5; }
+.trade-clear:hover:enabled { text-decoration: underline; }
+.trade-picker { margin-bottom: 10px; }
+.trade-picker .trade-row { min-height: 38px; gap: 5px; color: #25354a; }
+.trade-picks {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+  color: #4a5568;
+  font-size: 12px;
+}
+.trade-picks button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  min-height: 30px;
+  text-transform: capitalize;
+}
+.trade-picks button span { font-size: 16px; }
+.trade-picks button:hover:enabled { border-color: #b53126; color: #b53126; }
+.trade-choices {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.trade-choices button {
+  padding: 2px 2px 4px;
+  font-size: 11px;
+  text-transform: capitalize;
+  box-shadow: 0 2px 2px #0002;
+}
+.trade-choices button span {
+  display: block;
+  border-radius: 4px 4px 2px 2px;
+  font-size: 20px;
+  line-height: 32px;
+  margin-bottom: 3px;
+}
+.trade-choices button:hover:enabled { border-color: #24456e; box-shadow: 0 0 0 1px #24456e; }
+.trade-choices button:active:enabled { box-shadow: none; }
+.trade-choices button:disabled { box-shadow: none; color: #6a7280; }
+.trade-choices button:disabled span { filter: grayscale(1); opacity: 0.4; }
+.trade-composer .trade-send {
+  width: 100%;
+  min-height: 40px;
+  background: #24456e;
+  color: white;
+  border: none;
+  font-size: 14px;
+}
+.trade-send:hover:enabled { background: #183554; }
+.trade-send:disabled { background: #e1e5eb; color: #546071; }
+
+/* ---------- answers to the human's own offer ---------- */
+.trade-responses {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.trade-response {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 13px;
+}
+.trade-response-who { font-weight: 700; width: 24px; }
+.trade-response-answer { flex: 1; font-weight: 600; }
+.trade-response.accepted .trade-response-answer { color: #1f7a33; }
+.trade-response.rejected .trade-response-answer { color: #b53126; }
+.trade-response button,
+.trade-cancel {
+  border: none;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.trade-response button { padding: 5px 12px; }
+.trade-cancel {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+  background: #6a7280;
+}
+.trade-cancel:hover { background: #565d69; }

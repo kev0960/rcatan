@@ -143,9 +143,51 @@ function validationCharts(table: MetricsTable): ChartSpec[] {
     .filter((c) => c.series.length > 0);
 }
 
-const TRAIN_GROUPS: { title: string; keys: string[]; yDomain?: ChartSpec["yDomain"] }[] = [
+const PHASE_LABELS: Record<string, string> = {
+  trade_initiation: "Can offer",
+  trade_proposal: "Proposal",
+  trade_response: "Response",
+  trade_partner: "Partner",
+  other: "Other",
+};
+const TRAIN_LABELS: Record<string, string> = {
+  ...Object.fromEntries(Object.entries(PHASE_LABELS).flatMap(([phase, label]) => [
+    [`${phase}_entropy`, label],
+    [`${phase}_normalized_entropy`, label],
+  ])),
+  normalized_entropy: "All",
+  trade_initiation_rate: "Initiated",
+  trade_acceptance_rate: "Accepted",
+  trade_completion_rate: "Completed",
+  trade_offers_per_turn: "Offers",
+  trade_completions_per_turn: "Completed",
+  trade_steps_fraction: "Trade steps",
+  trade_proposal_entropy_share: "Entropy from proposals",
+};
+const TRAIN_GROUPS: { title: string; keys: string[]; percent?: boolean; yDomain?: ChartSpec["yDomain"] }[] = [
   { title: "Loss", keys: ["loss", "actor_loss", "critic_loss"] },
   { title: "Entropy", keys: ["entropy"] },
+  {
+    title: "Entropy by decision (nats)",
+    keys: Object.keys(PHASE_LABELS).map((phase) => `${phase}_entropy`),
+  },
+  {
+    title: "Normalized entropy by decision",
+    keys: [...Object.keys(PHASE_LABELS).map((phase) => `${phase}_normalized_entropy`), "normalized_entropy"],
+    percent: true, yDomain: [0, 1],
+  },
+  {
+    title: "Trade rates",
+    keys: ["trade_initiation_rate", "trade_acceptance_rate", "trade_completion_rate"],
+    percent: true, yDomain: [0, 1],
+  },
+  { title: "Trades per turn", keys: ["trade_offers_per_turn", "trade_completions_per_turn"] },
+  {
+    title: "Share of steps and entropy",
+    keys: ["trade_steps_fraction", "trade_proposal_entropy_share"],
+    percent: true, yDomain: [0, 1],
+  },
+  { title: "Non-trade decisions per update", keys: ["non_trade_steps"] },
   { title: "Return vs value (mean)", keys: ["return_mean", "value_mean"] },
   { title: "Return vs value (std)", keys: ["return_std", "value_std"] },
   { title: "Explained variance", keys: ["explained_var", "explained_var_mc"], yDomain: ["auto", 1] },
@@ -164,8 +206,9 @@ function trainCharts(table: MetricsTable): ChartSpec[] {
     charts.push({
       id: `train-${g.title}`,
       title: g.title,
+      percent: g.percent,
       yDomain: g.yDomain,
-      series: keys.map((k, i) => ({ key: k, label: k, color: SERIES_COLORS[i] })),
+      series: keys.map((k, i) => ({ key: k, label: TRAIN_LABELS[k] ?? k, color: SERIES_COLORS[i] })),
     });
   }
   // Any metric not covered above gets its own chart, so new columns show up

@@ -1,6 +1,7 @@
-import { useMemo, type CSSProperties, type Ref } from "react";
+import { useId, useMemo, type CSSProperties, type Ref } from "react";
 import type { BoardFx } from "../fx/playback";
 import type { DecodedAction, FullState } from "../types";
+import { ResourcePatterns } from "./ResourceArt";
 import {
   BOARD_HEIGHT,
   BOARD_WIDTH,
@@ -22,8 +23,6 @@ interface Props {
   svgRef?: Ref<SVGSVGElement>;
   /** The piece the step on screen just placed, to animate. */
   fx?: BoardFx;
-  /** Node ids next to every corner (a debugging aid). */
-  showNodeLabels?: boolean;
   /** A move to spotlight on the board (the bot hint under the pointer). */
   highlight?: DecodedAction | null;
 }
@@ -116,9 +115,9 @@ export function Board({
   onAction,
   svgRef,
   fx,
-  showNodeLabels = true,
   highlight = null,
 }: Props) {
+  const patternId = useId();
   const tiles = useMemo(() => tilePositions(), []);
   const nodes = useMemo(() => nodePositions(), []);
   const roads = useMemo(() => roadPositions(), []);
@@ -172,10 +171,11 @@ export function Board({
       viewBox={`0 0 ${BOARD_WIDTH} ${BOARD_HEIGHT}`}
       style={{ background: "#1f4e79", borderRadius: 8, maxWidth: BOARD_WIDTH }}
     >
+      <ResourcePatterns prefix={patternId} />
       {/* Tiles */}
       {tiles.map((t) => {
         const tileData = state.tiles[t.tileId];
-        const fill = RESOURCE_COLORS[tileData?.resource ?? "desert"];
+        const resource = tileData?.resource ?? "desert";
         const robberSuggestionRank = suggestions.tiles.get(t.tileId);
         const isClickableTile = clickable.tiles.has(t.tileId);
         const producing = fx?.producing?.includes(t.tileId);
@@ -184,20 +184,21 @@ export function Board({
           : undefined;
         return (
           <g key={`tile-${t.tileId}`}>
+            <title>{resource}</title>
             <polygon
               key={producing ? `tile-${t.tileId}-${fx!.key}` : "tile"}
               className={producing ? "fx-produce" : undefined}
               points={t.polygon}
-              fill={fill}
+              fill={`url(#${patternId}-${resource})`}
               stroke={
                 isClickableTile
                   ? "#fff"
                   : robberSuggestionRank !== undefined
                     ? SUGGESTION_STROKE[robberSuggestionRank]
-                    : "#163b5a"
+                    : "#f5e4bf"
               }
               strokeWidth={
-                isClickableTile || robberSuggestionRank !== undefined ? 4 : 2
+                isClickableTile || robberSuggestionRank !== undefined ? 5 : 3
               }
               style={{ cursor: isClickableTile ? "pointer" : "default" }}
               onClick={onClick}
@@ -301,69 +302,57 @@ export function Board({
         );
       })}
 
-      {/* Roads */}
+      {/* Empty edges already have the tile border. Outline the roads and
+          use dashed white lines where the player can build. */}
       {roads.map((r) => {
         const owner = roadOwner.get(r.roadId);
         const clickIdx = clickable.roads.get(r.roadId);
         const suggestionRank = suggestions.roads.get(r.roadId);
-        const stroke =
-          owner !== undefined
-            ? PLAYER_COLORS[owner]
-            : clickIdx !== undefined
-              ? "rgba(255,255,255,0.85)"
-              : suggestionRank !== undefined
-                ? SUGGESTION_STROKE[suggestionRank]
-                : "rgba(255,255,255,0.05)";
-        const width =
-          owner !== undefined
-            ? 7
-            : clickIdx !== undefined || suggestionRank !== undefined
-              ? 6
-              : 3;
-        const isNew = fx?.newRoad === r.roadId && owner !== undefined;
-        const line = (
-          <line
+        const built = owner !== undefined;
+        const canBuild = clickIdx !== undefined;
+        if (!built && !canBuild && suggestionRank === undefined) {
+          return null;
+        }
+        const edge = { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2 };
+        const width = built ? 8 : 6;
+        const isNew = built && fx?.newRoad === r.roadId;
+        const stroke = built
+          ? PLAYER_COLORS[owner]
+          : canBuild || suggestionRank === undefined
+            ? "#fff"
+            : SUGGESTION_STROKE[suggestionRank];
+        return (
+          <g
             key={isNew ? `road-${r.roadId}-${fx!.key}` : `road-${r.roadId}`}
             className={isNew ? "fx-road" : undefined}
-            x1={r.x1}
-            y1={r.y1}
-            x2={r.x2}
-            y2={r.y2}
-            stroke={stroke}
-            strokeWidth={width}
             strokeLinecap="round"
-            strokeOpacity={
-              suggestionRank !== undefined && owner === undefined
-                ? SUGGESTION_OPACITY[suggestionRank]
-                : 1
-            }
+            pointerEvents={canBuild ? undefined : "none"}
             style={
-              {
-                cursor: clickIdx !== undefined ? "pointer" : "default",
-                "--len": Math.hypot(r.x2 - r.x1, r.y2 - r.y1),
-              } as CSSProperties
+              isNew ? ({ "--len": HEX_RADIUS } as CSSProperties) : undefined
             }
-            onClick={
-              clickIdx !== undefined ? () => onAction(clickIdx) : undefined
-            }
-          />
-        );
-        if (clickIdx === undefined) return line;
-        // A wider invisible stroke so the road is easy to hit on a touch screen.
-        return (
-          <g key={`road-${r.roadId}`}>
-            {line}
+          >
+            <line {...edge} stroke="#182432" strokeWidth={width + 4} />
             <line
-              className="hit-area"
-              x1={r.x1}
-              y1={r.y1}
-              x2={r.x2}
-              y2={r.y2}
-              stroke="transparent"
-              strokeWidth={HIT_WIDTH}
-              strokeLinecap="round"
-              onClick={() => onAction(clickIdx)}
+              {...edge}
+              stroke={stroke}
+              strokeWidth={width}
+              strokeDasharray={canBuild ? "5 10" : undefined}
+              strokeDashoffset={canBuild ? -3 : undefined}
+              strokeOpacity={
+                suggestionRank !== undefined && !built
+                  ? SUGGESTION_OPACITY[suggestionRank]
+                  : 1
+              }
             />
+            {canBuild && (
+              <line
+                {...edge}
+                className="hit-area"
+                stroke="transparent"
+                strokeWidth={HIT_WIDTH}
+                onClick={() => onAction(clickIdx)}
+              />
+            )}
           </g>
         );
       })}
@@ -467,7 +456,7 @@ export function Board({
             cx={n.x}
             cy={n.y}
             r={2}
-            fill="rgba(255,255,255,0.15)"
+            fill="rgba(24,36,50,0.35)"
           />
         );
       })}
@@ -494,21 +483,6 @@ export function Board({
           pointerEvents="none"
         />
       )}
-
-      {/* Node id labels (debug annotation, matches engine game_viewer.rs) */}
-      {showNodeLabels && nodes.map((n) => (
-        <text
-          key={`node-label-${n.nodeId}`}
-          x={n.x + 8}
-          y={n.y - 6}
-          textAnchor="start"
-          fontSize={9}
-          fill="rgba(255,255,255,0.55)"
-          pointerEvents="none"
-        >
-          {n.nodeId.toString().padStart(2, "0")}
-        </text>
-      ))}
     </svg>
   );
 }

@@ -64,7 +64,13 @@ fn per_resource(counts: &[u8; 5]) -> Value {
 ///   {
 ///     "current_player": int,
 ///     "phase": str,
-///     "phase_data": {"target_counts": [int]} | null,
+///     "phase_data": {"target_counts": [int]}             (discard)
+///                 | {"offerer": int, "gives": {brick, ...},
+///                    "wants": {brick, ...}}               (respond_to_trade)
+///                 | {"gives": {...}, "wants": {...},
+///                    "accepted": [int]}                   (select_trade_partner;
+///                                                          accepted seats)
+///                 | null,
 ///     "last_dice_roll": int | null,
 ///     "winner": int | null,
 ///     "longest_road": {"player": int, "length": int} | null,
@@ -79,6 +85,7 @@ fn per_resource(counts: &[u8; 5]) -> Value {
 ///                  dev_bought: {same keys: bought this turn}}],
 ///     "bank": {brick, lumber, ore, grain, wool},
 ///     "dev_cards_left": int,
+///     "trade_offers_left": int,
 ///   }
 pub fn full_state_json(fs: &FullState) -> Value {
     let (phase, phase_data) = match &fs.phase {
@@ -94,6 +101,25 @@ pub fn full_state_json(fs: &FullState) -> Value {
         Phase::BeforeRoll => ("before_roll", Value::Null),
         Phase::ContinueAction => ("continue_action", Value::Null),
         Phase::GameEnded => ("game_ended", Value::Null),
+        Phase::ProposeTrade => ("propose_trade", Value::Null),
+        Phase::RespondToTrade { offerer, offer } => (
+            "respond_to_trade",
+            json!({
+                "offerer": u8::from(*offerer),
+                "gives": per_resource(&offer.gives()),
+                "wants": per_resource(&offer.wants()),
+            }),
+        ),
+        Phase::SelectTradePartner { offer, accepted } => (
+            "select_trade_partner",
+            json!({
+                "gives": per_resource(&offer.gives()),
+                "wants": per_resource(&offer.wants()),
+                "accepted": (0..4u8)
+                    .filter(|&i| accepted[i as usize])
+                    .collect::<Vec<_>>(),
+            }),
+        ),
     };
 
     // Tiles live in buckets by dice number (the desert at 7); list them by
@@ -179,5 +205,6 @@ pub fn full_state_json(fs: &FullState) -> Value {
         "players": players,
         "bank": per_resource(&fs.bank),
         "dev_cards_left": fs.dev_cards_left,
+        "trade_offers_left": fs.trade_offers_left,
     })
 }

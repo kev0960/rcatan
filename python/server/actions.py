@@ -16,11 +16,20 @@ Mirrors the layout in `crates/engine_py/src/lib.rs`:
   [290, 295)  year_of_plenty_select(resource)
   [295, 300)  monopoly_select(resource)
   300         roll_dice
+  301         initiate_trade
+  [302, 622)  broadcast_trade_offer(gives, wants): the offer at index - 302
+              in `TRADE_OFFERS`
+  622         accept_trade
+  623         reject_trade
+  [624, 628)  select_trade_partner: 624 = nobody, then the partner relative to
+              the offerer (625 = next player, ...); decoded to an absolute
+              seat in `player_id`
 """
 
+from itertools import combinations_with_replacement
 from typing import TypedDict
 
-NUM_ACTIONS = 301
+NUM_ACTIONS = 628
 
 RESOURCES = ["brick", "lumber", "ore", "grain", "wool"]
 
@@ -50,6 +59,50 @@ PLAY_DEV_CARD_LABELS = {
 }
 
 
+INITIATE_TRADE = 301
+BROADCAST_TRADE_OFFER = 302
+ACCEPT_TRADE = 622
+REJECT_TRADE = 623
+SELECT_TRADE_PARTNER = 624
+
+
+def _trade_offers() -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Every offer as (gives, wants) counts in RESOURCES order, in the order
+    of the engine's `TradeOffer::index`: one card for one to three others,
+    or two or three cards for one other, sorted by the packed (2 bits per
+    resource) gives, then wants. `Engine.trade_offers()` is the source of
+    truth; test_actions.py checks this copy against it."""
+
+    def counts(resources: tuple[int, ...]) -> tuple[int, ...]:
+        return tuple(resources.count(r) for r in range(len(RESOURCES)))
+
+    offers = []
+    for single in range(len(RESOURCES)):
+        others = [r for r in range(len(RESOURCES)) if r != single]
+        for size in (1, 2, 3):
+            for group in combinations_with_replacement(others, size):
+                offers.append((counts((single,)), counts(group)))
+                if size > 1:
+                    offers.append((counts(group), counts((single,))))
+
+    def packed(side: tuple[int, ...]) -> int:
+        return sum(count << (2 * i) for i, count in enumerate(side))
+
+    return sorted(offers, key=lambda o: (packed(o[0]), packed(o[1])))
+
+
+TRADE_OFFERS = _trade_offers()
+assert len(TRADE_OFFERS) == ACCEPT_TRADE - BROADCAST_TRADE_OFFER
+
+
+def _cards(counts: tuple[int, ...]) -> dict[str, int]:
+    return {r: c for r, c in zip(RESOURCES, counts)}
+
+
+def _cards_label(counts: tuple[int, ...]) -> str:
+    return ", ".join(f"{c} {r}" for r, c in zip(RESOURCES, counts) if c)
+
+
 class DecodedAction(TypedDict, total=False):
     index: int
     kind: str
@@ -64,6 +117,9 @@ class DecodedAction(TypedDict, total=False):
     give_amount: int
     want_resource: str
     dev_card: str
+    # broadcast_trade_offer: what the offerer gives and wants.
+    gives: dict[str, int]
+    wants: dict[str, int]
 
 
 def decode_action(index: int, current_player: int) -> DecodedAction:
@@ -157,6 +213,35 @@ def decode_action(index: int, current_player: int) -> DecodedAction:
         }
     if index == 300:
         return {"index": 300, "kind": "roll_dice", "label": "Roll dice"}
+    if index == INITIATE_TRADE:
+        return {"index": index, "kind": "initiate_trade", "label": "Offer a trade"}
+    if BROADCAST_TRADE_OFFER <= index < ACCEPT_TRADE:
+        gives, wants = TRADE_OFFERS[index - BROADCAST_TRADE_OFFER]
+        return {
+            "index": index,
+            "kind": "broadcast_trade_offer",
+            "gives": _cards(gives),
+            "wants": _cards(wants),
+            "label": f"Offer {_cards_label(gives)} for {_cards_label(wants)}",
+        }
+    if index == ACCEPT_TRADE:
+        return {"index": index, "kind": "accept_trade", "label": "Accept the trade"}
+    if index == REJECT_TRADE:
+        return {"index": index, "kind": "reject_trade", "label": "Reject the trade"}
+    if index == SELECT_TRADE_PARTNER:
+        return {
+            "index": index,
+            "kind": "select_trade_partner",
+            "label": "Trade with nobody",
+        }
+    if index > SELECT_TRADE_PARTNER:
+        player_id = (current_player + index - SELECT_TRADE_PARTNER) % 4
+        return {
+            "index": index,
+            "kind": "select_trade_partner",
+            "player_id": player_id,
+            "label": f"Trade with p{player_id}",
+        }
     resource = RESOURCES[index - 295]
     return {
         "index": index,

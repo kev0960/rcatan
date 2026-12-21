@@ -1,7 +1,9 @@
 use numpy::IntoPyArray;
 use numpy::PyArray1;
 use numpy::PyArray2;
+use numpy::PyArray3;
 use numpy::ndarray::Array2;
+use numpy::ndarray::Array3;
 use pyo3::prelude::*;
 use rcatan::Action;
 use rcatan::Engine;
@@ -14,6 +16,7 @@ use rcatan::Resource;
 use rcatan::STATE_VEC_LEN;
 use rcatan::State;
 use rcatan::TILE_TO_NODE;
+use rcatan::TradeOffer;
 use rcatan::action_to_index;
 use rcatan::index_to_action;
 use rcatan::port_at_node;
@@ -145,6 +148,27 @@ impl PyEngine {
         ports.into_pyarray(py)
     }
 
+    /// Every offer of a trade between players, as ndarray (320, 2, 5) i64:
+    /// [i, 0] the cards the offerer gives and [i, 1] the cards it wants, in
+    /// Resource::ALL order. Row i is the offer of action
+    /// BroadcastTradeOffer at index 302 + i. Fixed across games.
+    #[staticmethod]
+    fn trade_offers<'py>(py: Python<'py>) -> Bound<'py, PyArray3<i64>> {
+        let flat: Vec<i64> = (0..TradeOffer::COUNT)
+            .map(TradeOffer::from_index)
+            .flat_map(|offer| {
+                offer
+                    .gives()
+                    .into_iter()
+                    .chain(offer.wants())
+                    .map(i64::from)
+            })
+            .collect();
+        Array3::from_shape_vec((TradeOffer::COUNT, 2, 5), flat)
+            .expect("each offer has 2 sides of 5 counts")
+            .into_pyarray(py)
+    }
+
     #[classattr]
     const PRIVILEGED_LEN: usize = PRIVILEGED_VEC_LEN;
 
@@ -179,13 +203,24 @@ impl PyEngine {
     // Returns a boolean action mask per game of shape (batch_size,
     // NUM_ACTIONS). Idempotent — calling twice in a row returns the same mask
     // without changing engine state.
+    //
+    // With `direct_offers`, a game where InitiateTrade is legal lists the
+    // offers it leads to instead, and `step` takes one of them straight
+    // away: one decision for a trade offer instead of two (see
+    // `Game::get_actions_with_direct_offers`). `step` accepts both routes
+    // whichever mask was asked for.
+    #[pyo3(signature = (direct_offers=false))]
     fn get_action_mask<'py>(
         &self,
         py: Python<'py>,
+        direct_offers: bool,
     ) -> PyResult<Bound<'py, PyArray2<bool>>> {
-        let masks: Vec<bool> = self
-            .inner
-            .get_actions()
+        let actions = if direct_offers {
+            self.inner.get_actions_with_direct_offers()
+        } else {
+            self.inner.get_actions()
+        };
+        let masks: Vec<bool> = actions
             .into_iter()
             .map(|actions| {
                 let mut mask = vec![false; NUM_ACTIONS];
@@ -281,6 +316,7 @@ impl PyEngine {
     ///                         dev_cards, cards: {brick, lumber, ore, grain, wool}},
     ///     "bank": {brick, lumber, ore, grain, wool},
     ///     "dev_cards_left": int,
+    ///     "trade_offers_left": int,
     ///   }
     fn full_state<'py>(
         &self,

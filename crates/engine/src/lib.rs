@@ -9,6 +9,7 @@ mod player;
 mod reward;
 mod state;
 mod table;
+mod trade_offer;
 mod util;
 #[cfg(feature = "json")]
 pub mod view;
@@ -33,6 +34,7 @@ pub use state::Phase;
 pub use state::State;
 pub use table::ROAD_TO_NODES;
 pub use table::TILE_TO_NODE;
+pub use trade_offer::TradeOffer;
 pub use util::id::NodeId;
 pub use util::id::PlayerId;
 pub use util::id::RelativePlayerId;

@@ -1,6 +1,7 @@
 use crate::DevCard;
 use crate::PlayerId;
 use crate::board::Board;
+use crate::trade_offer::TradeOffer;
 
 pub struct State {
     pub current_player: PlayerId,
@@ -37,6 +38,8 @@ pub struct State {
     // Dev cards left in the deck (the total only: which kinds remain is
     // hidden information).
     pub dev_cards_left: u8,
+    /// Offers the turn owner may still initiate, even when another player is responding.
+    pub trade_offers_left: u8,
     // The current player's estimate of the other players' hands: expected
     // count of each resource, from public information only. Rows in relative
     // order (index 0 = the next player).
@@ -54,7 +57,9 @@ pub enum Phase {
     InitialRoadPlacement,
     // A 7 was rolled. Players over the discard threshold are still discarding.
     // `target_counts[i]` is the post-discard hand size each player must reach.
-    Discard { target_counts: [u8; 4] },
+    Discard {
+        target_counts: [u8; 4],
+    },
     // Discards are done. The roller picks a tile to move the robber to.
     MoveRobber,
     // Robber has been moved; choose a player to steal from.
@@ -65,6 +70,22 @@ pub enum Phase {
     BeforeRoll,
     // Normal turn after dice roll: build / trade / end turn.
     ContinueAction,
+    // Trade between players. `ProposeTrade`: the current player picks the
+    // offer to broadcast.
+    ProposeTrade,
+    // The current player (not the one whose turn it is) accepts or rejects
+    // `offerer`'s offer.
+    RespondToTrade {
+        offerer: PlayerId,
+        offer: TradeOffer,
+    },
+    // Everyone answered. The offerer (the current player again) picks one of
+    // the players who accepted, or nobody. `accepted[i]` is for player i;
+    // accepting is public.
+    SelectTradePartner {
+        offer: TradeOffer,
+        accepted: [bool; 4],
+    },
     GameEnded,
 }
 
@@ -97,6 +118,8 @@ pub struct FullState {
     // Dev cards left in the deck (the total only: which kinds remain is
     // hidden information).
     pub dev_cards_left: u8,
+    /// Offers the turn owner may still initiate, even when another player is responding.
+    pub trade_offers_left: u8,
     pub last_dice_roll: Option<u8>,
     pub phase: Phase,
     pub winner: Option<PlayerId>,
