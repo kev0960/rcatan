@@ -2,10 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Board } from "./board/Board";
 import { PLAYER_COLORS } from "./board/layout";
 import { RESOURCE_GLYPHS } from "./fx/flights";
+import { bankTrades } from "./bankTrade";
 import { DiceOverlay, Toast } from "./fx/Overlay";
 import { usePlayback, type Speed } from "./fx/playback";
 import { isMuted, setMuted } from "./fx/sound";
-import { ownTradeOffer, type TradeAnswer } from "./trade";
+import { replayPhaseText, yourPhaseText } from "./phase";
+import { offersAfterInitiate, ownTradeOffer, type TradeAnswer } from "./trade";
 import { tradeOptions, type TradeDraft } from "./tradeDraft";
 import type {
   DecodedAction,
@@ -41,7 +43,6 @@ const NON_BOARD_KINDS = new Set([
   "roll_dice",
   "discard_resource",
   "steal_card",
-  "maritime_trade",
   "end_turn",
   "buy_dev_card",
   "play_knight",
@@ -51,7 +52,6 @@ const NON_BOARD_KINDS = new Set([
   "play_monopoly",
   "year_of_plenty_select",
   "monopoly_select",
-  "initiate_trade",
   "broadcast_trade_offer",
   "accept_trade",
   "reject_trade",
@@ -69,7 +69,6 @@ const SINGLE_BUTTON_KINDS = new Set([
   "play_road_building",
   "play_year_of_plenty",
   "play_monopoly",
-  "initiate_trade",
   "accept_trade",
   "reject_trade",
 ]);
@@ -86,7 +85,7 @@ function isBoardAction(a: DecodedAction): boolean {
 function PhaseLabel({ state }: { state: FullState }) {
   const detail = state.phase_data ? ` ${JSON.stringify(state.phase_data)}` : "";
   return (
-    <span>
+    <span className="phase-debug">
       <strong>phase:</strong> {state.phase}
       {detail}
     </span>
@@ -325,6 +324,176 @@ function TradeCards({ counts }: { counts: ResourceCounts }) {
   );
 }
 
+type BankResource = (typeof BANK_RESOURCES)[number];
+
+/** One side of a trade being composed: the picked cards, and a button per
+ * resource to pick from. */
+function TradeSide({
+  giving,
+  hint,
+  picks,
+  busy,
+  canPick,
+  onPick,
+  onRemove,
+  amount,
+}: {
+  giving: boolean;
+  /** Shown until something is picked. */
+  hint: string;
+  picks: BankResource[];
+  busy: boolean;
+  canPick: (r: BankResource) => boolean;
+  onPick: (r: BankResource) => void;
+  onRemove: (i: number) => void;
+  /** Cards a single pick stands for, when that isn't always one. */
+  amount?: (r: BankResource) => number | undefined;
+}) {
+  const label = giving ? "You give" : "You get";
+  const name = (r: BankResource) => {
+    const n = amount?.(r);
+    return n ? `${n} ${r}` : r;
+  };
+  return (
+    <div role="group" aria-label={label} className="trade-picker">
+      <div className={`trade-row ${giving ? "give" : "get"}`}>
+        <span className="trade-arrow" aria-hidden>{giving ? "⬆" : "⬇"}</span>
+        <strong>{label}</strong>
+        <div className="trade-picks" aria-live="polite">
+          {!picks.length && hint}
+          {picks.map((r, i) => (
+            <button
+              key={i}
+              disabled={busy}
+              aria-label={`Remove ${name(r)} from ${label}`}
+              onClick={() => onRemove(i)}
+            >
+              {RESOURCE_GLYPHS[r]} {name(r)} <span aria-hidden>×</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="trade-choices">
+        {BANK_RESOURCES.map((r) => (
+          <button key={r} disabled={busy || !canPick(r)} onClick={() => onPick(r)}>
+            <span className={`bank-card-${r}`} aria-hidden>{RESOURCE_GLYPHS[r]}</span>
+            {name(r)}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The bottom of a trade composer. Until a trade is complete, `label` says
+ * what is still missing. */
+function TradeFooter({
+  label,
+  ready,
+  busy,
+  onSend,
+  onCancel,
+}: {
+  label: string;
+  ready: boolean;
+  busy: boolean;
+  onSend: () => void;
+  onCancel?: () => void;
+}) {
+  return (
+    <div className="trade-footer">
+      {onCancel && (
+        <button className="trade-back" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      )}
+      <button
+        className="trade-send"
+        aria-live="polite"
+        disabled={busy || !ready}
+        onClick={onSend}
+      >
+        {label}
+      </button>
+    </div>
+  );
+}
+
+/** Trade with the bank or a port: one resource for one card of another, at
+ * the player's best rate. */
+function BankTradeComposer({
+  legal,
+  seat,
+  busy,
+  onPick,
+  onClose,
+}: {
+  legal: DecodedAction[];
+  seat: number;
+  busy: boolean;
+  onPick: (idx: number) => void;
+  onClose: () => void;
+}) {
+  const trades = bankTrades(legal);
+  const [give, setGive] = useState<BankResource | null>(
+    // Nothing to choose when only one resource can be traded in.
+    trades.size === 1 ? ([...trades.keys()][0] as BankResource) : null,
+  );
+  const [want, setWant] = useState<BankResource | null>(null);
+  const composer = useRef<HTMLElement>(null);
+  useEffect(() => {
+    composer.current?.focus({ preventScroll: true });
+    composer.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+
+  const match = give && want ? trades.get(give)?.get(want) : undefined;
+  return (
+    <section
+      ref={composer}
+      tabIndex={-1}
+      className="trade-offer trade-composer"
+      aria-label="Trade with the bank"
+    >
+      <div className="trade-offer-title">
+        <span className="dot" style={{ background: PLAYER_COLORS[seat] }} />
+        Trade with the bank
+      </div>
+      <TradeSide
+        giving
+        hint="Pick a resource"
+        picks={give ? [give] : []}
+        busy={busy}
+        canPick={(r) => r !== give && trades.has(r)}
+        onPick={(r) => {
+          setGive(r);
+          if (want === r) setWant(null);
+        }}
+        onRemove={() => setGive(null)}
+        amount={(r) => trades.get(r)?.values().next().value?.give_amount}
+      />
+      <TradeSide
+        giving={false}
+        hint="Pick 1 card"
+        picks={want ? [want] : []}
+        busy={busy}
+        canPick={(r) =>
+          r !== want &&
+          (give ? !!trades.get(give)?.has(r) : [...trades.values()].some((w) => w.has(r)))
+        }
+        onPick={setWant}
+        onRemove={() => setWant(null)}
+      />
+      <TradeFooter
+        label={match?.label ?? (give ? "Pick a card to get" : "Pick a resource to give")}
+        ready={!!match}
+        busy={busy}
+        onSend={() => match && onPick(match.index)}
+        onCancel={onClose}
+      />
+    </section>
+  );
+}
+
 const EMPTY_TRADE: TradeDraft = { gives: [], wants: [] };
 
 function TradeComposer({
@@ -332,15 +501,17 @@ function TradeComposer({
   seat,
   busy,
   onPick,
+  onClose,
 }: {
   offers: DecodedAction[];
   seat: number;
   busy: boolean;
   onPick: (idx: number) => void;
+  /** Absent once the engine has started the trade: there's no way back. */
+  onClose?: () => void;
 }) {
   const [draft, setDraft] = useState(EMPTY_TRADE);
   const composer = useRef<HTMLElement>(null);
-  // The button that opened the picker disappears when the phase changes.
   useEffect(() => {
     composer.current?.focus({ preventScroll: true });
     composer.current?.scrollIntoView({ block: "nearest" });
@@ -368,50 +539,34 @@ function TradeComposer({
       </div>
       {(["gives", "wants"] as const).map((side) => {
         const giving = side === "gives";
-        const label = giving ? "You give" : "You get";
         const cards = draft[side];
         return (
-          <div key={side} role="group" aria-label={label} className="trade-picker">
-            <div className={`trade-row ${giving ? "give" : "get"}`}>
-              <span className="trade-arrow" aria-hidden>{giving ? "⬆" : "⬇"}</span>
-              <strong>{label}</strong>
-              <div className="trade-picks" aria-live="polite">
-                {!cards.length && (allowsPair(side) ? "Pick 1 or 2 cards" : "Pick 1 card")}
-                {cards.map((r, i) => (
-                  <button
-                    key={i}
-                    disabled={busy}
-                    aria-label={`Remove ${r} from ${label}`}
-                    onClick={() => setDraft({ ...draft, [side]: cards.filter((_, j) => j !== i) })}
-                  >
-                    {RESOURCE_GLYPHS[r]} {r} <span aria-hidden>×</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="trade-choices">
-              {BANK_RESOURCES.map((r) => (
-                <button
-                  key={r}
-                  disabled={busy || !canAdd(side, r)}
-                  onClick={() => setDraft({ ...draft, [side]: [...cards, r] })}
-                >
-                  <span className={`bank-card-${r}`} aria-hidden>{RESOURCE_GLYPHS[r]}</span>
-                  {r}
-                </button>
-              ))}
-            </div>
-          </div>
+          <TradeSide
+            key={side}
+            giving={giving}
+            hint={allowsPair(side) ? "Pick 1 or 2 cards" : "Pick 1 card"}
+            picks={cards}
+            busy={busy}
+            canPick={(r) => canAdd(side, r)}
+            onPick={(r) => setDraft({ ...draft, [side]: [...cards, r] })}
+            onRemove={(i) => setDraft({ ...draft, [side]: cards.filter((_, j) => j !== i) })}
+          />
         );
       })}
-      <button
-        className="trade-send"
-        aria-live="polite"
-        disabled={busy || !match}
-        onClick={() => match && onPick(match.index)}
-      >
-        {match?.label ?? (gives.length && wants.length ? "Add or change a card" : "Send offer")}
-      </button>
+      <TradeFooter
+        label={
+          match?.label ??
+          (!gives.length
+            ? "Pick a card to give"
+            : !wants.length
+              ? "Pick a card to get"
+              : "Add or change a card")
+        }
+        ready={!!match}
+        busy={busy}
+        onSend={() => match && onPick(match.index)}
+        onCancel={onClose}
+      />
     </section>
   );
 }
@@ -573,25 +728,34 @@ const ACTION_KIND_LABELS: Record<string, string> = {
   move_robber: "Move robber",
   steal_card: "Steal card",
   discard_resource: "Discard",
-  maritime_trade: "Maritime trade",
-  initiate_trade: "Offer a trade",
   accept_trade: "Accept the trade",
   reject_trade: "Reject the trade",
   select_trade_partner: "Pick a trade partner",
   end_turn: "End turn",
 };
 
+type TradePanel = "bank" | "players";
+
 function LegalActionsPanel({
   view,
   onPick,
+  openTrade,
+  onOpenTrade,
 }: {
   view: GameView;
   onPick: (idx: number) => void;
+  /** The trade panel already open, whose button is left out. */
+  openTrade: TradePanel | null;
+  onOpenTrade: (panel: TradePanel) => void;
 }) {
+  const canBankTrade = openTrade !== "bank" && bankTrades(view.legal_actions).size > 0;
+  const canOffer = openTrade !== "players" && offersAfterInitiate(view).length > 0;
   const byKind = new Map<string, DecodedAction[]>();
   for (const a of view.legal_actions) {
     // These actions have dedicated trade controls.
     if (
+      a.kind === "maritime_trade" ||
+      a.kind === "initiate_trade" ||
       a.kind === "broadcast_trade_offer" ||
       a.kind === "accept_trade" ||
       a.kind === "reject_trade" ||
@@ -603,11 +767,18 @@ function LegalActionsPanel({
     list.push(a);
     byKind.set(a.kind, list);
   }
-  if (byKind.size === 0) return null;
-  const total = Array.from(byKind.values()).reduce((n, l) => n + l.length, 0);
+  if (byKind.size === 0 && !canBankTrade && !canOffer) return null;
+  const total = Array.from(byKind.values()).reduce(
+    (n, l) => n + l.length,
+    Number(canBankTrade) + Number(canOffer),
+  );
   return (
     <div className="action-list">
       <h4>Available actions ({total})</h4>
+      {canBankTrade && (
+        <button onClick={() => onOpenTrade("bank")}>Trade with the bank</button>
+      )}
+      {canOffer && <button onClick={() => onOpenTrade("players")}>Offer a trade</button>}
       {Array.from(byKind.entries()).map(([kind, acts]) => {
         const label = ACTION_KIND_LABELS[kind] ?? kind;
         const onBoard = !NON_BOARD_KINDS.has(kind) && isBoardAction(acts[0]);
@@ -777,11 +948,17 @@ export function GamePage({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [muted, setMutedState] = useState(isMuted);
+  // Only matters on narrow screens, where the header controls collapse.
+  const [menuOpen, setMenuOpen] = useState(false);
+  // The trade panel the human opened, and at which position: any move since
+  // closes it.
+  const [tradeOpen, setTradeOpen] = useState<{ panel: TradePanel; at: string } | null>(null);
   const [hoveredHint, setHoveredHint] = useState<DecodedAction | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const pb = usePlayback(view);
 
   async function start(seat?: number) {
+    setMenuOpen(false);
     setBusy(true);
     setError(null);
     try {
@@ -811,17 +988,71 @@ export function GamePage({
     }
   }
 
+  /** Start a trade and send its offer in one go. */
+  async function sendOffer(idx: number) {
+    const initiate = view?.legal_actions.find((a) => a.kind === "initiate_trade");
+    if (!view || !initiate || busy) return;
+    setBusy(true);
+    setError(null);
+    let v = view;
+    try {
+      v = await driver.act(v, initiate.index);
+      v = await driver.act(v, idx);
+      setHoveredHint(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      // If only the first step went through, show where that left the game.
+      setView(v);
+      setBusy(false);
+    }
+  }
+
   // Auto-start a game on first load.
   useEffect(() => {
     if (!view) start();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Shown above the board, or in the menu on narrow screens.
+  const playbackSettings = (
+    <>
+      <span className="speed" title="Replay speed">
+        {([1, 2, 4] as Speed[]).map((s) => (
+          <button
+            key={s}
+            className={pb.speed === s ? "active" : undefined}
+            onClick={() => pb.setSpeed(s)}
+          >
+            {s}×
+          </button>
+        ))}
+      </span>
+      <button
+        onClick={() => {
+          setMuted(!muted);
+          setMutedState(!muted);
+        }}
+        title={muted ? "Unmute sounds" : "Mute sounds"}
+      >
+        {muted ? "🔇" : "🔊"}
+      </button>
+    </>
+  );
+
   return (
     <div className="app">
       <header>
         <h1>{title}</h1>
-        <div className="controls">
+        <button
+          className="menu-toggle"
+          aria-expanded={menuOpen}
+          aria-controls="game-menu"
+          onClick={() => setMenuOpen(!menuOpen)}
+        >
+          {menuOpen ? "✕ Close" : "☰ Menu"}
+        </button>
+        <div id="game-menu" className={`controls${menuOpen ? " open" : ""}`}>
           {controls}
           <button onClick={() => start()} disabled={busy}>
             New game (random seat)
@@ -831,6 +1062,7 @@ export function GamePage({
               New as P{s}
             </button>
           ))}
+          <span className="playback-controls in-menu">{playbackSettings}</span>
         </div>
       </header>
 
@@ -845,6 +1077,9 @@ export function GamePage({
           (playing ? pb.shown?.actor : undefined) ?? state.current_player;
         // Hold input until the replay has caught up with the server.
         const humanTurn = view.is_human_turn && !playing;
+        const position = `${view.game_id}-${historyLen}`;
+        const openTrade = tradeOpen?.at === position ? tradeOpen.panel : null;
+        // Listed by the engine only once a trade has been started.
         const offers = humanTurn
           ? view.legal_actions.filter((a) => a.kind === "broadcast_trade_offer")
           : [];
@@ -864,44 +1099,26 @@ export function GamePage({
                     🎲 {state.last_dice_roll}
                   </span>
                 )}
-                {!finished && showDebug && <PhaseLabel state={state} />}
                 {finished ? null : playing ? (
-                  <span>
-                    —{" "}
-                    {actor === view.human_seat ? "you" : `P${actor}`}{" "}
-                    playing…
+                  <span className="phase-text">
+                    {actor === view.human_seat ? "You" : `P${actor}`}:{" "}
+                    {replayPhaseText(state, actor)}
                   </span>
                 ) : view.is_human_turn ? (
-                  <span className="your-turn">— your turn</span>
+                  <span className="phase-text your-turn">
+                    Your turn: {yourPhaseText(state, view.human_seat, view.legal_actions)}
+                  </span>
                 ) : (
-                  <span>— bot thinking…</span>
+                  <span className="phase-text">Bot thinking…</span>
                 )}
+                {!finished && showDebug && <PhaseLabel state={state} />}
                 <span className="playback-controls">
                   {playing && (
                     <button onClick={pb.skip} title="Jump to the end of the replay">
                       Skip ⏭
                     </button>
                   )}
-                  <span className="speed" title="Replay speed">
-                    {([1, 2, 4] as Speed[]).map((s) => (
-                      <button
-                        key={s}
-                        className={pb.speed === s ? "active" : undefined}
-                        onClick={() => pb.setSpeed(s)}
-                      >
-                        {s}×
-                      </button>
-                    ))}
-                  </span>
-                  <button
-                    onClick={() => {
-                      setMuted(!muted);
-                      setMutedState(!muted);
-                    }}
-                    title={muted ? "Unmute sounds" : "Mute sounds"}
-                  >
-                    {muted ? "🔇" : "🔊"}
-                  </button>
+                  <span className="playback-settings">{playbackSettings}</span>
                 </span>
               </div>
               {finished && <WinnerBanner view={view} />}
@@ -937,15 +1154,40 @@ export function GamePage({
               {humanTurn && <OwnTradeOfferCard view={view} onPick={act} />}
               {offers.length > 0 && (
                 <TradeComposer
-                  key={`${view.game_id}-${historyLen}`}
+                  key={position}
                   offers={offers}
                   seat={view.human_seat}
                   busy={busy}
                   onPick={act}
                 />
               )}
+              {humanTurn && openTrade === "players" && (
+                <TradeComposer
+                  offers={offersAfterInitiate(view)}
+                  seat={view.human_seat}
+                  busy={busy}
+                  onPick={sendOffer}
+                  onClose={() => setTradeOpen(null)}
+                />
+              )}
+              {humanTurn && openTrade === "bank" && (
+                <BankTradeComposer
+                  legal={view.legal_actions}
+                  seat={view.human_seat}
+                  busy={busy}
+                  onPick={act}
+                  onClose={() => setTradeOpen(null)}
+                />
+              )}
               {humanTurn && showBotHints && <TopAiPanel view={view} onHover={setHoveredHint} />}
-              {humanTurn && <LegalActionsPanel view={view} onPick={act} />}
+              {humanTurn && (
+                <LegalActionsPanel
+                  view={view}
+                  onPick={act}
+                  openTrade={openTrade}
+                  onOpenTrade={(panel) => setTradeOpen({ panel, at: position })}
+                />
+              )}
               <ActionHistory view={view} historyLen={historyLen} />
             </aside>
           </div>

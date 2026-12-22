@@ -37,5 +37,6 @@
 20261212-111037                               # graph/entity-robber, 177 global features
 20261213-092119                               # graph/entity-robber, 4 actor layers
 20261217-081248                               # graph/entity-trade-shared, two-step offers
-20261218-161303                               # graph/entity-trade-shared, direct offers
+checkpoints/20261218-161303/actor_iter_1500.pt # graph/entity-trade-shared, direct offers
+checkpoints/20261218-161303/actor_iter_4000.pt # graph/entity-trade-shared, direct offers
 checkpoints/20261205-222940/actor_iter_900.pt # graph/entity-robber, best checkpoint of 222940

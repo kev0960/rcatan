@@ -24,6 +24,15 @@ body {
 }
 .top-nav a:hover { background: #eef2f7; }
 .top-nav a.active { background: #fff; border: 1px solid #cfd6e0; color: #222; font-weight: 600; }
+/* On narrow screens the game's menu holds the links instead (same breakpoint
+   as the menu in the game's stylesheet). The training page has no menu, so it
+   keeps them on top. */
+.top-nav.in-menu { display: none; }
+@media (max-width: 860px) {
+  .top-nav.above-game { display: none; }
+  .top-nav.in-menu { display: flex; flex-basis: 100%; margin: 0; padding: 0; }
+  .top-nav.in-menu a { padding: 8px 12px; }
+}
 
 /* ---------- training browser ---------- */
 .training-layout {

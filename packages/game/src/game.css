@@ -23,6 +23,7 @@ header h1 { margin: 0; font-size: 22px; }
 }
 .controls button:hover:not(:disabled) { background: #eef2f7; }
 .controls button:disabled { opacity: 0.5; cursor: not-allowed; }
+.menu-toggle { display: none; }
 
 .error {
   background: #ffe6e6;
@@ -50,6 +51,7 @@ header h1 { margin: 0; font-size: 22px; }
   flex-wrap: wrap;
   align-items: center;
 }
+.phase-debug { color: #6a7280; font-size: 12px; }
 .your-turn { color: #1a7f37; font-weight: 600; }
 .finished { color: #5e3aaf; font-weight: 600; }
 
@@ -285,6 +287,8 @@ header h1 { margin: 0; font-size: 22px; }
   font-size: 12px;
 }
 .playback-controls button:hover { background: #eef2f7; }
+.playback-settings { display: inline-flex; gap: 6px; align-items: center; }
+.playback-controls.in-menu { display: none; }
 .playback-controls .speed { display: inline-flex; }
 .playback-controls .speed button { border-radius: 0; margin-left: -1px; }
 .playback-controls .speed button:first-child { border-radius: 4px 0 0 4px; }
@@ -566,12 +570,41 @@ header h1 { margin: 0; font-size: 22px; }
    players as a compact 2×2 grid right under it. */
 @media (max-width: 860px) {
   .app { padding: 8px; }
-  header { flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
-  header h1 { font-size: 18px; }
-  .controls button { padding: 6px 8px; font-size: 12px; }
+  header { flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+  header h1 { font-size: 16px; }
+  .menu-toggle {
+    display: block;
+    margin-left: auto;
+    padding: 6px 10px;
+    font: inherit;
+    font-size: 13px;
+    color: inherit;
+    background: #fff;
+    border: 1px solid #cfd6e0;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .controls { display: none; }
+  .controls.open {
+    display: flex;
+    flex-basis: 100%;
+    align-items: center;
+    padding: 8px;
+    background: #fff;
+    border: 1px solid #cfd6e0;
+    border-radius: 6px;
+  }
+  .controls button { padding: 8px 10px; font-size: 13px; }
+  .playback-settings { display: none; }
+  .playback-controls.in-menu { display: flex; flex-basis: 100%; margin: 0; }
+  .playback-controls.in-menu button { padding: 8px 12px; font-size: 13px; }
   .layout { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .board-stage { align-self: center; }
-  .status { font-size: 13px; }
+  /* Always one line, and as tall with the Skip button as without. */
+  .status { font-size: 13px; flex-wrap: nowrap; min-height: 24px; }
+  .phase-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .phase-debug { display: none; }
+  .status .dice, .status .playback-controls { flex: none; }
   .sidebar { gap: 10px; }
   .players { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .player { padding: 6px 8px; min-width: 0; }
@@ -728,8 +761,11 @@ header h1 { margin: 0; font-size: 22px; }
 .trade-choices button:active:enabled { box-shadow: none; }
 .trade-choices button:disabled { box-shadow: none; color: #6a7280; }
 .trade-choices button:disabled span { filter: grayscale(1); opacity: 0.4; }
+.trade-footer { display: flex; gap: 8px; }
+.trade-composer .trade-back { min-height: 40px; padding: 0 16px; font-size: 14px; }
+.trade-back:hover:enabled { background: #eef2f7; }
 .trade-composer .trade-send {
-  width: 100%;
+  flex: 1;
   min-height: 40px;
   background: #24456e;
   color: white;

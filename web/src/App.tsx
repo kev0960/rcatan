@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { GamePage } from "@rcatan/game";
+import TopNav from "./TopNav";
 import { listCheckpoints, serverDriver } from "./api";
 
 /** The shared game screen, played against the Python server, with the
@@ -23,20 +24,23 @@ export default function App() {
       showBotHints
       showDebug
       controls={
-        <label className="checkpoint-select">
-          bot:
-          <select
-            value={checkpoint}
-            onChange={(e) => setCheckpoint(e.target.value)}
-          >
-            <option value="">latest</option>
-            {runs.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </select>
-        </label>
+        <>
+          <TopNav page="play" className="in-menu" />
+          <label className="checkpoint-select">
+            bot:
+            <select
+              value={checkpoint}
+              onChange={(e) => setCheckpoint(e.target.value)}
+            >
+              <option value="">latest</option>
+              {runs.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
       }
     />
   );
