@@ -3,9 +3,11 @@
 //! (`rcatan::encoding`) and the same JSON snapshot (`rcatan::view`), so an
 //! actor exported from training plays exactly as it does on the server.
 
+use rcatan::Action;
 use rcatan::Engine;
 use rcatan::NUM_ACTIONS;
 use rcatan::STATE_VEC_LEN;
+use rcatan::TradeOffer;
 use rcatan::action_to_index;
 use rcatan::index_to_action;
 use rcatan::state_to_vec;
@@ -56,6 +58,19 @@ impl Game {
         let mut mask = vec![0u8; NUM_ACTIONS];
         for action in &self.inner.get_actions()[0] {
             mask[action_to_index(action)] = 1;
+        }
+        mask
+    }
+
+    /// Legal proposals by catalog index, including before InitiateTrade.
+    /// The UI still selects actions using the ordinary two-step action mask.
+    #[wasm_bindgen(js_name = offerMask)]
+    pub fn offer_mask(&self) -> Vec<u8> {
+        let mut mask = vec![0; TradeOffer::COUNT];
+        for action in &self.inner.get_actions_with_direct_offers()[0] {
+            if let Action::BroadcastTradeOffer(offer) = action {
+                mask[offer.index()] = 1;
+            }
         }
         mask
     }

@@ -3,6 +3,7 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from catan_engine import Engine
 from torch import nn
 from torch.distributions import Categorical
@@ -36,6 +37,11 @@ from train.network_graph import (
     TRAINING_STATE_LENS,
     GraphActor,
     GraphCritic,
+)
+from train.network_multi_graph import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
+from train.network_multi_graph import (
+    MultiGraphActor,
+    MultiGraphCritic,
 )
 from train.network_transformer import TransformerActor
 from train.trade_metrics import rollout_metrics
@@ -87,6 +93,9 @@ EPSILON = 0.2
 MAX_GRAD_NORM = 2.0
 GAE_LAMBDA = 0.95
 ENTROPY_COEF = 0.01
+# Auxiliary hidden-state belief loss weight for MultiGraphActor: trains its
+# belief_head to predict opponents' privileged cards/devs/VP from P[:, 1:4].
+BELIEF_LOSS_COEF = 0.1
 
 
 # Direct offers: a trade offer is one decision instead of two. On for new
@@ -288,9 +297,20 @@ ACTOR_OUTPUT_SIZE = NUM_ACTIONS
 # RollFirstActor).
 LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS, LEGACY_NUM_ACTIONS)
 
-# Network architectures for actor and critic: "graph" or "ff" (feed-forward).
-NETWORKS = ("graph", "ff")
+# Network architectures for actor and critic: "graph", "multi_graph", or "ff".
+NETWORKS = ("graph", "multi_graph", "ff")
 DEFAULT_NETWORK = "graph"
+MULTI_GRAPH_HIDDEN_SIZE = 128
+MULTI_GRAPH_HEAD_DIM = 32
+
+
+def _multi_graph_heads(hidden_size: int) -> int:
+    if hidden_size <= 0 or hidden_size % MULTI_GRAPH_HEAD_DIM:
+        raise ValueError(
+            "multi_graph hidden_size must be a positive multiple of "
+            f"{MULTI_GRAPH_HEAD_DIM}, got {hidden_size}"
+        )
+    return hidden_size // MULTI_GRAPH_HEAD_DIM
 
 # How the graph actor turns the encoder's output into the 628 logits:
 # - "entity-trade-shared": proposals and responses share a trade evaluator
@@ -331,7 +351,7 @@ LEARNING_RATE = 1e-4
 # same schedule. 10x made the critic's predictions worse (explained_var_mc
 # about 0.04 lower) and the actor a few points weaker than 1x.
 CRITIC_LR_SCALE = 1.0
-CRITIC_PASSES = {"graph": 2, "ff": 4}
+CRITIC_PASSES = {"graph": 2, "multi_graph": 2, "ff": 4}
 
 
 def build_actor(
@@ -340,11 +360,33 @@ def build_actor(
     actor_head: str = DEFAULT_ACTOR_HEAD,
     state_len: int = ACTOR_INPUT_SIZE,
     num_actions: int = ACTOR_OUTPUT_SIZE,
+    hidden_size: int | None = None,
 ) -> nn.Module:
-    """Build the actor; layer count and the actor head apply only to graph.
+    """Build the actor; layer count applies to graph/multi_graph, actor_head
+    applies to graph, and hidden_size applies to multi_graph.
     `state_len` is the state the actor was trained on (see
     LOADABLE_STATE_LENS); it always runs on the current state. `num_actions`
     is the action space it outputs logits for (see LOADABLE_NUM_ACTIONS)."""
+    if network == "multi_graph":
+        if state_len != ACTOR_INPUT_SIZE:
+            raise ValueError(
+                f"multi_graph requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
+            )
+        if num_actions != ACTOR_OUTPUT_SIZE:
+            raise ValueError(
+                f"multi_graph requires num_actions={ACTOR_OUTPUT_SIZE}, got {num_actions}"
+            )
+        dim = MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
+        return MultiGraphActor(
+            torch.from_numpy(Engine.road_endpoints()),
+            torch.from_numpy(Engine.tile_nodes()),
+            torch.from_numpy(Engine.trade_offers()),
+            num_layers=num_layers,
+            dim=dim,
+            heads=_multi_graph_heads(dim),
+        )
+    if hidden_size is not None:
+        raise ValueError("hidden_size only applies to multi_graph networks")
     if network == "graph":
         if actor_head not in ACTOR_HEADS:
             raise ValueError(
@@ -375,7 +417,9 @@ def build_actor(
         )
     if network == "ff":
         return FeedForwardNN(input_size=state_len, output_size=num_actions)
-    raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
+    raise ValueError(
+        f"unknown network: {network!r} (expected {NETWORKS})"
+    )
 
 
 def critic_input_size(privileged: bool, state_len: int = ACTOR_INPUT_SIZE) -> int:
@@ -391,6 +435,19 @@ def build_critic(
     """A critic over the state, plus the privileged features if
     `privileged` (see CRITIC_PRIVILEGED)."""
     input_size = critic_input_size(privileged, state_len)
+    if network == "multi_graph":
+        if state_len != ACTOR_INPUT_SIZE:
+            raise ValueError(
+                f"multi_graph requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
+            )
+        dim = MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
+        return MultiGraphCritic(
+            torch.from_numpy(Engine.road_endpoints()),
+            torch.from_numpy(Engine.tile_nodes()),
+            dim=dim,
+            heads=_multi_graph_heads(dim),
+            privileged=privileged,
+        )
     if network == "graph":
         return GraphCritic(
             torch.from_numpy(Engine.road_endpoints()),
@@ -401,7 +458,9 @@ def build_critic(
         if hidden_size is not None:
             raise ValueError("critic_hidden_size only applies to graph networks")
         return FeedForwardNN(input_size=input_size, output_size=1)
-    raise ValueError(f"unknown network: {network!r} (expected 'graph' or 'ff')")
+    raise ValueError(
+        f"unknown network: {network!r} (expected {NETWORKS})"
+    )
 
 
 class RollFirstActor(nn.Module):
@@ -486,10 +545,26 @@ class DirectOfferActor(nn.Module):
         # Not persistent: derived from the state layout, not a learned weight.
         self.register_buffer("undo_initiate", undo, persistent=False)
 
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, state: torch.Tensor, offer_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
         # 1 in ProposeTrade and 0 elsewhere, so other states pass unchanged.
         proposing = state[:, PROPOSE_TRADE_PHASE : PROPOSE_TRADE_PHASE + 1]
-        return self.actor(state + proposing * self.undo_initiate)
+        main = state + proposing * self.undo_initiate
+        if offer_mask is not None:
+            return self.actor(main, offer_mask)
+        return self.actor(main)
+
+
+def uses_offer_mask(actor: nn.Module) -> bool:
+    if isinstance(actor, DirectOfferActor):
+        actor = actor.actor
+    return isinstance(actor, MultiGraphActor)
+
+
+def legal_offer_mask(engine: Engine) -> np.ndarray:
+    """Proposals available now or after InitiateTrade, excluding failed offers."""
+    return engine.get_action_mask(direct_offers=True)[:, TRADE_OFFERS]
 
 
 def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Module:
@@ -536,6 +611,7 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         checkpoint.get("actor_head", LEGACY_ACTOR_HEAD),
         state_len,
         num_actions,
+        hidden_size=checkpoint.get("hidden_size") if network == "multi_graph" else None,
     )
     actor.load_state_dict(state_dict)
     if num_actions == LEGACY_NUM_ACTIONS:
@@ -547,6 +623,24 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
     actor.to(device)
     actor.eval()
     return actor
+
+
+def argmax_actions(
+    actor: nn.Module,
+    states: np.ndarray,
+    masks: np.ndarray,
+    idx: np.ndarray,
+    offers: np.ndarray | None,
+) -> np.ndarray:
+    """Score a subset of games with two-step action selection."""
+    state = torch.as_tensor(states[idx], device=DEVICE)
+    if uses_offer_mask(actor):
+        assert offers is not None
+        logits = actor(state, torch.as_tensor(offers[idx], device=DEVICE))
+    else:
+        logits = actor(state)
+    mask = torch.as_tensor(masks[idx], device=DEVICE)
+    return logits.masked_fill(~mask, -torch.inf).argmax(dim=-1).cpu().numpy()
 
 
 def play_matches(
@@ -581,12 +675,9 @@ def play_matches(
     total_opp_vp = 0
     steps_since_start = np.zeros(num_matches, dtype=np.int64)
 
-    def argmax_actions(actor, states_np, masks_np, idx):
-        state_tensor = torch.tensor(states_np[idx]).float().to(DEVICE)
-        logits = actor(state_tensor)
-        mask_tensor = torch.tensor(masks_np[idx]).bool().to(DEVICE)
-        logits[~mask_tensor] = -float("inf")
-        return torch.argmax(logits, dim=-1).cpu().numpy()
+    need_offers = uses_offer_mask(actor) or (
+        opponent_actor is not None and uses_offer_mask(opponent_actor)
+    )
 
     was_training = actor.training
     opp_was_training = opponent_actor is not None and opponent_actor.training
@@ -601,6 +692,7 @@ def play_matches(
             while finished < num_matches:
                 states, players = engine.state()
                 masks = engine.get_action_mask()
+                offers = legal_offer_mask(engine) if need_offers else None
 
                 actions = np.zeros(num_matches, dtype=np.int64)
 
@@ -608,7 +700,7 @@ def play_matches(
                 trained_idx = np.where(is_trained)[0]
                 if trained_idx.size > 0:
                     actions[trained_idx] = argmax_actions(
-                        actor, states, masks, trained_idx
+                        actor, states, masks, trained_idx, offers
                     )
 
                 opp_idx = np.where(~is_trained)[0]
@@ -619,7 +711,7 @@ def play_matches(
                             actions[i] = rng.choice(valid)
                     else:
                         actions[opp_idx] = argmax_actions(
-                            opponent_actor, states, masks, opp_idx
+                            opponent_actor, states, masks, opp_idx, offers
                         )
 
                 rewards, ended_mask, final_vps = engine.step(actions.tolist())
@@ -755,6 +847,7 @@ class ResumeCheckpoint(NamedTuple):
     # Whether a trade offer is one decision (see DIRECT_OFFERS).
     direct_offers: bool
     config: dict | None = None
+    hidden_size: int | None = None
 
 
 def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
@@ -777,20 +870,30 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
     _reject_global_fusion(checkpoint, path)
     network = checkpoint.get("network", "ff")
     config = checkpoint.get("config") or {}
+    default_layers = MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
+    hidden_size = (
+        checkpoint.get("hidden_size", MULTI_GRAPH_HIDDEN_SIZE)
+        if network == "multi_graph"
+        else None
+    )
+    default_critic_width = (
+        hidden_size
+        if network == "multi_graph"
+        else (HIDDEN_SIZE if network == "graph" else None)
+    )
     return ResumeCheckpoint(
         path=path,
         network=network,
-        actor_layers=checkpoint.get("num_layers", NUM_LAYERS),
+        actor_layers=checkpoint.get("num_layers", default_layers),
         actor_head=checkpoint.get("actor_head", LEGACY_ACTOR_HEAD),
         state_len=checkpoint.get("state_len", ACTOR_INPUT_SIZE),
-        critic_hidden_size=checkpoint.get(
-            "critic_hidden_size", HIDDEN_SIZE if network == "graph" else None
-        ),
+        critic_hidden_size=checkpoint.get("critic_hidden_size", default_critic_width),
         critic_privileged=checkpoint.get(
             "critic_privileged", config.get("critic_privileged", False)
         ),
         direct_offers=checkpoint.get("direct_offers", False),
         config=checkpoint.get("config"),
+        hidden_size=hidden_size,
     )
 
 
@@ -820,6 +923,20 @@ class _DecisionIntervals(NamedTuple):
     discounts: np.ndarray  # gamma ** turns
 
 
+class _ActorWithAux(nn.Module):
+    """Thin module wrapper so `torch.compile(..., dynamic=True)` compiles
+    `MultiGraphActor.forward_with_aux` while sharing `self.actor`'s weights."""
+
+    def __init__(self, actor: MultiGraphActor):
+        super().__init__()
+        self.actor = actor
+
+    def forward(
+        self, state: torch.Tensor, offer_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.actor.forward_with_aux(state, offer_mask)
+
+
 class PPO:
     def __init__(
         self,
@@ -830,7 +947,7 @@ class PPO:
         gae_lambda: float = GAE_LAMBDA,
         critic_passes: int | None = None,
         actor_passes: int = ACTOR_PASSES,
-        actor_layers: int = NUM_LAYERS,
+        actor_layers: int | None = None,
         critic_lr_scale: float = CRITIC_LR_SCALE,
         actor_head: str = DEFAULT_ACTOR_HEAD,
         max_grad_norm: float | None = MAX_GRAD_NORM,
@@ -840,13 +957,27 @@ class PPO:
         critic_hidden_size: int | None = None,
         trade_proposal_entropy_coef: float = ENTROPY_COEF,
         direct_offers: bool = DIRECT_OFFERS,
+        hidden_size: int | None = None,
+        belief_loss_coef: float = BELIEF_LOSS_COEF,
     ):
         if state_len not in TRAINING_STATE_LENS.values():
             raise ValueError(
                 f"unsupported public state length for training: {state_len}"
             )
-        if network == "ff" and state_len != ACTOR_INPUT_SIZE:
+        if network != "graph" and state_len != ACTOR_INPUT_SIZE:
             raise ValueError("a shorter public state only applies to graph networks")
+        if actor_layers is None:
+            actor_layers = (
+                MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
+            )
+        if network == "multi_graph":
+            hidden_size = (
+                MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
+            )
+            if critic_hidden_size is None:
+                critic_hidden_size = hidden_size
+        elif hidden_size is not None:
+            raise ValueError("hidden_size only applies to multi_graph networks")
         if network == "graph" and critic_hidden_size is None:
             critic_hidden_size = HIDDEN_SIZE
         if advantage not in ADVANTAGES:
@@ -875,7 +1006,12 @@ class PPO:
             raise ValueError(
                 "trade_proposal_entropy_coef must be finite and nonnegative"
             )
+        if not 0 <= belief_loss_coef < float("inf"):
+            raise ValueError("belief_loss_coef must be finite and nonnegative")
         self.trade_proposal_entropy_coef = trade_proposal_entropy_coef
+        self.belief_loss_coef = (
+            belief_loss_coef if network == "multi_graph" else 0.0
+        )
         self.direct_offers = direct_offers
         self.actor_passes = actor_passes
         self.critic_passes = critic_passes
@@ -884,12 +1020,17 @@ class PPO:
         self.advantage = advantage
         self.gae_lambda = gae_lambda
         self.actor_layers = actor_layers
-        # The feed-forward actor has a single head.
+        self.hidden_size = hidden_size
+        # The feed-forward and multi_graph actors each have a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
         self.state_len = state_len
-        self.actor = build_actor(network, actor_layers, self.actor_head, state_len).to(
-            DEVICE
-        )
+        self.actor = build_actor(
+            network,
+            actor_layers,
+            self.actor_head,
+            state_len,
+            hidden_size=hidden_size,
+        ).to(DEVICE)
         # The actor as matches play it: on the two-step route (see
         # DirectOfferActor). Shares the actor's parameters.
         self.match_actor = (
@@ -911,6 +1052,18 @@ class PPO:
             self._critic = torch.compile(self.critic, dynamic=True)
         else:
             self._actor, self._critic = self.actor, self.critic
+        if network == "multi_graph" and self.belief_loss_coef > 0:
+            aux_actor = _ActorWithAux(self.actor)
+            self._actor_aux = (
+                torch.compile(aux_actor, dynamic=True) if compile else aux_actor
+            )
+        else:
+            self._actor_aux = None
+        # Collect privileged opponent features whenever either the critic or
+        # the actor's training-only belief head needs them.
+        self._collect_privileged = self.critic_privileged or (
+            self._actor_aux is not None
+        )
         self.engine = Engine(batch_size=batch_size, seed=SEED)
 
         # Keep the groups and Adam state across stage changes. The first
@@ -950,6 +1103,9 @@ class PPO:
         self.buf_rewards = []
         self.buf_game_ended_mask = []
         self.buf_masks = []
+        # Only two-step multi-graph rollouts need a separate proposal mask.
+        # With direct offers these bits are already in buf_masks.
+        self.buf_offer_masks = []
         # The privileged features per step, (B, PRIVILEGED_LEN), if the critic
         # is privileged. Kept apart from the states and joined per
         # micro-batch: storing whole critic inputs would copy every state.
@@ -966,8 +1122,10 @@ class PPO:
             "direct_offers": self.direct_offers,
             "config": self.config,
         }
-        if self.network == "graph":
+        if self.network in ("graph", "multi_graph"):
             metadata["critic_hidden_size"] = self.critic_hidden_size
+        if self.network == "multi_graph":
+            metadata["hidden_size"] = self.hidden_size
         return metadata
 
     def save_actor(self, path: str | Path) -> None:
@@ -1063,9 +1221,19 @@ class PPO:
                 f"{path} was trained on a {saved_len}-float state, "
                 f"but this run uses {self.state_len}"
             )
-        saved_width = checkpoint.get("critic_hidden_size", HIDDEN_SIZE)
+        if self.network == "multi_graph":
+            saved_dim = checkpoint.get("hidden_size", MULTI_GRAPH_HIDDEN_SIZE)
+            if saved_dim != self.hidden_size:
+                raise ValueError(
+                    f"{path} has hidden_size={saved_dim}, "
+                    f"but this run uses {self.hidden_size}"
+                )
+        default_saved_critic_width = (
+            self.hidden_size if self.network == "multi_graph" else HIDDEN_SIZE
+        )
+        saved_width = checkpoint.get("critic_hidden_size", default_saved_critic_width)
         if (
-            self.network == "graph"
+            self.network in ("graph", "multi_graph")
             and "critic" in checkpoint
             and saved_width != self.critic_hidden_size
         ):
@@ -1218,6 +1386,7 @@ class PPO:
     @torch.no_grad()
     def observe(self, steps: int):
         for step in tqdm(range(steps), desc="observe", leave=False):
+            offer_mask = self._two_step_offers()
             (
                 states,
                 players,
@@ -1230,7 +1399,7 @@ class PPO:
                 entropy,
                 privileged,
                 offer_entropies,
-            ) = self.step()
+            ) = self._step(offer_mask)
 
             self.buf_states.append(states)
             if privileged is not None:
@@ -1245,6 +1414,8 @@ class PPO:
             self.buf_rewards.append(rewards)
             self.buf_game_ended_mask.append(game_ended_mask)
             self.buf_masks.append(masks)
+            if offer_mask is not None:
+                self.buf_offer_masks.append(offer_mask)
 
     def train(self, mini_batch_size: int, micro_batch_size: int | None = None):
         """One PPO update on the collected buffer.
@@ -1310,10 +1481,15 @@ class PPO:
         flat_states = torch.stack(self.buf_states).flatten(0, 1)
         flat_privileged = (
             torch.stack(self.buf_privileged).flatten(0, 1)
-            if self.critic_privileged
+            if self._collect_privileged
             else None
         )
         flat_mask = torch.stack(self.buf_masks).flatten(0, 1)
+        flat_offer_mask = (
+            torch.stack(self.buf_offer_masks).flatten(0, 1)
+            if self.buf_offer_masks
+            else None
+        )
         diagnostics = rollout_metrics(
             actions,
             flat_mask,
@@ -1336,6 +1512,7 @@ class PPO:
         # next one.
         zero = torch.zeros((), device=DEVICE)
         sum_actor_loss = zero.clone()
+        sum_belief_loss = zero.clone()
         sum_critic_loss = zero.clone()
         sum_entropy = zero.clone()
         sum_loss = zero.clone()
@@ -1380,10 +1557,15 @@ class PPO:
                     weight = micro_idx.shape[0] / mb_len
 
                     mb_states = flat_states[micro_idx]
+                    mb_privileged = (
+                        flat_privileged[micro_idx]
+                        if flat_privileged is not None
+                        else None
+                    )
                     mb_critic_states = (
-                        mb_states
-                        if flat_privileged is None
-                        else torch.cat([mb_states, flat_privileged[micro_idx]], dim=-1)
+                        torch.cat([mb_states, mb_privileged], dim=-1)
+                        if self.critic_privileged
+                        else mb_states
                     )
                     mb_mask = flat_mask[micro_idx]
                     mb_actions = flat_actions[micro_idx]
@@ -1396,7 +1578,16 @@ class PPO:
                     # wait on the GPU to count the masked entries. Argument
                     # validation would too (it checks values on the CPU);
                     # collection keeps it.
-                    logits = self._actor(mb_states)
+                    mb_offers = (
+                        flat_offer_mask[micro_idx] if flat_offer_mask is not None else None
+                    )
+                    actor_inputs = self._actor_inputs(mb_states, mb_mask, mb_offers)
+                    if self._actor_aux is not None:
+                        logits, pred_priv = self._actor_aux(*actor_inputs)
+                        belief_loss = F.smooth_l1_loss(pred_priv, mb_privileged)
+                    else:
+                        logits = self._actor(*actor_inputs)
+                        belief_loss = None
                     if self.direct_offers:
                         logits, offer_log_probs = fold_offers(logits, mb_mask)
                     else:
@@ -1426,6 +1617,9 @@ class PPO:
                         self.trade_proposal_entropy_coef,
                         proposal_entropy,
                     )
+                    if belief_loss is not None:
+                        loss = loss + self.belief_loss_coef * belief_loss
+                        sum_belief_loss += belief_loss.detach() * weight
                     if train_critic:
                         # Value function fitting.
                         critic_loss = (
@@ -1491,6 +1685,7 @@ class PPO:
         self.buf_rewards.clear()
         self.buf_game_ended_mask.clear()
         self.buf_masks.clear()
+        self.buf_offer_masks.clear()
 
         return {
             "loss": sum_loss.item() / n_updates,
@@ -1511,6 +1706,11 @@ class PPO:
             "critic_grad_norm": sum_critic_grad_norm.item() / n_critic_updates,
             "critic_grad_norm_max": max_critic_grad_norm.item(),
             "actor_weight_norm": self.actor_weight_norm(),
+            **(
+                {"belief_loss": sum_belief_loss.item() / n_updates}
+                if self._actor_aux is not None
+                else {}
+            ),
             **diagnostics,
         }
 
@@ -1775,8 +1975,25 @@ class PPO:
 
         return out
 
+    def _two_step_offers(self) -> torch.Tensor | None:
+        if self.network == "multi_graph" and not self.direct_offers:
+            return torch.as_tensor(legal_offer_mask(self.engine), device=DEVICE)
+        return None
+
+    def _actor_inputs(self, states, masks, two_step_offers):
+        # Use identical offer context at collection and when recomputing log
+        # probabilities. The normal two-step mask hides offers until initiation.
+        if self.network != "multi_graph":
+            return (states,)
+        offers = masks[:, TRADE_OFFERS] if self.direct_offers else two_step_offers
+        assert offers is not None
+        return states, offers
+
     def step(self):
-        if self.critic_privileged:
+        return self._step(self._two_step_offers())
+
+    def _step(self, two_step_offers: torch.Tensor | None):
+        if self._collect_privileged:
             states, players, privileged = self.engine.state_with_privileged()
         else:
             states, players = self.engine.state()
@@ -1795,7 +2012,7 @@ class PPO:
         # it. Otherwise the critic would read the extra board features instead.
         public = np.ascontiguousarray(states[:, : self.state_len])
         state_tensor = torch.from_numpy(public).float().to(DEVICE)
-        logits = self._actor(state_tensor)
+        logits = self._actor(*self._actor_inputs(state_tensor, masks, two_step_offers))
 
         # Set invalid actions to -inf.
         if self.direct_offers:
@@ -1815,11 +2032,13 @@ class PPO:
             p_trade, offer_entropies = offer_entropy(dist, offer_log_probs)
             entropy = entropy - p_trade * offer_entropies
 
-        if self.critic_privileged:
+        if self._collect_privileged:
             privileged = torch.from_numpy(privileged).to(DEVICE)
-            value = self._critic(torch.cat([state_tensor, privileged], dim=-1))
         else:
             privileged = None
+        if self.critic_privileged:
+            value = self._critic(torch.cat([state_tensor, privileged], dim=-1))
+        else:
             value = self._critic(state_tensor)
 
         rewards, game_ended_mask, _ = self.engine.step(actions.cpu().numpy())

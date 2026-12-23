@@ -35,6 +35,9 @@ from train.ppo import (
     GAE_LAMBDA,
     LEARNING_RATE,
     MAX_GRAD_NORM,
+    MULTI_GRAPH_HEAD_DIM,
+    MULTI_GRAPH_HIDDEN_SIZE,
+    MULTI_GRAPH_NUM_LAYERS,
     NETWORKS,
     PPO,
     ResumeCheckpoint,
@@ -88,9 +91,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--network",
         choices=NETWORKS,
-        help="actor and critic architecture: graph (graph attention over the "
-        f"board) or ff (feed-forward) (default: {DEFAULT_NETWORK}, or the "
-        "resumed run's)",
+        help="actor and critic architecture: graph (road-only graph attention), "
+        "multi_graph (heterogeneous node/road/tile/player/resource graph), "
+        f"or ff (feed-forward) (default: {DEFAULT_NETWORK}, or the resumed run's)",
+    )
+    parser.add_argument(
+        "--hidden-size",
+        type=int,
+        help="entity width for --network multi_graph (also the default critic "
+        f"width). Must be a positive multiple of {MULTI_GRAPH_HEAD_DIM} "
+        f"(default: {MULTI_GRAPH_HIDDEN_SIZE}, or the resumed run's)",
     )
     parser.add_argument(
         "--global-features",
@@ -102,15 +112,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--critic-hidden-size",
         type=int,
-        help="width of the graph critic encoder and value head. Must be a "
-        f"positive multiple of {NUM_HEADS} (default: {HIDDEN_SIZE}, or the "
-        "resumed run's)",
+        help="width of the graph/multi_graph critic encoder and value head. "
+        f"Must be a positive multiple of {NUM_HEADS} (graph) or "
+        f"{MULTI_GRAPH_HEAD_DIM} (multi_graph) (default: {HIDDEN_SIZE} for graph, "
+        "--hidden-size for multi_graph, or the resumed run's)",
     )
     parser.add_argument(
         "--actor-layers",
         type=int,
-        help="attention layers in the graph actor; the critic keeps "
-        f"{NUM_LAYERS} (default: {NUM_LAYERS}, or the resumed run's)",
+        help="layers in the graph/multi_graph actor; the critic keeps "
+        f"{NUM_LAYERS} (default: {NUM_LAYERS} for graph, "
+        f"{MULTI_GRAPH_NUM_LAYERS} for multi_graph, or the resumed run's)",
     )
     parser.add_argument(
         "--actor-head",
@@ -332,6 +344,12 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.actor_layers is not None and args.actor_layers < 1:
         parser.error("--actor-layers must be at least 1")
+    if args.hidden_size is not None and (
+        args.hidden_size <= 0 or args.hidden_size % MULTI_GRAPH_HEAD_DIM
+    ):
+        parser.error(
+            f"--hidden-size must be a positive multiple of {MULTI_GRAPH_HEAD_DIM}"
+        )
     if args.critic_hidden_size is not None and (
         args.critic_hidden_size <= 0 or args.critic_hidden_size % NUM_HEADS
     ):
@@ -412,6 +430,8 @@ def resolve_network_settings(
 ) -> None:
     """Restore the saved architecture or use the defaults for a new run."""
     network = resume.network if resume else args.network or DEFAULT_NETWORK
+    if network != "multi_graph" and args.hidden_size is not None:
+        raise SystemExit("--hidden-size only applies to --network multi_graph")
     if network == "ff":
         graph_options = ("global_features", "critic_hidden_size")
         if not resume:
@@ -421,6 +441,19 @@ def resolve_network_settings(
                 raise SystemExit(
                     f"--{name.replace('_', '-')} only applies to --network graph"
                 )
+    elif network == "multi_graph":
+        if not resume and args.actor_head is not None:
+            raise SystemExit("--actor-head only applies to --network graph")
+        if args.global_features is not None:
+            raise SystemExit("--global-features only applies to --network graph")
+        if (
+            args.critic_hidden_size is not None
+            and args.critic_hidden_size % MULTI_GRAPH_HEAD_DIM
+        ):
+            raise SystemExit(
+                "--critic-hidden-size for multi_graph must be a positive "
+                f"multiple of {MULTI_GRAPH_HEAD_DIM}"
+            )
 
     if resume:
         if resume.state_len not in TRAINING_STATE_LENS.values():
@@ -432,6 +465,7 @@ def resolve_network_settings(
             "actor_layers": resume.actor_layers,
             "actor_head": resume.actor_head,
             "global_features": global_dim(resume.state_len),
+            "hidden_size": resume.hidden_size,
             "critic_hidden_size": resume.critic_hidden_size,
             # The offer scores were learned in a different phase.
             "direct_offers": resume.direct_offers,
@@ -447,10 +481,16 @@ def resolve_network_settings(
     else:
         args.network = network
         args.actor_head = args.actor_head or DEFAULT_ACTOR_HEAD
-        args.actor_layers = args.actor_layers or NUM_LAYERS
+        default_layers = (
+            MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
+        )
+        args.actor_layers = args.actor_layers or default_layers
         args.global_features = args.global_features or GLOBAL_DIM
         if args.network == "graph":
             args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
+        elif args.network == "multi_graph":
+            args.hidden_size = args.hidden_size or MULTI_GRAPH_HIDDEN_SIZE
+            args.critic_hidden_size = args.critic_hidden_size or args.hidden_size
         if args.direct_offers is None:
             args.direct_offers = DIRECT_OFFERS
     if args.critic_privileged is None:
@@ -682,6 +722,7 @@ def main():
         critic_hidden_size=args.critic_hidden_size,
         trade_proposal_entropy_coef=args.trade_proposal_entropy_coef,
         direct_offers=args.direct_offers,
+        hidden_size=args.hidden_size,
     )
     start_iter = 0
     if resume:
@@ -777,6 +818,10 @@ def main():
     if args.network == "graph":
         config["global_features"] = args.global_features
         config["critic_hidden_size"] = ppo.critic_hidden_size
+    elif args.network == "multi_graph":
+        config["hidden_size"] = ppo.hidden_size
+        config["critic_hidden_size"] = ppo.critic_hidden_size
+        config["belief_loss_coef"] = ppo.belief_loss_coef
     # Every checkpoint saved from here on carries the run's config.
     ppo.config = write_config(checkpoint_dir, config, start_iter)
     train_file, train_writer = _open_csv(
@@ -811,6 +856,7 @@ def main():
             # decay holds it back.
             "actor_weight_norm",
             *ROLLOUT_METRICS,
+            *(["belief_loss"] if ppo.belief_loss_coef > 0 else []),
             *(["trade_stage", "trade_lr"] if stages else []),
         ],
     )
@@ -844,7 +890,13 @@ def main():
                 f" (actor layers {args.actor_layers}, "
                 f"actor head: {ppo.actor_head}, globals: {args.global_features}, "
                 f"actor width: {HIDDEN_SIZE}, critic width: {ppo.critic_hidden_size})"
-                if args.network == "graph" else ""
+                if args.network == "graph"
+                else (
+                    f" (actor layers {args.actor_layers}, "
+                    f"actor width: {ppo.hidden_size}, critic width: {ppo.critic_hidden_size})"
+                    if args.network == "multi_graph"
+                    else ""
+                )
             )
             + f", compile: {args.compile}, "
             f"advantage: {args.advantage}"
@@ -894,6 +946,7 @@ def main():
                 ev=f"{metrics['explained_var']:.2f}",
                 ev_mc=f"{metrics['explained_var_mc']:.2f}",
                 actor_lr=f"{ppo.actor_lr:.2g}",
+                **({"belief": f"{metrics['belief_loss']:.4f}"} if "belief_loss" in metrics else {}),
                 **({"trade_lr": f"{ppo.trade_lr:.2g}"} if stage else {}),
                 kl=f"{metrics['approx_kl']:.4f}",
                 gnorm=f"{metrics['actor_grad_norm']:.2f}",
@@ -925,6 +978,11 @@ def main():
                     f"{ppo.vp_reward_scale:.4f}",
                     f"{metrics['actor_weight_norm']:.4f}",
                     *(f"{metrics[key]:.6f}" for key in ROLLOUT_METRICS),
+                    *(
+                        [f"{metrics['belief_loss']:.6f}"]
+                        if ppo.belief_loss_coef > 0
+                        else []
+                    ),
                     *([list(stages).index(stage) + 1, f"{ppo.trade_lr:.3g}"] if stage else []),
                 ]
             )

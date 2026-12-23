@@ -12,7 +12,13 @@ import { fileURLToPath } from "node:url";
 import { Game, initSync } from "@rcatan/engine-wasm";
 import { describe, expect, it } from "vitest";
 import type { GameView } from "../types";
-import { INITIATE_TRADE, NUM_ACTIONS } from "./actions";
+import {
+  ACCEPT_TRADE,
+  BROADCAST_TRADE_OFFER,
+  INITIATE_TRADE,
+  NUM_ACTIONS,
+  REJECT_TRADE,
+} from "./actions";
 import { LocalSession, type EngineLike, type Policy } from "./session";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -81,6 +87,35 @@ function firstDiff(a: unknown, b: unknown, path = "view"): string | null {
 
 initSync({
   module: readFileSync(join(root, "packages/engine-wasm/pkg/catan_engine_wasm_bg.wasm")),
+});
+
+it("shows the policy only the offers still legal after a rejection", async () => {
+  const engine = new Game(0);
+  try {
+    for (let i = 0; i < 100 && !engine.actionMask()[INITIATE_TRADE]; i++) {
+      engine.step(engine.actionMask().findIndex(Boolean));
+    }
+    const before = engine.offerMask();
+    engine.step(INITIATE_TRADE);
+    expect(engine.actionMask().slice(BROADCAST_TRADE_OFFER, ACCEPT_TRADE)).toEqual(before);
+    const rejected = before.findIndex(Boolean);
+    engine.step(BROADCAST_TRADE_OFFER + rejected);
+    while (engine.actionMask()[REJECT_TRADE]) engine.step(REJECT_TRADE);
+    const expected = before.slice();
+    expected[rejected] = 0;
+    let seen: Uint8Array | undefined;
+    const policy: Policy = {
+      needsOfferMask: true,
+      async logits(_, offers) {
+        seen = offers;
+        return new Float32Array(NUM_ACTIONS);
+      },
+    };
+    await LocalSession.create("local", engine, policy, engine.currentPlayer());
+    expect(seen).toEqual(expected);
+  } finally {
+    engine.free();
+  }
 });
 
 describe("LocalSession matches the server's GameSession", () => {

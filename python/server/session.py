@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from catan_engine import Engine
+from train.ppo import legal_offer_mask, uses_offer_mask
 
 from .actions import decode_action
 from .bot import Bot, RandomBot
@@ -73,6 +74,13 @@ class GameSession:
         mask = self.engine.get_action_mask()[0]
         return list(states[0]), list(mask)
 
+    def _bot_context(self) -> dict[str, Any]:
+        # The UI uses two-step actions, but the policy scores available
+        # proposals before it decides whether to initiate a trade.
+        if isinstance(self.bot, Bot) and uses_offer_mask(self.bot.actor):
+            return {"offer_mask": legal_offer_mask(self.engine)[0]}
+        return {}
+
     def _advance_until_human_or_end(self) -> None:
         """Run AI turns until it is the human's turn (or the game ends).
         Records each AI action in `last_ai_actions` for the next client view."""
@@ -81,7 +89,7 @@ class GameSession:
             if self._current_player() == self.human_seat:
                 return
             state, mask = self._state_and_mask()
-            action_index = self.bot.pick_argmax(state, mask)
+            action_index = self.bot.pick_argmax(state, mask, **self._bot_context())
             entry, ended = self._step(action_index)
             self.last_ai_actions.append(entry)
             if ended:
@@ -228,7 +236,7 @@ class GameSession:
             ]
             top_ai_moves = [
                 {**decode_action(idx, self.human_seat), "logit": logit}
-                for idx, logit in self.bot.top_k(state, mask, k=3)
+                for idx, logit in self.bot.top_k(state, mask, k=3, **self._bot_context())
             ]
         return {
             "game_id": self.game_id,

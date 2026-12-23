@@ -184,13 +184,14 @@ def play_tables(
     import torch
 
     from catan_engine import Engine
-    from train.ppo import DEVICE
+    from train.ppo import argmax_actions, legal_offer_mask, uses_offer_mask
 
     num_tables = len(tables)
     batch = num_tables * games
     # The engine seeds its whole batch from one number, so combine the
     # tables' seeds into one: the same tables reproduce the same games.
     engine = Engine(batch_size=batch, seed=stable_int(*seeds))
+    need_offers = any(uses_offer_mask(actor) for actor in actors)
 
     # seat_actor[b, s]: index into `actors` of the network in seat s of game b.
     # seat_slot[b, s]: that network's position (0-3) in its table's list.
@@ -218,15 +219,12 @@ def play_tables(
         while not done.all():
             states, players = engine.state()
             masks = engine.get_action_mask()
+            offers = legal_offer_mask(engine) if need_offers else None
             actions = np.zeros(batch, dtype=np.int64)
             to_move = seat_actor[game_idx, players]
             for a in np.unique(to_move[~done]):
                 idx = np.flatnonzero((to_move == a) & ~done)
-                state = torch.as_tensor(states[idx]).float().to(DEVICE)
-                logits = actors[a](state)
-                mask = torch.as_tensor(masks[idx]).bool().to(DEVICE)
-                logits[~mask] = -float("inf")
-                actions[idx] = torch.argmax(logits, dim=-1).cpu().numpy()
+                actions[idx] = argmax_actions(actors[a], states, masks, idx, offers)
             # Finished slots restart a new game; give them any legal move.
             for b in np.flatnonzero(done):
                 actions[b] = np.flatnonzero(masks[b])[0]

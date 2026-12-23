@@ -28,24 +28,35 @@ class Bot:
 
     @torch.no_grad()
     def _masked_logits(
-        self, state: list[float], mask: list[bool]
+        self, state: list[float], mask: list[bool], offer_mask: np.ndarray | None = None
     ) -> torch.Tensor:
         s = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
         m = torch.tensor(mask, dtype=torch.bool, device=self.device).unsqueeze(0)
-        logits = self.actor(s)
+        if offer_mask is None:
+            logits = self.actor(s)
+        else:
+            offers = torch.as_tensor(offer_mask, device=self.device).unsqueeze(0)
+            logits = self.actor(s, offers)
         logits[~m] = float("-inf")
         return logits.squeeze(0)
 
-    def pick_argmax(self, state: list[float], mask: list[bool]) -> int:
-        logits = self._masked_logits(state, mask)
+    def pick_argmax(
+        self, state: list[float], mask: list[bool], *, offer_mask: np.ndarray | None = None
+    ) -> int:
+        logits = self._masked_logits(state, mask, offer_mask)
         return int(torch.argmax(logits).item())
 
     def top_k(
-        self, state: list[float], mask: list[bool], k: int = 3
+        self,
+        state: list[float],
+        mask: list[bool],
+        k: int = 3,
+        *,
+        offer_mask: np.ndarray | None = None,
     ) -> list[tuple[int, float]]:
         """Return up to `k` (action_index, logit) pairs in descending order.
         Skips masked-out actions; if fewer than k are legal, returns fewer."""
-        logits = self._masked_logits(state, mask)
+        logits = self._masked_logits(state, mask, offer_mask)
         finite = torch.isfinite(logits)
         n_legal = int(finite.sum().item())
         if n_legal == 0:

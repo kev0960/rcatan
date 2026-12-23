@@ -33,10 +33,15 @@ function policyFor(modelUrl: string): Promise<Policy> {
       const width = meta?.isTensor ? meta.shape[1] : undefined;
       const stateLen = typeof width === "number" ? width : undefined;
       return {
-        async logits(full: Float32Array) {
+        needsOfferMask: session.inputNames.includes("offer_mask"),
+        async logits(full: Float32Array, offerMask?: Uint8Array) {
           const state = stateLen === undefined ? full : full.subarray(0, stateLen);
           const input = new ort.Tensor("float32", state, [1, state.length]);
-          const out = await session.run({ state: input });
+          const feeds: Record<string, ort.Tensor> = { state: input };
+          if (offerMask) {
+            feeds.offer_mask = new ort.Tensor("bool", offerMask, [1, offerMask.length]);
+          }
+          const out = await session.run(feeds);
           return out.logits.data as Float32Array;
         },
       };

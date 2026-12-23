@@ -5,8 +5,9 @@
 
 Each run's actor becomes `<out>/<run>.onnx`, taking the engine's state
 vector (float32 [batch, STATE_LEN]) and returning raw logits (float32
-[batch, NUM_ACTIONS]); the client masks illegal actions itself, like the
-server's bot. `<out>/index.json` lists the exported models for the client's
+[batch, NUM_ACTIONS]). Multi-graph models also take `offer_mask` (bool
+[batch, 320]) for scoring proposals. The client masks illegal actions
+itself. `<out>/index.json` lists the exported models for the client's
 picker, the first run named being the default.
 
 Only the runs named are exported: nothing is published by accident. Every
@@ -28,25 +29,31 @@ from catan_engine import Engine
 
 from server.app import resolve_checkpoint
 
-from .ppo import ACTOR_INPUT_SIZE, load_actor
+from .ppo import ACTOR_INPUT_SIZE, legal_offer_mask, load_actor, uses_offer_mask
 
 # Largest logit difference allowed between PyTorch and ONNX Runtime. Only
 # the argmax matters for play, but a loose bound would hide real bugs.
 TOLERANCE = 1e-3
 
 
-def sample_states(num: int, seed: int) -> np.ndarray:
+def sample_inputs(num: int, seed: int, with_offers: bool) -> dict[str, np.ndarray]:
     """States from random-move games: setup, robber and late-game positions,
     not just the empty board."""
     engine = Engine(batch_size=1, seed=seed)
     rng = np.random.default_rng(seed)
     states = []
+    offers = []
     while len(states) < num:
         s, _ = engine.state()
         states.append(s[0].copy())
+        if with_offers:
+            offers.append(legal_offer_mask(engine)[0])
         mask = engine.get_action_mask()[0]
         engine.step([int(rng.choice(np.flatnonzero(mask)))])
-    return np.stack(states).astype(np.float32)
+    inputs = {"state": np.stack(states).astype(np.float32)}
+    if with_offers:
+        inputs["offer_mask"] = np.stack(offers)
+    return inputs
 
 
 def export_run(run: str, out_dir: Path) -> dict:
@@ -56,25 +63,25 @@ def export_run(run: str, out_dir: Path) -> dict:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     actor = load_actor(path, device="cpu")
     out = out_dir / f"{run}.onnx"
-    example = torch.zeros(1, ACTOR_INPUT_SIZE)
+    inputs = sample_inputs(400, zlib.crc32(run.encode()), uses_offer_mask(actor))
+    tensors = tuple(torch.from_numpy(x) for x in inputs.values())
     torch.onnx.export(
         actor,
-        (example,),
+        tuple(x[:1] for x in tensors),
         str(out),
-        input_names=["state"],
+        input_names=list(inputs),
         output_names=["logits"],
-        dynamic_axes={"state": {0: "batch"}, "logits": {0: "batch"}},
+        dynamic_axes={name: {0: "batch"} for name in [*inputs, "logits"]},
         opset_version=17,
         dynamo=False,
     )
 
     import onnxruntime as ort
 
-    states = sample_states(400, seed=zlib.crc32(run.encode()))
     session = ort.InferenceSession(str(out), providers=["CPUExecutionProvider"])
-    got = session.run(None, {"state": states})[0]
+    got = session.run(None, inputs)[0]
     with torch.no_grad():
-        want = actor(torch.from_numpy(states)).numpy()
+        want = actor(*tensors).numpy()
     diff = float(np.abs(got - want).max())
     argmax_agree = float((got.argmax(1) == want.argmax(1)).mean())
     if diff > TOLERANCE:

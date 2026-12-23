@@ -27,6 +27,8 @@ export interface EngineLike {
   stateVector(): Float32Array;
   /** 1 for every legal action index. */
   actionMask(): Uint8Array;
+  /** Legal proposals, including the options behind InitiateTrade. */
+  offerMask(): Uint8Array;
   /** True if the action ended the game (the engine then resets). */
   step(actionIndex: number): boolean;
   fullStateJson(): string;
@@ -35,7 +37,8 @@ export interface EngineLike {
 
 /** The trained actor: raw logits for every action index. */
 export interface Policy {
-  logits(state: Float32Array): Promise<Float32Array>;
+  needsOfferMask?: boolean;
+  logits(state: Float32Array, offerMask?: Uint8Array): Promise<Float32Array>;
 }
 
 function legalIndices(mask: Uint8Array): number[] {
@@ -71,7 +74,8 @@ async function ranked(
   policy: Policy,
   engine: EngineLike,
 ): Promise<Array<{ index: number; logit: number }>> {
-  const logits = withTradeLogits(await policy.logits(engine.stateVector()));
+  const offers = policy.needsOfferMask ? engine.offerMask() : undefined;
+  const logits = withTradeLogits(await policy.logits(engine.stateVector(), offers));
   return legalIndices(engine.actionMask())
     .map((index) => ({ index, logit: logits[index] }))
     .sort((a, b) => b.logit - a.logit || a.index - b.index);
