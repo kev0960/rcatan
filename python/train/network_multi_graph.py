@@ -1,9 +1,5 @@
 """Multi-graph (heterogeneous entity) policy and value networks for PPO.
 
-===========================================================================
-ASSIGNMENT OVERVIEW — MultiGraphActor & MultiGraphCritic
-===========================================================================
-
 This file is a structured implementation skeleton for a multi-graph Catan
 network (`--network multi_graph`) designed to beat `train/network_graph.py`
 in playing strength (Elo), especially on full-board planning, Longest Road,
@@ -67,10 +63,6 @@ Architecture at a glance (per game; seat 0 is always the acting player):
       -> Privileged 33 floats routed directly into P[1..3] and R[0..4]
       -> HL-Gauss 51-bin distributional value head over [-1.3, +2.1]
       -> Shared 4-player win-probability head over P[0..3]
-
-Recommended implementation order:
-  Part 1 -> Part 2 -> Part 3 -> Part 4 -> Part 5 -> Part 6
-  -> Part 7 -> Part 8 -> Part 9 -> Unit tests (Part 10 checklist at bottom)
 
 See `state_to_vec` and `action_to_index` in `crates/engine/src/encoding.rs`
 and `privileged_to_vec` in `crates/engine_py/src/lib.rs` for exact layouts.
@@ -353,16 +345,6 @@ def build_line_graph_tables(
             and `road_adj_roads[r, k]` (padded with 0).
         road_adj_valid: (72, 4) bool. False for padding slots (coastal roads have
             2 or 3 adjacent roads; interior roads have 4).
-
-    TODO (Part 1b):
-        1. For each node n in 0..53, collect the list of roads incident to n.
-        2. For each road r with endpoints (u, v):
-           - Every other road r' != r incident to u shares node u with r.
-           - Every other road r' != r incident to v shares node v with r.
-           - Store up to 4 `(r', shared_node)` pairs in `road_adj_roads[r]` and
-             `road_adj_shared_node[r]`, marking `road_adj_valid[r, :k] = True`.
-        3. Assert every road has 2, 3, or 4 adjacent roads, and no road is adjacent
-           to itself.
     """
 
     road_adj_roads = torch.zeros(
@@ -416,9 +398,6 @@ def build_maritime_offers() -> torch.Tensor:
             Note: slots where `give_r == want_r` are never legal in the engine,
             so leaving them with both slots set (or zero) is harmless; the action
             mask always excludes them.
-
-    TODO (Part 1c):
-        Populate and return the (75, 2, 5) float32 tensor in exact engine order.
     """
 
     terms = torch.zeros((75, 2, 5), dtype=torch.float32)
@@ -453,11 +432,6 @@ def build_active_trade_offers(
         active_indices: (120,) long indices into [0, 320).
         active_offers: (120, 2, 5) float32 integer card counts (0, 1, or 2).
 
-    TODO (Part 1d):
-        1. Convert `offers` to float32 and verify shape == (NUM_TRADE_OFFERS, 2, 5).
-        2. Find rows where `gives.sum(-1) <= 2` and `wants.sum(-1) <= 2`.
-        3. Assert exactly NUM_ACTIVE_TRADE_OFFERS (120) rows match, and return
-           `(active_indices, offers[active_indices])`.
     """
     offers = torch.as_tensor(offers, dtype=torch.float32)
 
