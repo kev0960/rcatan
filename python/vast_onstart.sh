@@ -12,30 +12,45 @@
 # Start training with `uv run --no-sync python -m train` so catan-engine isn't
 # rebuilt on every launch.
 
-# The CUDA images bundle their own libcuda (/usr/local/cuda/compat), which the
-# loader prefers over the host driver's. If the bundled one is newer than the
-# driver, CUDA fails on GeForce cards with error 804 and torch sees no GPU. Put
-# the host's first, here and in later SSH shells.
-use_host_libcuda() {
-    local lib_dir=/usr/lib/x86_64-linux-gnu
-    [ -e "$lib_dir/libcuda.so.1" ] || return 0
-    export LD_LIBRARY_PATH=$lib_dir
-    local line="export LD_LIBRARY_PATH=$lib_dir"
-    grep -qxF "$line" "$HOME/.bashrc" 2>/dev/null || echo "$line" >>"$HOME/.bashrc"
-}
-
-# The trainer falls back to the CPU without an error, so catch that here.
-check_gpu() {
-    if ! .venv/bin/python -c '
+# The trainer falls back to the CPU without an error, so verify a real CUDA
+# op works before marking setup done.
+gpu_works() {
+    .venv/bin/python -c '
 import torch
 torch.cuda.init()
 x = torch.ones(8, 8, device="cuda")
 assert (x @ x).sum().item() == 512
 print("GPU OK:", torch.cuda.get_device_name())
-'; then
-        echo "ERROR: torch cannot use the GPU; training would run on the CPU." >&2
-        return 1
+'
+}
+
+# The CUDA images bundle their own libcuda (/usr/local/cuda/compat), which the
+# loader prefers over the host driver's. If the bundled one is newer than the
+# driver, CUDA fails on GeForce cards with error 804 and torch sees no GPU.
+# Disable the compat dir at the loader level only when the default check fails,
+# so datacenter GPUs that rely on forward compatibility keep working and every
+# shell (including non-interactive SSH) sees the host libcuda.
+disable_cuda_compat() {
+    local moved=0 d
+    for d in /usr/local/cuda/compat /usr/local/cuda-*/compat; do
+        [ -d "$d" ] || continue
+        rm -rf "${d}.disabled"
+        mv "$d" "${d}.disabled"
+        moved=1
+    done
+    (( moved )) || return 1
+    ldconfig
+}
+
+check_gpu() {
+    if gpu_works; then
+        return 0
     fi
+    if disable_cuda_compat && gpu_works; then
+        return 0
+    fi
+    echo "ERROR: torch cannot use the GPU; training would run on the CPU." >&2
+    return 1
 }
 
 # In a function, so bash has read the whole script before running any of it:
@@ -71,7 +86,6 @@ main() {
     # the newest version that requires-python allows.
     uv sync --locked --python 3.14
 
-    use_host_libcuda
     check_gpu
     touch /workspace/SETUP_DONE
 }
