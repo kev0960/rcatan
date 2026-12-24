@@ -353,6 +353,10 @@ LEARNING_RATE = 1e-4
 # about 0.04 lower) and the actor a few points weaker than 1x.
 CRITIC_LR_SCALE = 1.0
 CRITIC_PASSES = {"graph": 2, "multi_graph": 2, "ff": 4}
+# Batch size for scoring the collected rollout with the fixed critic before GAE
+# and the PPO update (see `PPO._score_values`). Large enough to saturate the
+# GPU without holding a huge activation spike alongside the rollout buffer.
+VALUE_BATCH_SIZE = 2048
 
 
 def build_actor(
@@ -1114,7 +1118,6 @@ class PPO:
         self.buf_entropies = []
         self.buf_offer_entropies = []
         self.buf_log_probs = []
-        self.buf_values = []
         self.buf_rewards = []
         self.buf_game_ended_mask = []
         self.buf_masks = []
@@ -1398,14 +1401,13 @@ class PPO:
     # Collection never backpropagates, so skip building autograd graphs.
     @torch.no_grad()
     def observe(self, steps: int):
-        for step in tqdm(range(steps), desc="observe", leave=False):
+        for _ in tqdm(range(steps), desc="observe", leave=False):
             offer_mask = self._two_step_offers()
             (
                 states,
                 players,
                 actions,
                 log_probs,
-                value,
                 rewards,
                 game_ended_mask,
                 masks,
@@ -1423,12 +1425,30 @@ class PPO:
             if offer_entropies is not None:
                 self.buf_offer_entropies.append(offer_entropies)
             self.buf_log_probs.append(log_probs)
-            self.buf_values.append(value)
             self.buf_rewards.append(rewards)
             self.buf_game_ended_mask.append(game_ended_mask)
             self.buf_masks.append(masks)
             if offer_mask is not None:
                 self.buf_offer_masks.append(offer_mask)
+
+    @torch.no_grad()
+    def _score_values(
+        self,
+        flat_states: torch.Tensor,
+        flat_privileged: torch.Tensor | None,
+        batch_size: int = VALUE_BATCH_SIZE,
+    ) -> torch.Tensor:
+        """Score every collected state with the fixed pre-update critic."""
+        n = flat_states.shape[0]
+        values = torch.empty(n, device=flat_states.device, dtype=torch.float32)
+        for start in range(0, n, batch_size):
+            end = start + batch_size
+            states = flat_states[start:end]
+            if self.critic_privileged:
+                assert flat_privileged is not None
+                states = torch.cat([states, flat_privileged[start:end]], dim=-1)
+            values[start:end] = self._critic(states).squeeze(-1)
+        return values
 
     def train(self, mini_batch_size: int, micro_batch_size: int | None = None):
         """One PPO update on the collected buffer.
@@ -1456,11 +1476,60 @@ class PPO:
                 f"micro_batch_size={micro_batch_size} must be between 1 and "
                 f"mini_batch_size={mini_batch_size}"
             )
-        # stack(values) is (T, B, 1)
-        values = torch.stack(self.buf_values).squeeze(-1).to(DEVICE)
+        T = len(self.buf_states)
+        B = self.buf_states[0].shape[0]
+
+        # Stack (T, B, ...) rollout buffers and merge time and game dims into
+        # (T * B, ...) in (t, b) order; `.view(T, B)` reverses this below.
+        # Release the per-step lists right away so both copies don't sit in
+        # VRAM during value scoring and updates.
+        flat_log_probs_old = torch.stack(self.buf_log_probs).flatten(0, 1)
+        # Categorical validation would sync twice per step. Check the sampled
+        # log probabilities once per rollout before consuming any buffers.
+        if not torch.isfinite(flat_log_probs_old).all():
+            raise ValueError("Non-finite action log probabilities in PPO rollout")
+        self.buf_log_probs.clear()
+
+        flat_states = torch.stack(self.buf_states).flatten(0, 1)
+        self.buf_states.clear()
+
+        flat_privileged = (
+            torch.stack(self.buf_privileged).flatten(0, 1)
+            if self._collect_privileged
+            else None
+        )
+        self.buf_privileged.clear()
+
+        flat_mask = torch.stack(self.buf_masks).flatten(0, 1)
+        self.buf_masks.clear()
+
+        flat_offer_mask = (
+            torch.stack(self.buf_offer_masks).flatten(0, 1)
+            if self.buf_offer_masks
+            else None
+        )
+        self.buf_offer_masks.clear()
+
+        actions = torch.stack(self.buf_actions)
+        self.buf_actions.clear()
+
+        diagnostics = rollout_metrics(
+            actions,
+            flat_mask,
+            torch.stack(self.buf_entropies),
+            torch.as_tensor(self.engine.get_action_mask(), device=DEVICE),
+            offer_entropy=(
+                torch.stack(self.buf_offer_entropies) if self.direct_offers else None
+            ),
+        )
+        self.buf_entropies.clear()
+        self.buf_offer_entropies.clear()
+
+        # Score the collected states with the fixed critic in large chunks
+        # instead of once per collection step.
+        values = self._score_values(flat_states, flat_privileged).view(T, B)
 
         # Both return estimators use the same per-player reward intervals.
-        actions = torch.stack(self.buf_actions)
         intervals = self._decision_intervals(actions)
         mc_returns = torch.from_numpy(self.compute_discounted_rewards(intervals)).to(
             DEVICE
@@ -1478,8 +1547,12 @@ class PPO:
             returns = mc_returns
             advantages = returns - values
 
+        self.buf_players.clear()
+        self.buf_rewards.clear()
+        self.buf_game_ended_mask.clear()
+
         # How much of the target variance the critic explained, using the
-        # values predicted while collecting (before training on this batch).
+        # values predicted before training on this batch.
         # 1 = perfect, 0 = no better than predicting the mean. GAE targets are
         # built partly from the critic's own values, so against them this
         # flatters the critic and is not comparable across the two modes.
@@ -1491,30 +1564,7 @@ class PPO:
 
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-        flat_states = torch.stack(self.buf_states).flatten(0, 1)
-        flat_privileged = (
-            torch.stack(self.buf_privileged).flatten(0, 1)
-            if self._collect_privileged
-            else None
-        )
-        flat_mask = torch.stack(self.buf_masks).flatten(0, 1)
-        flat_offer_mask = (
-            torch.stack(self.buf_offer_masks).flatten(0, 1)
-            if self.buf_offer_masks
-            else None
-        )
-        diagnostics = rollout_metrics(
-            actions,
-            flat_mask,
-            torch.stack(self.buf_entropies),
-            torch.as_tensor(self.engine.get_action_mask(), device=DEVICE),
-            offer_entropy=(
-                torch.stack(self.buf_offer_entropies) if self.direct_offers else None
-            ),
-        )
         flat_actions = actions.flatten(0, 1)
-        flat_log_probs_old = torch.stack(self.buf_log_probs).flatten(0, 1)
-
         flat_returns = returns.flatten(0, 1)
         flat_advantages = advantages.flatten(0, 1)
 
@@ -1587,10 +1637,6 @@ class PPO:
                     mb_advantages = flat_advantages[micro_idx]
 
                     # Computing the pi_theta (a_t | s_t) on the updated actor
-                    # masked_fill, unlike boolean-index assignment, doesn't
-                    # wait on the GPU to count the masked entries. Argument
-                    # validation would too (it checks values on the CPU);
-                    # collection keeps it.
                     mb_offers = (
                         flat_offer_mask[micro_idx] if flat_offer_mask is not None else None
                     )
@@ -1686,19 +1732,6 @@ class PPO:
                     self.critic_optimizer.step()
                     n_critic_updates += 1
                 n_updates += 1
-
-        self.buf_states.clear()
-        self.buf_privileged.clear()
-        self.buf_players.clear()
-        self.buf_actions.clear()
-        self.buf_entropies.clear()
-        self.buf_offer_entropies.clear()
-        self.buf_log_probs.clear()
-        self.buf_values.clear()
-        self.buf_rewards.clear()
-        self.buf_game_ended_mask.clear()
-        self.buf_masks.clear()
-        self.buf_offer_masks.clear()
 
         return {
             "loss": sum_loss.item() / n_updates,
@@ -2032,7 +2065,7 @@ class PPO:
             logits, offer_log_probs = fold_offers(logits, masks)
         else:
             logits[~masks] = -float("inf")
-        dist = Categorical(logits=logits)
+        dist = Categorical(logits=logits, validate_args=False)
 
         # (batch_size,)
         actions = dist.sample()
@@ -2049,10 +2082,6 @@ class PPO:
             privileged = torch.from_numpy(privileged).to(DEVICE)
         else:
             privileged = None
-        if self.critic_privileged:
-            value = self._critic(torch.cat([state_tensor, privileged], dim=-1))
-        else:
-            value = self._critic(state_tensor)
 
         rewards, game_ended_mask, _ = self.engine.step(actions.cpu().numpy())
         rewards = scale_vp_rewards(rewards, game_ended_mask, self.vp_reward_scale)
@@ -2062,7 +2091,6 @@ class PPO:
             players,
             actions,
             log_probs,
-            value,
             rewards,
             game_ended_mask,
             masks,

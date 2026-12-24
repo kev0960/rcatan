@@ -5,6 +5,16 @@ import torch
 from train.ppo import DISCOUNT_FACTOR, END_TURN, PPO, entropy_bonus
 
 
+@pytest.mark.parametrize("bad_log_prob", [torch.nan, torch.inf, -torch.inf])
+def test_train_rejects_nonfinite_rollout_log_probs(bad_log_prob):
+    ppo = PPO(batch_size=2, network="ff")
+    ppo.observe(2)
+    ppo.buf_log_probs[-1][1] = bad_log_prob
+
+    with pytest.raises(ValueError, match="Non-finite action log probabilities"):
+        ppo.train(mini_batch_size=4)
+
+
 def test_proposal_entropy_only_weights_offer_selection():
     # End turn, initiate, first and last proposal, accept, reject, partner.
     actions = torch.tensor([END_TURN, 301, 302, 621, 622, 623, 625])

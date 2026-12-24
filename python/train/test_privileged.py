@@ -83,11 +83,39 @@ def test_wider_critic_sees_private_features_after_public_state():
     public = states
     inputs = []
     ppo.critic.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
-    collected, _, _, _, values, *_, privileged, _ = ppo.step()
+    collected, *_, privileged, _ = ppo.step()
+    assert not inputs
     np.testing.assert_array_equal(collected.cpu().numpy(), public)
     np.testing.assert_array_equal(privileged.cpu().numpy(), private)
+    values = ppo._score_values(collected, privileged)
     np.testing.assert_array_equal(inputs[0].cpu().numpy(), np.hstack([public, private]))
-    assert values.shape == (3, 1) and torch.isfinite(values).all()
+    assert values.shape == (3,) and torch.isfinite(values).all()
+
+
+@torch.no_grad()
+def test_chunked_value_scoring_matches_per_step():
+    ppo = PPO(batch_size=3, network="graph", critic_privileged=True)
+    ppo.observe(5)
+    expected = torch.stack(
+        [
+            ppo._critic(torch.cat([s, p], dim=-1)).squeeze(-1)
+            for s, p in zip(ppo.buf_states, ppo.buf_privileged)
+        ]
+    )
+    flat_states = torch.stack(ppo.buf_states).flatten(0, 1)
+    flat_privileged = torch.stack(ppo.buf_privileged).flatten(0, 1)
+    # Chunk size 4 over 15 states exercises both full chunks and a short tail.
+    chunked = ppo._score_values(flat_states, flat_privileged, batch_size=4).view(5, 3)
+    torch.testing.assert_close(chunked, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_multi_graph_plain_critic_ignores_belief_privileged_features():
+    ppo = PPO(batch_size=2, network="multi_graph", critic_privileged=False)
+    ppo.observe(4)
+    assert len(ppo.buf_privileged) == 4
+    metrics = ppo.train(mini_batch_size=4)
+    assert np.isfinite(metrics["critic_loss"])
+    assert not ppo.buf_states and not ppo.buf_privileged
 
 
 def test_privileged_ppo_collects_and_trains():
