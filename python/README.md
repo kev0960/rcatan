@@ -229,6 +229,16 @@ learn from noisy advantages. The network comes from the checkpoint, and
 `--network` must match it if given. `--advantage` and `--gae-lambda` can
 change between invocations.
 
+On a rented machine, run `pull_runs.sh` at home to copy its `checkpoints/`
+and `logs/` here every 5 minutes, so a run survives losing the instance:
+
+```sh
+./pull_runs.sh root@HOST PORT
+```
+
+The instance needs `rsync` too, which many Vast.ai images lack
+(`apt-get update && apt-get install -y rsync`).
+
 Start a new run from another model's weights with `--init-from`, giving a
 run name under `checkpoints/`, a run directory or a checkpoint file:
 

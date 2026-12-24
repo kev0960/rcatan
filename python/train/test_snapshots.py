@@ -3,10 +3,11 @@
 import json
 import sys
 
+import pytest
 import torch
 
 from train import __main__ as cli
-from train.ppo import PPO, TRAINING_STATE
+from train.ppo import PPO, TRAINING_STATE, _atomic_save
 
 
 def test_a_run_keeps_snapshots_and_resumes_from_one(tmp_path, monkeypatch):
@@ -52,3 +53,18 @@ def test_a_run_keeps_snapshots_and_resumes_from_one(tmp_path, monkeypatch):
     config = json.loads((run / cli.RUN_CONFIG).read_text())
     assert [r["from_iter"] for r in config["resumes"]] == [2, 2]
     assert config["iterations"] == 3
+
+
+def test_interrupted_save_keeps_the_previous_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "run" / TRAINING_STATE
+    _atomic_save({"iteration": 10}, path)
+
+    def die_midway(checkpoint, f):
+        f.write(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(torch, "save", die_midway)
+    with pytest.raises(KeyboardInterrupt):
+        _atomic_save({"iteration": 20}, path)
+
+    assert torch.load(path, weights_only=True) == {"iteration": 10}

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -937,6 +938,20 @@ class _ActorWithAux(nn.Module):
         return self.actor.forward_with_aux(state, offer_mask)
 
 
+def _atomic_save(checkpoint: dict, path: str | Path) -> None:
+    """`torch.save` through a temporary file (parent dirs created if needed).
+    An interrupted save, e.g. a preempted spot instance, leaves the previous
+    checkpoint at `path` intact, and readers never see a half-written file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        torch.save(checkpoint, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 class PPO:
     def __init__(
         self,
@@ -1132,8 +1147,7 @@ class PPO:
         """Persist the actor's weights to `path` (parent dirs created if needed),
         along with its network, layer count and state size so `load_actor`
         can rebuild it."""
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
+        _atomic_save(
             {**self._checkpoint_metadata(), "state_dict": self.actor.state_dict()},
             path,
         )
@@ -1174,8 +1188,7 @@ class PPO:
     def save_training_state(self, path: str | Path, iteration: int) -> None:
         """Persist everything needed to resume training after `iteration`
         completed iterations: actor, critic and both optimizers."""
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
+        _atomic_save(
             {
                 **self._checkpoint_metadata(),
                 "iteration": iteration,
