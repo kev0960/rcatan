@@ -3,13 +3,40 @@
 # Script field (image e.g. vastai/base-image:cuda-13.0.2-auto, SSH launch mode,
 # CUDA >= 13.0 host, >= 30-40 GB disk):
 #
-#   curl -fsSL https://raw.githubusercontent.com/kev0960/rcatan/main/python/vast_onstart.sh | bash
+#   curl -fsSL --connect-timeout 10 --max-time 30 --retry 5 --retry-all-errors https://raw.githubusercontent.com/kev0960/rcatan/main/python/vast_onstart.sh | bash
 #
 # It runs on every start of the instance, so each step can be repeated. It
 # never updates an existing clone and doesn't start training. When it
 # finishes, /workspace/SETUP_DONE exists; the log is /var/log/rcatan-setup.log.
+# No SETUP_DONE means a step failed, including the check that torch sees the GPU.
 # Start training with `uv run --no-sync python -m train` so catan-engine isn't
 # rebuilt on every launch.
+
+# The CUDA images bundle their own libcuda (/usr/local/cuda/compat), which the
+# loader prefers over the host driver's. If the bundled one is newer than the
+# driver, CUDA fails on GeForce cards with error 804 and torch sees no GPU. Put
+# the host's first, here and in later SSH shells.
+use_host_libcuda() {
+    local lib_dir=/usr/lib/x86_64-linux-gnu
+    [ -e "$lib_dir/libcuda.so.1" ] || return 0
+    export LD_LIBRARY_PATH=$lib_dir
+    local line="export LD_LIBRARY_PATH=$lib_dir"
+    grep -qxF "$line" "$HOME/.bashrc" 2>/dev/null || echo "$line" >>"$HOME/.bashrc"
+}
+
+# The trainer falls back to the CPU without an error, so catch that here.
+check_gpu() {
+    if ! .venv/bin/python -c '
+import torch
+torch.cuda.init()
+x = torch.ones(8, 8, device="cuda")
+assert (x @ x).sum().item() == 512
+print("GPU OK:", torch.cuda.get_device_name())
+'; then
+        echo "ERROR: torch cannot use the GPU; training would run on the CPU." >&2
+        return 1
+    fi
+}
 
 # In a function, so bash has read the whole script before running any of it:
 # otherwise a command that reads stdin would swallow the rest of the pipe.
@@ -44,6 +71,8 @@ main() {
     # the newest version that requires-python allows.
     uv sync --locked --python 3.14
 
+    use_host_libcuda
+    check_gpu
     touch /workspace/SETUP_DONE
 }
 
