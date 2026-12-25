@@ -40,3 +40,4 @@
 checkpoints/20261218-161303/actor_iter_1500.pt # graph/entity-trade-shared, direct offers
 checkpoints/20261218-161303/actor_iter_4000.pt # graph/entity-trade-shared, direct offers
 checkpoints/20261205-222940/actor_iter_900.pt # graph/entity-robber, best checkpoint of 222940
+20261224-223904                               # graph/entity-trade-shared, AdaLN, stopped at 1060

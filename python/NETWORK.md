@@ -136,6 +136,162 @@ combines that representation with 20 resource counts from the acting
 player's perspective (current hand, payment, receipt and projected hand).
 It produces a 128-wide embedding with separate proposal and response outputs.
 
+### 20261224-223904 — AdaLN graph, stopped at iteration 1,060
+
+**The actor struggled to expand and rarely closed a trade.** Against the
+fixed baseline (`20261218-161303`, iteration 4,000), its rolling 2v2 win rate
+went from 6.30% at iteration 300 to 6.85% at 1,050, the last completed
+validation. All 1,060 training rows were finite.
+
+**Global Elo at iteration 1,060.** In the [December 25 ratings](elo/ratings.csv),
+the final actor ranked **29th of 39 at 1,385.2 Elo** (95% margin ±13.9
+relative to the anchor). The December 18 baseline rated 1,639.2 in the
+same fit. AdaLN won 2,439 of 20,000 four-player games (12.20%) across
+[200 tables](elo/tables.csv) with rotating seats. At 155 of those tables,
+all three opponents came from runs trained before player trading was
+available. The 2v2 checks below used opponents that could trade.
+
+This run used `--network graph --global-conditioning adaln --actor-layers 3`
+with the shared trade head. Both actor and critic projected local node features
+and global features separately. The [AdaLN encoder](train/network_graph.py)
+used the global embedding to shift, scale and gate each message-passing block
+and added a SwiGLU feed-forward block at each node. The December 21 graph
+concatenated globals onto each node at input and had four actor layers.
+
+The gap persisted at both equal iteration count and similar elapsed time.
+Each win rate below averages the ten 200-game checks ending at the indicated
+iteration against the December 18 baseline. Checks reuse seeds and change
+the evaluated checkpoint. Parity is 50%.
+
+| Run | Actor parameters | Hours to 1,050 | Win rate at 1,050 | Iteration near 8.3 h | Win rate then |
+|---|---:|---:|---:|---:|---:|
+| `20261224-223904` graph, AdaLN | 1,055,986 | 8.35 | 6.85% | 1,050 | 6.85% |
+| `20261221-202008` graph, concat | 482,418 | 7.64 | 31.40% | 1,140 | 30.80% |
+| `20261223-024713` multi-graph | 3,225,250 | 25.07 | 52.25% | 340 | 38.95% |
+
+**AdaLN vs the December 21 graph, both at iteration 1,050.** Each actor
+played two independent seats on the same 768 fresh boards per condition,
+128 per seat assignment. Play was greedy except where indicated. Bank trades
+stayed legal. The 95% intervals use paired differences across boards and
+exclude retraining variation.
+
+| Change from ordinary play | AdaLN wins | Win rate | Change in percentage points (95% interval) |
+|---|---:|---:|---:|
+| None | 115 | 14.97% | — |
+| Dec 21 chooses opening settlements and roads for all seats | 123 | 16.02% | +1.04 (−2.40 to +4.49) |
+| Disable player trades for all seats | 191 | 24.87% | +9.90 (+6.12 to +13.67) |
+| AdaLN makes no offers | 74 | 9.64% | −5.34 (−8.30 to −2.37) |
+| AdaLN rejects all incoming offers | 125 | 16.28% | +1.30 (−2.07 to +4.67) |
+| AdaLN samples offer terms from its policy | 114 | 14.84% | −0.13 (−3.39 to +3.13) |
+| AdaLN picks its best legal one-for-one offer when available | 133 | 17.32% | +2.34 (−1.08 to +5.77) |
+
+- **Trading.** In ordinary play, AdaLN gave one card and asked for two in
+  99.3% of its 79,339 offers. It completed 2.46% of its offers vs 20.46% for
+  Dec 21. Requiring one-for-one terms raised completed offers per seat from
+  1.27 to 8.41 without a clear win-rate gain.
+- **Expansion.** With player trades off, AdaLN saw 0.87 decisions per seat per
+  game where it could build a settlement after setup, vs 1.89 for Dec 21.
+  Both built immediately over 99% of the time. AdaLN built 4.63 roads per
+  seat vs 6.42. When at least one road choice would connect a new site
+  satisfying the distance rule, AdaLN chose such a road 62.4% of the time vs
+  75.0% for Dec 21.
+
+The engine also changed during these experiments. Replaying 38,400 random
+legal moves with direct offers and 38,400 with two-step offers on the
+December 23 and 24 builds gave identical public and privileged states,
+player IDs, legal actions, rewards and game outcomes on those trajectories.
+
+**Why AdaLN underperformed (and why local-node dilution was not the main bottleneck).**
+AdaLN was introduced to fix "global dilution" in `GraphEncoder` (concatenating
+199 globals onto 30 local node features makes the 54 nodes start at 0.884
+pairwise cosine similarity with a 0.29 local-to-global input std ratio).
+Diagnosing both this run and the two earlier AdaLN v1 runs (`20261224-195342`
+and `20261224-202821`, without SwiGLU, `1 + gate_delta` or post-norm
+`out_proj`) points to three separate problems—and shows that input dilution
+was mostly an initialization effect rather than `GraphEncoder`'s real limit:
+
+- **Input dilution was not the bottleneck.** In `20261224-195342`, AdaLN v1
+  led Dec 21 at iteration 10 (60.8% over 600 2v2 games), when both models
+  were still near initialization, then fell behind by iterations 60–70
+  (29.2% / 25.2%). With matched proposal entropy (0.002) and actor weight
+  decay (0.01), `20261224-202821` (579,698 actor / 462,721 critic params, no
+  critic memorization) still trailed at iteration 250 (43.1% vs Dec 21 and
+  40.6% vs Dec 18 over 288 fresh 2v2 games). In Dec 21 `concat`, the
+  local-to-global input std ratio adapted from 0.29 to 0.48–0.52 while
+  retaining stronger building/road sensitivity than AdaLN; even
+  `multi_graph` settles at 0.67–0.80 node cosine similarity at iterations
+  500–900 while beating Dec 18. Removing concat dilution moved iter-100
+  baseline win rate by 0 points (4.0–4.5% across `concat`, AdaLN v1 and
+  AdaLN v2), whereas `multi_graph` reached 24.5% by iteration 50 and 32.0%
+  by iteration 100—indicating that `GraphEncoder`'s real limits are lack of
+  long-range global entity attention, lack of player/resource/tile entity
+  structure and weaker trade/road inductive biases, not concat dilution.
+  Without separate entity tokens, forcing all 199 heterogeneous globals
+  through a single 128-dim multiplicative bottleneck also created cross-talk
+  (swapping public globals shifted `223904@1050`'s relative road logits by
+  4.89 vs 3.58 for swapping the board, and swapping static tiles perturbed
+  trade proposals 5.4x more than in Dec 21: 0.81 vs 0.15).
+- **Critic memorization and VP/global blindness (v2).** Adding per-node
+  SwiGLU, `ffn_adalns` and `out_proj` tripled `GraphCritic` from 298,241
+  (`concat`) to 939,009 parameters with no critic weight decay (extending
+  the overfitting already seen in `20261212-230558` at 590,977 params).
+  Within its single pass per rollout, `critic_loss` dropped from initial MSE
+  ~0.10 to 0.013–0.016 (ratio 0.13–0.16, vs 0.35–0.47 in `concat` and
+  0.38–0.43 in AdaLN v1), and logged `explained_var_mc` fell to 0.12–0.13
+  across iterations 101–300 (vs 0.19–0.21 in `concat` and 0.20–0.22 in
+  AdaLN v1). On held-out completed games played by `223904@1050`, Dec 21's
+  iter-1,000 `concat` critic predicted `223904`'s own returns better than
+  `223904@1050`'s critic (`ev_mc` 0.126 vs 0.087, corr 0.390 vs 0.321), and
+  on Dec 18 games `223904@1050` degraded to `ev_mc` 0.012 (down from 0.052
+  at iter 500, vs 0.089 for Dec 21). Feature-swap ablations on 32 mid-game
+  states showed `223904`'s critic was dominated by static tile layouts
+  (`diff_std` 0.328 at iter 1,050; 0.376 at iter 500) while changing only
+  0.042 (0.028 at iter 500) when swapping VPs—3.5x–5x less VP-sensitive than
+  `concat` (0.146 in Dec 21, 0.139 in Dec 18) and 2.5x–3x less sensitive to
+  public globals and privileged opponent features.
+- **Unbounded gates and post-`out_norm` FiLM amplification (v2).** Open
+  `1 + gate_delta` residual gates reached `[−3.57, +3.97]`, growing the
+  layer-2 residual stream to `std` 5.15–7.78, while `out_proj` `scale` after
+  `out_norm` reached `[−2.96, +3.91]`. Downstream heads assume normalized
+  node embeddings: `h_u * h_v` in `road_head` scales quadratically with
+  `1 + scale` and spiked to `max 205.9` (`std 4.87`, vs `max 46.0` /
+  `std 2.40` in Dec 21), and negative `1 + scale` flips `h.amax(dim=1)`
+  inside `_pool`. In the training logs, `actor_weight_norm` grew 55%
+  (40.9 → 63.1, vs 42.4 → 52.0 in Dec 21) and `approx_kl` / `clip_frac` rose
+  as the learning rate decayed (0.0040 → 0.0074 and 3.3% → 7.1%, opposite
+  the downward trend in `concat`).
+
+**Next test.** Keep `--global-conditioning concat` for `graph` baselines
+(repeat the three-layer `concat` run on this revision if a clean control is
+needed). To close the gap with `multi_graph` without paying its full compute
+cost, test smaller `multi_graph` configs (`--actor-layers 3 --hidden-size 96`
+below) or port its structural pieces—explicit build-unlock trade features,
+entity heads and cheap global board-context attention—rather than AdaLN +
+SwiGLU over flat globals.
+
+### 20261223-024713 — Multi-graph, stopped at iteration 1,286
+
+The [multi-graph actor](train/network_multi_graph.py) used four layers of
+width 128. It updated road embeddings, modeled tiles, players and resources
+as separate entities, scored exchanges with a bilateral trade head and
+learned to predict hidden opponent cards and scores during training.
+These changes were tested together.
+
+The ten-check average against the December 18 actor first reached 50% after
+14.3 hours (iteration 590), compared with 23.9 hours for the December 21 graph
+(iteration 3,320). The lead narrowed later. At about 28.8 hours the averages
+were 52.45% at multi-graph iteration 1,220 and 50.15% at graph iteration 4,000.
+
+At iteration 1,270, multi-graph won 1,266 of 2,400 fresh 2v2 games against
+December 18 (52.75%, 95% Wilson interval 50.75–54.74%). It won 59.50% with
+alternating seats and 49.38% with adjacent seats. Against its own iteration
+900 it won 1,164 of 2,400 games (48.50%, 46.50–50.50%). The extra 8.2 hours
+produced no clear head-to-head gain.
+
+**Next test.** Try `--network multi_graph --actor-layers 3 --hidden-size 96`.
+This reduces the actor from 3,225,250 to 1,553,434 parameters. Compare at
+equal elapsed time to see whether it keeps the early lead.
+
 ### 20261212-230558 — Wider privileged critic
 
 **Keep 20261206-215919 as the baseline.** Widening the critic from 128 to
