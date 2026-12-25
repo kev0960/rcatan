@@ -40,6 +40,7 @@ for the input and output layouts.
 """
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from train.dense_conv import DenseTransformerConv
@@ -133,6 +134,15 @@ HIDDEN_SIZE = 128
 NUM_LAYERS = 3
 NUM_HEADS = 4
 
+# How GraphEncoder injects the 199 (or 232 privileged) global features into the
+# 54 board nodes:
+# - "concat": legacy behavior — concatenate globals onto every node at layer 0
+#   (`Linear(30 + global_dim, H)`). Kept so all existing checkpoints still load.
+# - "adaln": project pure 30-dim node features cleanly, encode globals once per
+#   game, and modulate each conv layer with AdaLN-Zero (FiLM + zero-init gate).
+GLOBAL_CONDITIONINGS = ("concat", "adaln")
+DEFAULT_GLOBAL_CONDITIONING = "concat"
+
 
 def split_state(state: torch.Tensor):
     """Split a (B, STATE_LEN) state into node (B, 54, 30), road (B, 72, 4) and
@@ -194,9 +204,7 @@ class GraphEncoder(nn.Module):
             )
             for _ in range(num_layers)
         )
-        self.norms = nn.ModuleList(
-            nn.LayerNorm(hidden_size) for _ in range(num_layers)
-        )
+        self.norms = nn.ModuleList(nn.LayerNorm(hidden_size) for _ in range(num_layers))
         self.out_norm = nn.LayerNorm(hidden_size)
 
     def forward(self, state: torch.Tensor):
@@ -218,6 +226,169 @@ class GraphEncoder(nn.Module):
         return self.out_norm(h), roads, globals_
 
 
+class _SwiGLU(nn.Module):
+    """Per-node SwiGLU feed-forward block: `W_down(SiLU(W_gate(x)) * W_up(x))`."""
+
+    def __init__(self, dim: int, hidden_dim: int | None = None):
+        super().__init__()
+        hidden_dim = hidden_dim or (2 * dim)
+        self.gate_up = nn.Linear(dim, 2 * hidden_dim, bias=False)
+        self.down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.gate_up(x).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
+
+
+class AdaLNZero(nn.Module):
+    """Adaptive LayerNorm with zero-initialized FiLM modulation and open residual gate.
+
+    Why this fixes global dilution in `GraphEncoder`:
+        Concatenating 199 (or 232 privileged) global floats onto 30 local node
+        floats makes >87% of every node's input identical across all 54 nodes,
+        so the global term dominates LayerNorm and attention early in training.
+
+        Here, node embeddings stay 100% local at input, and the global context
+        vector `cond` (B, H) modulates each layer via:
+            shift, scale, gate_delta = proj(silu(cond)).unsqueeze(1).chunk(3, dim=-1)
+            modulated = norm(x) * (1 + scale) + shift
+            gate      = 1 + gate_delta
+
+        Because `proj` is zero-initialized, `shift = scale = gate_delta = 0` at
+        step 0: `modulated == norm(x)` (zero global dilution at init) while
+        `gate == 1` keeps every residual branch open from step 0 so `convs`,
+        `ffns`, `shift` and `scale` get full gradients immediately and weight
+        decay pulls `gate` toward 1 instead of shutting off message passing.
+    """
+
+    def __init__(self, dim: int):
+        super().__init__()
+
+        self.norm = nn.LayerNorm(dim, elementwise_affine=False)
+        self.proj = nn.Linear(dim, 3 * dim)
+
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(
+        self, x: torch.Tensor, cond: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Modulate node embeddings `x` (B, N, H) using global `cond` (B, H).
+
+        Returns:
+            modulated: (B, N, H) = norm(x) * (1 + scale) + shift
+            gate:      (B, 1, H) = 1 + gate_delta for `x = x + gate * sublayer(modulated)`
+        """
+
+        # (B, 3 * H) -> (B, 1, 3 * H) -> (B, 1, H) * 3
+        shift, scale, gate_delta = self.proj(F.silu(cond)).unsqueeze(1).chunk(3, dim=-1)
+        modulated = self.norm(x) * (1.0 + scale) + shift
+        return modulated, 1.0 + gate_delta
+
+
+class AdaLNGraphEncoder(nn.Module):
+    """Drop-in replacement for `GraphEncoder` without global-concat dilution.
+
+    Compare directly with `GraphEncoder` above:
+      - `GraphEncoder`:      cat([nodes (30), globals (199)]) -> Linear(229, H)
+                             -> h = h + relu(conv(norm(h), roads))
+      - `AdaLNGraphEncoder`: nodes (30)   -> node_in   -> (B, 54, H)
+                             globals (199)-> global_in -> (B, H)  [once per game!]
+                             -> h_mod, gate = adaln(h, g_emb)
+                             -> h = h + gate * conv(h_mod, roads)
+                             -> h_mod, gate = ffn_adaln(h, g_emb)
+                             -> h = h + gate * ffn(h_mod)  [per-node SwiGLU]
+                             -> final AdaLN FiLM after out_norm so node_head &
+                                road_head can shift/scale logits with globals
+    """
+
+    def __init__(
+        self,
+        road_endpoints: torch.Tensor,
+        num_layers: int = NUM_LAYERS,
+        state_len: int = STATE_LEN,
+        hidden_size: int = HIDDEN_SIZE,
+    ):
+        super().__init__()
+        if hidden_size <= 0 or hidden_size % NUM_HEADS:
+            raise ValueError(f"hidden_size must be a positive multiple of {NUM_HEADS}")
+        self.state_len = state_len
+        self.global_dim = global_dim(state_len)
+
+        endpoints = torch.as_tensor(road_endpoints, dtype=torch.long)
+        assert endpoints.shape == (NUM_ROADS, 2)
+        self.register_buffer("road_endpoints", endpoints, persistent=False)
+
+        self.convs = nn.ModuleList(
+            DenseTransformerConv(
+                hidden_size,
+                hidden_size // NUM_HEADS,
+                heads=NUM_HEADS,
+                edge_dim=ROAD_DIM,
+                road_endpoints=endpoints,
+            )
+            for _ in range(num_layers)
+        )
+        self.ffns = nn.ModuleList(_SwiGLU(hidden_size) for _ in range(num_layers))
+
+        self.node_in = nn.Linear(NODE_DIM, hidden_size)
+        self.global_in = nn.Sequential(
+            nn.Linear(self.global_dim, hidden_size),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size),
+        )
+        self.adalns = nn.ModuleList(AdaLNZero(hidden_size) for _ in range(num_layers))
+        self.ffn_adalns = nn.ModuleList(
+            AdaLNZero(hidden_size) for _ in range(num_layers)
+        )
+        # Final FiLM modulation after out_norm (zero-initialized, so step 0 is
+        # pure LayerNorm(h)) lets node_head and road_head shift/scale logits
+        # with global state without out_norm stripping that shift away.
+        self.out_norm = nn.LayerNorm(hidden_size, elementwise_affine=False)
+        self.out_proj = nn.Linear(hidden_size, 2 * hidden_size)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, state: torch.Tensor):
+        """Returns node embeddings (B, 54, H), road features (B, 72, 4) and
+        global features (B, global_dim) — exact same contract as `GraphEncoder`."""
+
+        nodes, roads, globals_ = split_state(state[:, : self.state_len])
+
+        # Embed nodes and globals
+        h = self.node_in(nodes)  # (B, 54, H)
+        g_emb = self.global_in(globals_)  # (B, H)
+
+        for conv, adaln, ffn, ffn_adaln in zip(
+            self.convs, self.adalns, self.ffns, self.ffn_adalns
+        ):
+            h_mod, gate = adaln(h, g_emb)
+            h = h + gate * conv(h_mod, roads)
+            h_mod, gate = ffn_adaln(h, g_emb)
+            h = h + gate * ffn(h_mod)
+
+        shift, scale = self.out_proj(F.silu(g_emb)).unsqueeze(1).chunk(2, dim=-1)
+        h = self.out_norm(h) * (1.0 + scale) + shift
+        return h, roads, globals_
+
+
+def _build_encoder(
+    road_endpoints: torch.Tensor,
+    num_layers: int = NUM_LAYERS,
+    state_len: int = STATE_LEN,
+    hidden_size: int = HIDDEN_SIZE,
+    global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
+) -> GraphEncoder | AdaLNGraphEncoder:
+    if global_conditioning == "concat":
+        return GraphEncoder(road_endpoints, num_layers, state_len, hidden_size)
+    if global_conditioning == "adaln":
+        return AdaLNGraphEncoder(road_endpoints, num_layers, state_len, hidden_size)
+    raise ValueError(
+        f"unknown global_conditioning: {global_conditioning!r} "
+        f"(expected {GLOBAL_CONDITIONINGS})"
+    )
+
+
 def _pool(h: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
     """Summarize the board as mean + max over nodes, plus the globals."""
     return torch.cat([h.mean(dim=1), h.amax(dim=1), globals_], dim=-1)
@@ -231,9 +402,7 @@ class TradeHead(nn.Module):
     """Evaluate exchanges from the acting player's perspective. A shared
     embedding feeds separate proposal and accept/reject readouts."""
 
-    def __init__(
-        self, offers: torch.Tensor, *, proposal_only_dim: int | None = None
-    ):
+    def __init__(self, offers: torch.Tensor, *, proposal_only_dim: int | None = None):
         super().__init__()
         offers = torch.as_tensor(offers, dtype=torch.float32)
         if offers.shape != (NUM_TRADE_OFFERS, 2, 5):
@@ -251,9 +420,7 @@ class TradeHead(nn.Module):
         self.context = nn.Linear(context_dim, HIDDEN_SIZE)
         self.cards = nn.Linear(15, HIDDEN_SIZE, bias=False)
         self.score = nn.Linear(HIDDEN_SIZE, 1)
-        self.response = (
-            nn.Linear(HIDDEN_SIZE, 2) if proposal_only_dim is None else None
-        )
+        self.response = nn.Linear(HIDDEN_SIZE, 2) if proposal_only_dim is None else None
 
     def forward(self, context: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
         hand = state[:, HAND]
@@ -262,9 +429,7 @@ class TradeHead(nn.Module):
             context = torch.cat([context, hand], dim=-1)
             # Append the incoming offer as one more exchange. Responders
             # pay what the proposer wants and receive what the proposer gives.
-            incoming = torch.cat(
-                [state[:, OFFER_WANTS], state[:, OFFER_GIVES]], dim=-1
-            )
+            incoming = torch.cat([state[:, OFFER_WANTS], state[:, OFFER_GIVES]], dim=-1)
             terms = torch.cat([terms, incoming[:, None, :]], dim=1)
 
         give, receive = terms.split(5, dim=-1)
@@ -328,9 +493,15 @@ class GraphActor(nn.Module):
         trade_offers: torch.Tensor | None = None,
         proposal_only: bool = False,
         split_trade: bool = False,
+        global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
     ):
         super().__init__()
-        self.encoder = GraphEncoder(road_endpoints, num_layers, state_len)
+        self.encoder = _build_encoder(
+            road_endpoints,
+            num_layers,
+            state_len,
+            global_conditioning=global_conditioning,
+        )
         g = self.encoder.global_dim
 
         # Symmetric in the two end nodes, so a road scores the same from either
@@ -444,9 +615,7 @@ class GraphActor(nn.Module):
             # Insert proposals and, for the shared evaluator, the two
             # responses immediately after InitiateTrade.
             start = TRADE_OFFERS.start - OTHER_ACTIONS_START
-            context = (
-                shared_hidden if self.trade_head.response is not None else pooled
-            )
+            context = shared_hidden if self.trade_head.response is not None else pooled
             trade_logits = self.trade_head(context, state)
             other_logits = torch.cat(
                 [other_logits[:, :start], trade_logits, other_logits[:, start:]],
@@ -471,10 +640,14 @@ class GraphCritic(nn.Module):
         road_endpoints: torch.Tensor,
         state_len: int = STATE_LEN,
         hidden_size: int = HIDDEN_SIZE,
+        global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
     ):
         super().__init__()
-        self.encoder = GraphEncoder(
-            road_endpoints, state_len=state_len, hidden_size=hidden_size
+        self.encoder = _build_encoder(
+            road_endpoints,
+            state_len=state_len,
+            hidden_size=hidden_size,
+            global_conditioning=global_conditioning,
         )
         self.value_head = nn.Sequential(
             nn.Linear(pooled_dim(state_len, hidden_size), hidden_size),

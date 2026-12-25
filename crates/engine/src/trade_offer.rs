@@ -110,9 +110,12 @@ impl TradeOffer {
     /// the packed counts. Stable as long as the packing doesn't change, so
     /// it can be used as an action index.
     pub fn index(&self) -> usize {
-        ALL_OFFERS
-            .binary_search(self)
-            .unwrap_or_else(|_| panic!("unsupported trade offer {self:?}"))
+        let table = &*OFFER_INDEX;
+        let gives = table.side[usize::from(self.gives)];
+        let wants = table.side[usize::from(self.wants)];
+        let index = table.offer[usize::from(gives)][usize::from(wants)];
+        assert!(index != NO_OFFER, "unsupported trade offer {self:?}");
+        usize::from(index)
     }
 
     /// The offer at `index` (see `index`).
@@ -204,6 +207,40 @@ static ALL_OFFERS: Lazy<Vec<TradeOffer>> = Lazy::new(|| {
     offers.sort_unstable();
     debug_assert_eq!(offers.len(), TradeOffer::COUNT);
     offers
+});
+
+const NO_OFFER: u16 = u16::MAX;
+
+// Ways to pick one to three cards, the only things an offer gives or wants.
+const NUM_SIDES: usize = 55;
+
+// Where each offer is in `ALL_OFFERS`. The sides are numbered first because a
+// table over both packed counts would take 2 MB.
+struct OfferIndex {
+    // Packed counts to the side's number, from 1. 0 is not a side of any offer.
+    side: [u8; 1 << 10],
+    // [gives side][wants side] to the offer's index, or `NO_OFFER`.
+    offer: [[u16; NUM_SIDES + 1]; NUM_SIDES + 1],
+}
+
+static OFFER_INDEX: Lazy<OfferIndex> = Lazy::new(|| {
+    let mut table = OfferIndex {
+        side: [0; 1 << 10],
+        offer: [[NO_OFFER; NUM_SIDES + 1]; NUM_SIDES + 1],
+    };
+    let mut num_sides = 0;
+    for (index, offer) in ALL_OFFERS.iter().enumerate() {
+        let [gives, wants] = [offer.gives, offer.wants].map(|packed| {
+            let side = &mut table.side[usize::from(packed)];
+            if *side == 0 {
+                num_sides += 1;
+                *side = num_sides;
+            }
+            usize::from(*side)
+        });
+        table.offer[gives][wants] = index as u16;
+    }
+    table
 });
 
 static RESOURCE_TO_OFFERS: Lazy<[Vec<TradeOffer>; 5]> = Lazy::new(|| {
@@ -354,6 +391,14 @@ mod tests {
         for index in 0..TradeOffer::COUNT {
             assert_eq!(TradeOffer::from_index(index).index(), index);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported trade offer")]
+    fn index_rejects_offers_outside_the_catalog() {
+        // Both sides are used by other offers, but not together.
+        let brick = [1, 0, 0, 0, 0];
+        TradeOffer::new(brick, brick).index();
     }
 
     #[test]

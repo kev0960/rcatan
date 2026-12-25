@@ -2,10 +2,11 @@ use crate::DevCard;
 use crate::PlayerId;
 use crate::board::Board;
 use crate::trade_offer::TradeOffer;
+use std::sync::Arc;
 
 pub struct State {
     pub current_player: PlayerId,
-    pub board: Board,
+    pub board: Arc<Board>,
     pub longest_road: Option<(PlayerId, u8)>,
     // Resource card counts per player: player_cards[player_id][resource_idx].
     // Only the 5 resource slots are exposed (not dev cards).
@@ -94,7 +95,7 @@ pub enum Phase {
 // recent dice roll, the current phase, and the winner if any.
 pub struct FullState {
     pub current_player: PlayerId,
-    pub board: Board,
+    pub board: Arc<Board>,
     pub longest_road: Option<(PlayerId, u8)>,
     pub player_cards: [[u8; 5]; 4],
     // True VPs, including hidden VP cards (not the reward-shaping VP, which

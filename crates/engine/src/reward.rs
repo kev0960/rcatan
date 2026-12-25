@@ -1,5 +1,3 @@
-use arrayvec::ArrayVec;
-
 use crate::PlayerId;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Debug)]
@@ -8,7 +6,7 @@ pub struct VictoryPoint {
 }
 
 impl VictoryPoint {
-    pub fn new(vps: ArrayVec<u8, 4>) -> Self {
+    pub fn new(vps: [u8; 4]) -> Self {
         let vp = vps
             .into_iter()
             .enumerate()
@@ -24,14 +22,14 @@ impl VictoryPoint {
 }
 
 pub struct Reward {
-    pub reward: ArrayVec<f32, 4>,
+    pub reward: [f32; 4],
 }
 
 impl Reward {
     pub fn from_win(player_id: PlayerId) -> Self {
         // When the game ends, every losers get -1 reward, and the winner gets
         // 1.
-        let mut reward = ArrayVec::<f32, 4>::from([-1.0; 4]);
+        let mut reward = [-1.0; 4];
         reward[usize::from(player_id)] = 1.0;
 
         Self { reward }
@@ -42,12 +40,10 @@ impl Reward {
         updated_vps: VictoryPoint,
     ) -> Self {
         if prev_vps == updated_vps {
-            return Self {
-                reward: ArrayVec::<f32, 4>::from([0.0; 4]),
-            };
+            return Self { reward: [0.0; 4] };
         }
 
-        let mut reward = ArrayVec::<f32, 4>::from([0.0; 4]);
+        let mut reward = [0.0; 4];
 
         for i in 0..4 {
             let prev_vp = prev_vps.get_vp(PlayerId::from(i));
@@ -75,7 +71,7 @@ mod tests {
 
     #[test]
     fn vp_new_clamps_below_2() {
-        let vp = VictoryPoint::new(ArrayVec::from([0, 1, 0, 1]));
+        let vp = VictoryPoint::new([0, 1, 0, 1]);
         for i in 0..4 {
             assert_eq!(vp.get_vp(p(i)), 2);
         }
@@ -83,7 +79,7 @@ mod tests {
 
     #[test]
     fn vp_new_stores_each_player() {
-        let vp = VictoryPoint::new(ArrayVec::from([2, 5, 9, 3]));
+        let vp = VictoryPoint::new([2, 5, 9, 3]);
         assert_eq!(vp.get_vp(p(0)), 2);
         assert_eq!(vp.get_vp(p(1)), 5);
         assert_eq!(vp.get_vp(p(2)), 9);
@@ -93,7 +89,7 @@ mod tests {
     #[test]
     fn vp_new_max_value_per_player() {
         // 4 bits per player => max 15
-        let vp = VictoryPoint::new(ArrayVec::from([15, 15, 15, 15]));
+        let vp = VictoryPoint::new([15, 15, 15, 15]);
         for i in 0..4 {
             assert_eq!(vp.get_vp(p(i)), 15);
         }
@@ -101,9 +97,9 @@ mod tests {
 
     #[test]
     fn vp_equality() {
-        let a = VictoryPoint::new(ArrayVec::from([2, 3, 4, 5]));
-        let b = VictoryPoint::new(ArrayVec::from([2, 3, 4, 5]));
-        let c = VictoryPoint::new(ArrayVec::from([2, 3, 4, 6]));
+        let a = VictoryPoint::new([2, 3, 4, 5]);
+        let b = VictoryPoint::new([2, 3, 4, 5]);
+        let c = VictoryPoint::new([2, 3, 4, 6]);
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -123,15 +119,15 @@ mod tests {
 
     #[test]
     fn from_vp_change_no_change_returns_zeros() {
-        let vp = VictoryPoint::new(ArrayVec::from([3, 3, 3, 3]));
+        let vp = VictoryPoint::new([3, 3, 3, 3]);
         let r = Reward::from_vp_change(vp, vp);
-        assert_eq!(r.reward.as_slice(), &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(r.reward, [0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
     fn from_vp_change_increase() {
-        let prev = VictoryPoint::new(ArrayVec::from([2, 3, 2, 2]));
-        let next = VictoryPoint::new(ArrayVec::from([2, 4, 2, 2]));
+        let prev = VictoryPoint::new([2, 3, 2, 2]);
+        let next = VictoryPoint::new([2, 4, 2, 2]);
         let r = Reward::from_vp_change(prev, next);
         assert_eq!(r.reward[1], 0.1);
         assert_eq!(r.reward[0], 0.0);
@@ -140,8 +136,8 @@ mod tests {
     #[test]
     fn from_vp_change_decrease() {
         // Player 0 loses longest road (VP goes from 4 to 2)
-        let prev = VictoryPoint::new(ArrayVec::from([4, 2, 2, 2]));
-        let next = VictoryPoint::new(ArrayVec::from([2, 4, 2, 2]));
+        let prev = VictoryPoint::new([4, 2, 2, 2]);
+        let next = VictoryPoint::new([2, 4, 2, 2]);
         let r = Reward::from_vp_change(prev, next);
         assert_eq!(r.reward[0], -0.2);
         assert_eq!(r.reward[1], 0.2);

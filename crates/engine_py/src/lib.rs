@@ -18,12 +18,12 @@ use rcatan::State;
 use rcatan::TILE_TO_NODE;
 use rcatan::TradeOffer;
 use rcatan::action_to_index;
+use rcatan::encode_state;
 use rcatan::index_to_action;
 use rcatan::port_at_node;
-use rcatan::state_to_vec;
 
 // Privileged features for the critic only: hidden information the actor must
-// not see, so it can't be in `state_to_vec`. Training-time critics may use it
+// not see, so it can't be in `encode_state`. Training-time critics may use it
 // (asymmetric actor-critic); the policy never does. Per other player, rotated
 // so index 0 is the next player after current (the same order as the state's
 // opponent features), 11 floats each:
@@ -74,18 +74,25 @@ impl PyEngine {
         privileged: bool,
     ) -> PyResult<(Array2<f32>, Vec<u32>, Array2<f32>)> {
         let mut players = Vec::with_capacity(self.batch_size);
-        let mut states = Vec::with_capacity(self.batch_size * STATE_VEC_LEN);
+        let mut states = vec![0.0; self.batch_size * STATE_VEC_LEN];
         let mut extra = Vec::with_capacity(if privileged {
             self.batch_size * PRIVILEGED_VEC_LEN
         } else {
             0
         });
-        for state in self.inner.state() {
+
+        // Write directly to the state vector without copying.
+        for (state, out) in self
+            .inner
+            .state()
+            .iter()
+            .zip(states.chunks_exact_mut(STATE_VEC_LEN))
+        {
             players.push(u8::from(state.current_player) as u32);
             if privileged {
-                extra.extend(privileged_to_vec(&state));
+                extra.extend(privileged_to_vec(state));
             }
-            states.extend(state_to_vec(state));
+            encode_state(state, out);
         }
         let extra_cols = if privileged { PRIVILEGED_VEC_LEN } else { 0 };
         Ok((
@@ -220,17 +227,13 @@ impl PyEngine {
         } else {
             self.inner.get_actions()
         };
-        let masks: Vec<bool> = actions
-            .into_iter()
-            .map(|actions| {
-                let mut mask = vec![false; NUM_ACTIONS];
-                for action in &actions {
-                    mask[action_to_index(action)] = true;
-                }
-                mask
-            })
-            .flatten()
-            .collect();
+        let mut masks = vec![false; self.batch_size * NUM_ACTIONS];
+        for (mask, actions) in masks.chunks_exact_mut(NUM_ACTIONS).zip(&actions)
+        {
+            for action in actions {
+                mask[action_to_index(action)] = true;
+            }
+        }
 
         let masks_array =
             Array2::from_shape_vec((self.batch_size, NUM_ACTIONS), masks)

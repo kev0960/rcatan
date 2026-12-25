@@ -238,36 +238,67 @@ fn dice_slot(dice: u8) -> usize {
     }
 }
 
+/// Walks over a state vector front to back, handing out one feature at a time.
+struct Slots<'a> {
+    rest: &'a mut [f32],
+}
+
+impl<'a> Slots<'a> {
+    /// The next `n` floats, still zero.
+    fn take(&mut self, n: usize) -> &'a mut [f32] {
+        self.rest
+            .split_off_mut(..n)
+            .expect("room in the state vector")
+    }
+
+    fn push(&mut self, value: f32) {
+        self.take(1)[0] = value;
+    }
+
+    fn extend<const N: usize>(&mut self, values: [f32; N]) {
+        self.take(N).copy_from_slice(&values);
+    }
+}
+
+/// `encode_state` into a new vector.
 pub fn state_to_vec(state: State) -> Vec<f32> {
+    let mut v = vec![0.0; STATE_VEC_LEN];
+    encode_state(&state, &mut v);
+    v
+}
+
+/// Writes the state vector (see the layout above) into `out`, which must be
+/// `STATE_VEC_LEN` zeros: only the other values are written.
+pub fn encode_state(state: &State, out: &mut [f32]) {
+    assert_eq!(out.len(), STATE_VEC_LEN);
+    debug_assert!(out.iter().all(|&x| x == 0.0));
+
     let current = u8::from(state.current_player);
     let rotate = |p: PlayerId| ((u8::from(p) + 4 - current) % 4) as usize;
 
-    let mut v = Vec::with_capacity(STATE_VEC_LEN);
+    let mut v = Slots { rest: out };
 
     // Roads: 72 * one-hot[4].
     for road in &state.board.roads {
-        let start = v.len();
-        v.extend([0.0f32; 4]);
+        let slots = v.take(4);
         if let Some(p) = road.get() {
-            v[start + rotate(p)] = 1.0;
+            slots[rotate(p)] = 1.0;
         }
     }
 
     // Settlements: 54 * one-hot[4].
     for structure in &state.board.structures {
-        let start = v.len();
-        v.extend([0.0f32; 4]);
+        let slots = v.take(4);
         if let Some((Building::Settlement, p)) = structure.get() {
-            v[start + rotate(p)] = 1.0;
+            slots[rotate(p)] = 1.0;
         }
     }
 
     // Cities: 54 * one-hot[4].
     for structure in &state.board.structures {
-        let start = v.len();
-        v.extend([0.0f32; 4]);
+        let slots = v.take(4);
         if let Some((Building::City, p)) = structure.get() {
-            v[start + rotate(p)] = 1.0;
+            slots[rotate(p)] = 1.0;
         }
     }
 
@@ -286,36 +317,34 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
     }
 
     // Longest road holder: one-hot[4].
-    let start = v.len();
-    v.extend([0.0f32; 4]);
+    let slots = v.take(4);
     if let Some((p, _)) = state.longest_road {
-        v[start + rotate(p)] = 1.0;
+        slots[rotate(p)] = 1.0;
     }
 
     // Node features: 54 * [22]. Pips per resource say what a node produces
     // and how often; the per-number counts say which rolls pay out, so the
     // agent can tell spreading its numbers from stacking them.
+    let robber = state.board.get_robber_position();
     for node in 0..54u8 {
-        let start = v.len();
-        v.extend([0.0f32; 22]);
+        let slots = v.take(22);
         if let Some(port) = port_at_node(node.into()) {
-            v[start + 16 + port as usize] = 1.0;
+            slots[16 + port as usize] = 1.0;
         }
-        for (dice, resource, has_robber) in
-            state.board.get_tiles_near_node_id(node.into())
+        for &(tile_id, dice, resource) in
+            &state.board.node_id_to_tiles[usize::from(node)]
         {
-            v[start + resource as usize] += PIPS[dice as usize - 2] / 15.0;
-            v[start + 5 + dice_slot(dice)] += 0.5;
-            if has_robber {
-                v[start + 15] = 1.0;
+            slots[resource as usize] += PIPS[dice as usize - 2] / 15.0;
+            slots[5 + dice_slot(dice)] += 0.5;
+            if tile_id == robber {
+                slots[15] = 1.0;
             }
         }
     }
 
     // Keep the current player's per-roll detail. For opponents, accumulate
     // production weighted by the number of ways to roll each dice total.
-    let start = v.len();
-    v.extend([0.0f32; 50]);
+    let slots = v.take(50);
     let mut opponent_pips = [0.0f32; 15];
     for dice in (2..=12u8).filter(|&d| d != 7) {
         for (player, resource, cards) in
@@ -323,7 +352,7 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         {
             let r = rotate(player);
             if r == 0 {
-                v[start + resource as usize * 10 + dice_slot(dice)] +=
+                slots[resource as usize * 10 + dice_slot(dice)] +=
                     cards as f32 / 4.0;
             } else {
                 opponent_pips[(r - 1) * 5 + resource as usize] +=
@@ -331,19 +360,18 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
             }
         }
     }
-    for x in &mut v[start..] {
+    for x in slots {
         *x = x.min(1.0);
     }
 
     // Ports the current player owns.
-    let start = v.len();
-    v.extend([0.0f32; 6]);
+    let slots = v.take(6);
     for (node, structure) in state.board.structures.iter().enumerate() {
         if let Some((_, p)) = structure.get()
             && p == state.current_player
             && let Some(port) = port_at_node((node as u8).into())
         {
-            v[start + port as usize] = 1.0;
+            slots[port as usize] = 1.0;
         }
     }
 
@@ -363,19 +391,17 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         | Phase::RespondToTrade { .. }
         | Phase::SelectTradePartner { .. } => None,
     };
-    let start = v.len();
-    v.extend([0.0f32; 6]);
+    let slots = v.take(6);
     if let Some(slot) = phase_slot {
-        v[start + slot] = 1.0;
+        slots[slot] = 1.0;
     }
 
     // Dev card being resolved: one-hot[3].
-    let start = v.len();
-    v.extend([0.0f32; 3]);
+    let slots = v.take(3);
     match state.pending_dev_card {
-        Some(DevCard::RoadBuilding) => v[start] = 1.0,
-        Some(DevCard::YearOfPlenty) => v[start + 1] = 1.0,
-        Some(DevCard::Monopoly) => v[start + 2] = 1.0,
+        Some(DevCard::RoadBuilding) => slots[0] = 1.0,
+        Some(DevCard::YearOfPlenty) => slots[1] = 1.0,
+        Some(DevCard::Monopoly) => slots[2] = 1.0,
         _ => {}
     }
 
@@ -419,10 +445,9 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
     }
 
     // Largest army holder: one-hot[4].
-    let start = v.len();
-    v.extend([0.0f32; 4]);
+    let slots = v.take(4);
     if let Some((p, _)) = state.largest_army {
-        v[start + rotate(p)] = 1.0;
+        slots[rotate(p)] = 1.0;
     }
 
     // Longest road length per player, rotated.
@@ -490,9 +515,8 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
     }
 
     // The robber's tile.
-    let start = v.len();
-    v.extend([0.0f32; 19]);
-    v[start + u8::from(state.board.get_robber_position()) as usize] = 1.0;
+    let slots = v.take(19);
+    slots[u8::from(robber) as usize] = 1.0;
 
     // The trade in progress, if any.
     let (trade_slot, offer, offerer, accepted) = match state.phase {
@@ -506,25 +530,22 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         }
         _ => (None, None, None, [false; 4]),
     };
-    let start = v.len();
-    v.extend([0.0f32; 3]);
+    let slots = v.take(3);
     if let Some(slot) = trade_slot {
-        v[start + slot] = 1.0;
+        slots[slot] = 1.0;
     }
     let (gives, wants) =
         offer.map_or(([0; 5], [0; 5]), |offer| (offer.gives(), offer.wants()));
     v.extend(gives.map(|count| count as f32 / 3.0));
     v.extend(wants.map(|count| count as f32 / 3.0));
-    let start = v.len();
-    v.extend([0.0f32; 4]);
+    let slots = v.take(4);
     if let Some(offerer) = offerer {
-        v[start + rotate(offerer)] = 1.0;
+        slots[rotate(offerer)] = 1.0;
     }
-    let start = v.len();
-    v.extend([0.0f32; 4]);
+    let slots = v.take(4);
     for (player, &did_accept) in accepted.iter().enumerate() {
         if did_accept {
-            v[start + rotate(PlayerId::from(player))] = 1.0;
+            slots[rotate(PlayerId::from(player))] = 1.0;
         }
     }
 
@@ -532,8 +553,7 @@ pub fn state_to_vec(state: State) -> Vec<f32> {
         state.trade_offers_left as f32
             / crate::player::MAX_TRADE_OFFERS_PER_TURN as f32,
     );
-    debug_assert_eq!(v.len(), STATE_VEC_LEN);
-    v
+    debug_assert!(v.rest.is_empty());
 }
 
 #[cfg(test)]
@@ -576,7 +596,7 @@ mod tests {
             Building::City,
         );
         board.move_robber_to(TileId::new(4));
-        state.board = board;
+        state.board = board.into();
 
         let v = state_to_vec(state);
         assert_eq!(v[1920 + dice_slot(6)], 0.25);
@@ -586,6 +606,21 @@ mod tests {
         expected[5 + Resource::Lumber as usize] = 4.0 / 36.0;
         // Player 1's ore is blocked by the robber.
         assert_eq!(&v[2033..2048], &expected);
+    }
+
+    #[test]
+    fn robber_flag_is_set_on_the_nodes_around_its_tile() {
+        let mut state = Game::new(0).state();
+        let mut board = Board::new(&[(5, TileType::Fields); 2]);
+        board.move_robber_to(TileId::new(1));
+        state.board = board.into();
+
+        let v = state_to_vec(state);
+        for node in 0..54usize {
+            let flagged = v[732 + node * 22 + 15] == 1.0;
+            let near = crate::TILE_TO_NODE[1].contains(&NodeId::from(node));
+            assert_eq!(flagged, near, "node {node}");
+        }
     }
 
     #[test]

@@ -551,11 +551,41 @@ Running the tests.
 uv run python -m pytest
 ```
 
-Running the profiler
+Profile a training run with samply.
 
 ```sh
 samply record uv run --no-sync python -m train
 ```
+
+Time the engine, the state and mask encoding, the conversion to tensors and the
+sampling, stage by stage. It runs the real rollout step with the network
+stubbed out, and takes a few seconds:
+
+```sh
+uv run --no-sync python -m bench.encoding
+samply record uv run --no-sync python -m bench.encoding   # down to Rust functions
+```
+
+The GPU stages (upload, sampling) are slower and noisier while something else
+uses the GPU. `cargo bench -p rcatan -- encode` splits the Rust side further
+(see `crates/engine/README.md`).
+
+For a CUDA timeline, run NVIDIA Nsight Systems (`nsys`) from the `python/`
+directory. The first command uses the newest run with both `config.json`
+and `train_latest.pt`. The second selects a run and captures more steps.
+
+```sh
+./bench/nsight/capture.sh
+./bench/nsight/capture.sh 20261223-024713 --steps 3000
+```
+
+The script warms up outside the capture, reloads the checkpoint, then records
+one rollout (64 steps per game by default) and one PPO update in memory.
+It leaves training logs and checkpoints untouched. Open the report under
+`logs/nsight/` with the printed `nsys-ui` command. Expand the NVTX rows to
+see the rollout, actor and critic passes, and optimizer steps. Each
+`rollout.step` contains `engine.state`, `engine.action_mask`, `actor.inference`
+and `engine.step`; the gaps between them are tensor conversion and sampling.
 
 Running the game server (API on port 8000, on all interfaces). Override with
 `HOST` / `PORT`; `HOST=127.0.0.1` keeps it to this machine.

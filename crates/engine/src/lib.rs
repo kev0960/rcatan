@@ -23,6 +23,7 @@ pub use board::TileType;
 pub use encoding::NUM_ACTIONS;
 pub use encoding::STATE_VEC_LEN;
 pub use encoding::action_to_index;
+pub use encoding::encode_state;
 pub use encoding::index_to_action;
 pub use encoding::state_to_vec;
 pub use engine::Engine;

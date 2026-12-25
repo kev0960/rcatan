@@ -14,7 +14,9 @@ from train.network_ff import FeedForwardNN
 from train.network_graph import (
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
+    DEFAULT_GLOBAL_CONDITIONING,
     END_TURN,
+    GLOBAL_CONDITIONINGS,
     HIDDEN_SIZE,
     INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
@@ -366,12 +368,20 @@ def build_actor(
     state_len: int = ACTOR_INPUT_SIZE,
     num_actions: int = ACTOR_OUTPUT_SIZE,
     hidden_size: int | None = None,
+    global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
 ) -> nn.Module:
     """Build the actor; layer count applies to graph/multi_graph, actor_head
-    applies to graph, and hidden_size applies to multi_graph.
-    `state_len` is the state the actor was trained on (see
+    and global_conditioning apply to graph, and hidden_size applies to
+    multi_graph. `state_len` is the state the actor was trained on (see
     LOADABLE_STATE_LENS); it always runs on the current state. `num_actions`
     is the action space it outputs logits for (see LOADABLE_NUM_ACTIONS)."""
+    if global_conditioning not in GLOBAL_CONDITIONINGS:
+        raise ValueError(
+            f"unknown global_conditioning: {global_conditioning!r} "
+            f"(expected {GLOBAL_CONDITIONINGS})"
+        )
+    if network != "graph" and global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
+        raise ValueError("global_conditioning only applies to graph networks")
     if network == "multi_graph":
         if state_len != ACTOR_INPUT_SIZE:
             raise ValueError(
@@ -405,6 +415,10 @@ def build_actor(
             else None
         )
         if actor_head.startswith("transformer"):
+            if global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
+                raise ValueError(
+                    "global_conditioning='adaln' only applies to entity graph heads"
+                )
             return TransformerActor(
                 road_endpoints, num_layers, state_len, tile_nodes, num_actions
             )
@@ -419,6 +433,7 @@ def build_actor(
             ),
             proposal_only=actor_head == "entity-trade",
             split_trade=actor_head == "entity-trade-split",
+            global_conditioning=global_conditioning,
         )
     if network == "ff":
         return FeedForwardNN(input_size=state_len, output_size=num_actions)
@@ -436,9 +451,17 @@ def build_critic(
     privileged: bool = False,
     state_len: int = ACTOR_INPUT_SIZE,
     hidden_size: int | None = None,
+    global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
 ) -> nn.Module:
     """A critic over the state, plus the privileged features if
     `privileged` (see CRITIC_PRIVILEGED)."""
+    if global_conditioning not in GLOBAL_CONDITIONINGS:
+        raise ValueError(
+            f"unknown global_conditioning: {global_conditioning!r} "
+            f"(expected {GLOBAL_CONDITIONINGS})"
+        )
+    if network != "graph" and global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
+        raise ValueError("global_conditioning only applies to graph networks")
     input_size = critic_input_size(privileged, state_len)
     if network == "multi_graph":
         if state_len != ACTOR_INPUT_SIZE:
@@ -458,6 +481,7 @@ def build_critic(
             torch.from_numpy(Engine.road_endpoints()),
             state_len=input_size,
             hidden_size=HIDDEN_SIZE if hidden_size is None else hidden_size,
+            global_conditioning=global_conditioning,
         )
     if network == "ff":
         if hidden_size is not None:
@@ -617,6 +641,11 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         state_len,
         num_actions,
         hidden_size=checkpoint.get("hidden_size") if network == "multi_graph" else None,
+        global_conditioning=(
+            checkpoint.get("global_conditioning", DEFAULT_GLOBAL_CONDITIONING)
+            if network == "graph"
+            else DEFAULT_GLOBAL_CONDITIONING
+        ),
     )
     actor.load_state_dict(state_dict)
     if num_actions == LEGACY_NUM_ACTIONS:
@@ -853,6 +882,7 @@ class ResumeCheckpoint(NamedTuple):
     direct_offers: bool
     config: dict | None = None
     hidden_size: int | None = None
+    global_conditioning: str | None = None
 
 
 def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
@@ -886,6 +916,14 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         if network == "multi_graph"
         else (HIDDEN_SIZE if network == "graph" else None)
     )
+    saved_conditioning = checkpoint.get(
+        "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
+    )
+    global_conditioning = (
+        saved_conditioning
+        if network == "graph" and saved_conditioning != DEFAULT_GLOBAL_CONDITIONING
+        else None
+    )
     return ResumeCheckpoint(
         path=path,
         network=network,
@@ -899,6 +937,7 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         direct_offers=checkpoint.get("direct_offers", False),
         config=checkpoint.get("config"),
         hidden_size=hidden_size,
+        global_conditioning=global_conditioning,
     )
 
 
@@ -978,6 +1017,7 @@ class PPO:
         direct_offers: bool = DIRECT_OFFERS,
         hidden_size: int | None = None,
         belief_loss_coef: float = BELIEF_LOSS_COEF,
+        global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
     ):
         if state_len not in TRAINING_STATE_LENS.values():
             raise ValueError(
@@ -1042,6 +1082,7 @@ class PPO:
         self.hidden_size = hidden_size
         # The feed-forward and multi_graph actors each have a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
+        self.global_conditioning = global_conditioning
         self.state_len = state_len
         self.actor = build_actor(
             network,
@@ -1049,6 +1090,7 @@ class PPO:
             self.actor_head,
             state_len,
             hidden_size=hidden_size,
+            global_conditioning=global_conditioning,
         ).to(DEVICE)
         # The actor as matches play it: on the two-step route (see
         # DirectOfferActor). Shares the actor's parameters.
@@ -1059,7 +1101,11 @@ class PPO:
         self.critic_hidden_size = critic_hidden_size
         self.actor_weight_decay = actor_weight_decay
         self.critic = build_critic(
-            network, critic_privileged, state_len, critic_hidden_size
+            network,
+            critic_privileged,
+            state_len,
+            critic_hidden_size,
+            global_conditioning=global_conditioning,
         ).to(DEVICE)
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
@@ -1142,6 +1188,8 @@ class PPO:
         }
         if self.network in ("graph", "multi_graph"):
             metadata["critic_hidden_size"] = self.critic_hidden_size
+        if self.network == "graph":
+            metadata["global_conditioning"] = self.global_conditioning
         if self.network == "multi_graph":
             metadata["hidden_size"] = self.hidden_size
         return metadata
@@ -1224,12 +1272,30 @@ class PPO:
                 f"actor, but this run uses {self.actor_layers}"
             )
         _reject_global_fusion(checkpoint, path)
+        donor_conditioning = checkpoint.get(
+            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
+        )
+        if donor_conditioning != self.global_conditioning:
+            raise ValueError(
+                f"{path} has global_conditioning={donor_conditioning}, but this "
+                f"run uses global_conditioning={self.global_conditioning}; "
+                "start from scratch when changing the graph encoder"
+            )
         saved_head = checkpoint.get("actor_head", LEGACY_ACTOR_HEAD)
         if saved_head != self.actor_head:
             raise ValueError(
                 f"{path} has actor_head={saved_head}, but this run uses "
                 f"actor_head={self.actor_head}; resume with the checkpoint's "
                 "architecture or start a new run"
+            )
+        saved_conditioning = checkpoint.get(
+            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
+        )
+        if self.network == "graph" and saved_conditioning != self.global_conditioning:
+            raise ValueError(
+                f"{path} has global_conditioning={saved_conditioning}, but this "
+                f"run uses global_conditioning={self.global_conditioning}; "
+                "resume with the checkpoint's architecture or start a new run"
             )
         saved_len = checkpoint.get("state_len", ACTOR_INPUT_SIZE)
         if saved_len != self.state_len:
@@ -1321,6 +1387,15 @@ class PPO:
         if checkpoint.get("network", "ff") != "graph" or donor_actor is None:
             raise ValueError(f"{path} is not a graph checkpoint")
         _reject_global_fusion(checkpoint, path)
+        donor_conditioning = checkpoint.get(
+            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
+        )
+        if donor_conditioning != self.global_conditioning:
+            raise ValueError(
+                f"{path} has global_conditioning={donor_conditioning}, but this "
+                f"run uses global_conditioning={self.global_conditioning}; "
+                "start from scratch when changing the graph encoder"
+            )
         donor_layers = checkpoint.get("num_layers", NUM_LAYERS)
         if donor_layers != self.actor_layers:
             raise ValueError(

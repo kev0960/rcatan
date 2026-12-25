@@ -11,6 +11,8 @@ import torch
 from tqdm import tqdm
 
 from train.network_graph import (
+    DEFAULT_GLOBAL_CONDITIONING,
+    GLOBAL_CONDITIONINGS,
     GLOBAL_DIM,
     HIDDEN_SIZE,
     NUM_HEADS,
@@ -108,6 +110,15 @@ def parse_args() -> argparse.Namespace:
         choices=TRAINING_STATE_LENS,
         help="public global features shared by the graph actor and critic. "
         f"Training includes the trade features (default: {GLOBAL_DIM}).",
+    )
+    parser.add_argument(
+        "--global-conditioning",
+        choices=GLOBAL_CONDITIONINGS,
+        help="how the graph encoder feeds global features into the 54 board "
+        "nodes: concat (legacy: concatenate 199/232 globals onto every node) "
+        "or adaln (pure 30-dim node input + per-layer AdaLN-Zero FiLM "
+        f"conditioning) (default: {DEFAULT_GLOBAL_CONDITIONING}, or the "
+        "resumed run's)",
     )
     parser.add_argument(
         "--critic-hidden-size",
@@ -433,7 +444,7 @@ def resolve_network_settings(
     if network != "multi_graph" and args.hidden_size is not None:
         raise SystemExit("--hidden-size only applies to --network multi_graph")
     if network == "ff":
-        graph_options = ("global_features", "critic_hidden_size")
+        graph_options = ("global_features", "global_conditioning", "critic_hidden_size")
         if not resume:
             graph_options += ("actor_layers", "actor_head")
         for name in graph_options:
@@ -446,6 +457,8 @@ def resolve_network_settings(
             raise SystemExit("--actor-head only applies to --network graph")
         if args.global_features is not None:
             raise SystemExit("--global-features only applies to --network graph")
+        if args.global_conditioning is not None:
+            raise SystemExit("--global-conditioning only applies to --network graph")
         if (
             args.critic_hidden_size is not None
             and args.critic_hidden_size % MULTI_GRAPH_HEAD_DIM
@@ -465,6 +478,9 @@ def resolve_network_settings(
             "actor_layers": resume.actor_layers,
             "actor_head": resume.actor_head,
             "global_features": global_dim(resume.state_len),
+            "global_conditioning": (
+                resume.global_conditioning or DEFAULT_GLOBAL_CONDITIONING
+            ),
             "hidden_size": resume.hidden_size,
             "critic_hidden_size": resume.critic_hidden_size,
             # The offer scores were learned in a different phase.
@@ -486,6 +502,17 @@ def resolve_network_settings(
         )
         args.actor_layers = args.actor_layers or default_layers
         args.global_features = args.global_features or GLOBAL_DIM
+        args.global_conditioning = (
+            args.global_conditioning or DEFAULT_GLOBAL_CONDITIONING
+        )
+        if (
+            args.network == "graph"
+            and args.global_conditioning != DEFAULT_GLOBAL_CONDITIONING
+            and args.actor_head.startswith("transformer")
+        ):
+            raise SystemExit(
+                "--global-conditioning adaln only applies to entity graph heads"
+            )
         if args.network == "graph":
             args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
         elif args.network == "multi_graph":
@@ -723,6 +750,7 @@ def main():
         trade_proposal_entropy_coef=args.trade_proposal_entropy_coef,
         direct_offers=args.direct_offers,
         hidden_size=args.hidden_size,
+        global_conditioning=args.global_conditioning,
     )
     start_iter = 0
     if resume:
@@ -817,6 +845,7 @@ def main():
     }
     if args.network == "graph":
         config["global_features"] = args.global_features
+        config["global_conditioning"] = ppo.global_conditioning
         config["critic_hidden_size"] = ppo.critic_hidden_size
     elif args.network == "multi_graph":
         config["hidden_size"] = ppo.hidden_size

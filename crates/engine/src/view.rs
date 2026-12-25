@@ -125,6 +125,7 @@ pub fn full_state_json(fs: &FullState) -> Value {
     // Tiles live in buckets by dice number (the desert at 7); list them by
     // tile id instead.
     let mut tiles: Vec<(u8, Value)> = Vec::with_capacity(19);
+    let robber = fs.board.get_robber_position();
     for (dice_offset, bucket) in fs.board.dice_to_tiles.iter().enumerate() {
         for tile in bucket {
             let id = u8::from(tile.tile_index);
@@ -134,7 +135,7 @@ pub fn full_state_json(fs: &FullState) -> Value {
                     "tile_id": id,
                     "resource": tile_resource_name(tile.tile_type),
                     "dice": dice_offset as u8 + 2,
-                    "has_robber": tile.has_robber,
+                    "has_robber": tile.tile_index == robber,
                 }),
             ));
         }

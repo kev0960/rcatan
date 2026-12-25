@@ -1,6 +1,7 @@
 use arrayvec::ArrayVec;
 use bitvec::prelude::*;
 use std::array::from_fn;
+use std::sync::Arc;
 
 use crate::action::DevCard;
 use crate::bayesian_estimate::OtherPlayerCardEstimates;
@@ -80,7 +81,7 @@ impl GameDetail {
         Self {
             longest_road: 0,
             largest_army: 0,
-            vp: VictoryPoint::new(ArrayVec::from([0; 4])),
+            vp: VictoryPoint::new([0; 4]),
             total_turns: 0,
             road_lengths: [0; 4],
             longest_road_tracker: LongestRoadTracker::new(),
@@ -175,15 +176,15 @@ enum GameState {
 }
 
 pub struct Game {
-    board: Board,
-    dev_cards: ArrayVec<u8, 5>,
+    board: Arc<Board>,
+    dev_cards: [u8; 5],
 
     // Resource cards left in the bank, indexed like `Resource::ALL`. Only
     // changed through the functions in `resources.rs`.
     bank: [u8; 5],
 
     current_player: usize,
-    players: ArrayVec<Player, 4>,
+    players: [Player; 4],
     other_player_card_estimates: OtherPlayerCardEstimates,
 
     game_detail: GameDetail,
@@ -208,11 +209,11 @@ impl Game {
     pub fn new(seed: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         Self {
-            board: Board::new_from_rand(&mut rng),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new_from_rand(&mut rng)),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([14, 5, 2, 2, 2]),
+            dev_cards: [14, 5, 2, 2, 2],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::InitialBoardSetup(0),
@@ -236,6 +237,12 @@ impl Game {
             vps[u8::from(p.id) as usize] = self.game_detail.vp.get_vp(p.id);
         }
         vps
+    }
+
+    // The board for changing it. `State`s share the board instead of copying
+    // it, so this copies it first if one is still around.
+    fn board_mut(&mut self) -> &mut Board {
+        Arc::make_mut(&mut self.board)
     }
 
     pub fn state(&self) -> State {
@@ -456,7 +463,7 @@ impl Game {
                 DevCard::Knight | DevCard::VictoryPoint => {
                     self.current_player_ref().get_available_actions(
                         &self.board,
-                        self.dev_cards.as_slice(),
+                        &self.dev_cards,
                         &self.bank,
                         &self.num_trade_offered_in_turn,
                     )
@@ -491,7 +498,7 @@ impl Game {
                 let current_player = self.current_player_ref();
                 current_player.get_available_actions(
                     &self.board,
-                    self.dev_cards.as_slice(),
+                    &self.dev_cards,
                     &self.bank,
                     &self.num_trade_offered_in_turn,
                 )
@@ -578,7 +585,8 @@ impl Game {
 
         match action {
             Action::BuildRoad(r) => {
-                self.board.build_road(r, self.current_player_id());
+                let player = self.current_player_id();
+                self.board_mut().build_road(r, player);
 
                 let game_state = self.state;
 
@@ -681,11 +689,8 @@ impl Game {
                     }
                 }
 
-                self.board.build_structure(
-                    node_id,
-                    self.current_player_id(),
-                    building,
-                );
+                let player = self.current_player_id();
+                self.board_mut().build_structure(node_id, player, building);
 
                 should_recompute_vp = true;
             }
@@ -714,7 +719,7 @@ impl Game {
                 }
             }
             Action::MoveRobber(tile_id) => {
-                self.board.move_robber_to(tile_id);
+                self.board_mut().move_robber_to(tile_id);
                 // Decide the next decision point now (and not on the next
                 // get_actions call) so get_actions stays idempotent.
                 if self.compute_robber_victims().is_empty() {
@@ -1165,7 +1170,7 @@ impl Game {
     }
 
     fn compute_victory_point(&mut self) {
-        let mut vps = ArrayVec::<u8, 4>::from([0; 4]);
+        let mut vps = [0u8; 4];
         self.compute_longest_road();
 
         for (id, p) in self.players.iter().enumerate() {
@@ -1193,7 +1198,7 @@ impl Game {
         let longest_road = self
             .game_detail
             .longest_road_tracker
-            .find_longest_road(&CompactBoardState::from(&self.board));
+            .find_longest_road(&CompactBoardState::from(&*self.board));
         let longest_length = *longest_road.iter().max().unwrap();
         for (i, length) in longest_road.iter().enumerate() {
             self.game_detail.road_lengths[i] = *length;
@@ -1292,11 +1297,11 @@ mod tests {
     fn game_with_empty_board() -> Game {
         let rng = ChaCha8Rng::seed_from_u64(0);
         Game {
-            board: Board::new(&[]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
@@ -1308,6 +1313,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_held_state_keeps_its_board_when_the_game_moves_on() {
+        let mut game = game_with_empty_board();
+        let before = game.state();
+
+        game.board_mut().build_road(RoadId::new(0), p(0));
+
+        assert!(before.board.get_road(RoadId::new(0)).get().is_none());
+        assert!(game.state().board.get_road(RoadId::new(0)).get().is_some());
+    }
+
     // ---- Win check during post-7 discards ----
 
     /// Player 0 rolled a 7; player 1 has 8 cards and must discard down to 4.
@@ -1316,7 +1332,7 @@ mod tests {
         game.current_player = 1;
         game.state = GameState::Dice7Rolled((p(0), [0, 4, 0, 0]));
         game.players[1].add_resource_card(Resource::Brick, 8);
-        game.game_detail.vp = VictoryPoint::new(ArrayVec::from(vps));
+        game.game_detail.vp = VictoryPoint::new(vps);
         game
     }
 
@@ -2028,7 +2044,7 @@ mod tests {
             (Resource::Grain, 1),
             (Resource::Wool, 1),
         ]);
-        game.dev_cards = ArrayVec::from([1; 5]);
+        game.dev_cards = [1; 5];
         game.run_action(Action::BuyDevCard);
         assert_eq!(estimated_sizes_of_player_0(&game), vec![0, 0, 0]);
     }
@@ -2123,7 +2139,7 @@ mod tests {
         // Road 0 connects nodes [0, 3], road 1 connects [0, 4], etc.
         // Build a chain: roads 0, 1, 2, 3, 4, 5 for player 0.
         for i in 0..6 {
-            game.board.build_road(RoadId::new(i), p(0));
+            game.board_mut().build_road(RoadId::new(i), p(0));
         }
 
         game.compute_victory_point();
@@ -2155,7 +2171,7 @@ mod tests {
     fn state_reports_road_length_per_player() {
         let mut game = game_with_empty_board();
         for i in 0..3 {
-            game.board.build_road(RoadId::new(i), p(1));
+            game.board_mut().build_road(RoadId::new(i), p(1));
         }
 
         game.compute_victory_point();
@@ -2169,8 +2185,10 @@ mod tests {
     //   Tile 1 nodes: [1, 4, 5, 8, 9, 13]
     fn game_with_ore_and_lumber_on_5(ore_in_bank: u8) -> Game {
         let mut game = game_with_empty_board();
-        game.board =
-            Board::new(&[(5, TileType::Mountains), (5, TileType::Forest)]);
+        game.board = Arc::new(Board::new(&[
+            (5, TileType::Mountains),
+            (5, TileType::Forest),
+        ]));
         game.bank[Resource::Ore as usize] = ore_in_bank;
         game
     }
@@ -2179,15 +2197,18 @@ mod tests {
     fn production_is_skipped_when_bank_is_short_for_multiple_players() {
         let mut game = game_with_ore_and_lumber_on_5(5);
         // Player 0 is owed 4 ore, player 1 is owed 2 ore: 6 > 5.
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(0), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(7), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(12), p(1), Building::City);
         // Player 2 is owed 1 lumber, which the bank can pay.
-        game.board
-            .build_structure(NodeId::new(1), p(2), Building::Settlement);
+        game.board_mut().build_structure(
+            NodeId::new(1),
+            p(2),
+            Building::Settlement,
+        );
 
         game.handle_non_7_dice_roll(5);
 
@@ -2204,11 +2225,11 @@ mod tests {
     fn single_receiver_takes_what_is_left_when_bank_is_short() {
         let mut game = game_with_ore_and_lumber_on_5(5);
         // Player 0 is the only one owed ore: 6 > 5.
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(0), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(7), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(12), p(0), Building::City);
 
         game.handle_non_7_dice_roll(5);
@@ -2220,11 +2241,11 @@ mod tests {
     #[test]
     fn production_is_paid_in_full_when_bank_has_exactly_enough() {
         let mut game = game_with_ore_and_lumber_on_5(6);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(0), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(7), p(0), Building::City);
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(12), p(1), Building::City);
 
         game.handle_non_7_dice_roll(5);
@@ -2317,11 +2338,11 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(5, TileType::Forest)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[(5, TileType::Forest)])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
@@ -2331,8 +2352,11 @@ mod tests {
         };
 
         // Place player 0's settlement on node 0 (belongs to tile 0).
-        game.board
-            .build_structure(NodeId::new(0), p(0), Building::Settlement);
+        game.board_mut().build_structure(
+            NodeId::new(0),
+            p(0),
+            Building::Settlement,
+        );
 
         game.handle_non_7_dice_roll(5);
 
@@ -2345,11 +2369,11 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(8, TileType::Mountains)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[(8, TileType::Mountains)])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
@@ -2358,7 +2382,7 @@ mod tests {
             rng,
         };
 
-        game.board
+        game.board_mut()
             .build_structure(NodeId::new(3), p(1), Building::City);
     }
 
@@ -2367,7 +2391,7 @@ mod tests {
         let mut game = game_with_empty_board();
         // Build 4 roads for player 0 (not enough for longest road).
         for i in 0..4 {
-            game.board.build_road(RoadId::new(i), p(0));
+            game.board_mut().build_road(RoadId::new(i), p(0));
         }
         game.compute_longest_road();
         assert_eq!(game.game_detail.get_longest_road(), None);
@@ -2393,14 +2417,17 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[
+                (2, TileType::Desert),
+                (5, TileType::Forest),
+            ])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             // current_player tracks the active discarder while in Dice7Rolled
             // (set by roll_dice_for_current_player when 7 is rolled). Player
             // 1 has the most cards over their target, so they discard first.
             current_player: 1,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::Dice7Rolled((p(0), [0, 4, 5, 0])), // Player 0 rolled a 7
@@ -2417,8 +2444,11 @@ mod tests {
         game.players[2].add_resource_card(Resource::Grain, 4);
 
         // Place player 2's settlement on tile 1 (node 1) for the steal phase.
-        game.board
-            .build_structure(NodeId::new(1), p(2), Building::Settlement);
+        game.board_mut().build_structure(
+            NodeId::new(1),
+            p(2),
+            Building::Settlement,
+        );
 
         // --- Phase 1: Discard ---
 
@@ -2500,7 +2530,7 @@ mod tests {
     #[test]
     fn buy_dev_card_deducts_resources_and_buffers_card() {
         let mut game = game_in_continue_action();
-        game.dev_cards = ArrayVec::from([14, 5, 2, 2, 2]);
+        game.dev_cards = [14, 5, 2, 2, 2];
         game.players[0].cards[Resource::Ore as usize] = 1;
         game.players[0].cards[Resource::Grain as usize] = 1;
         game.players[0].cards[Resource::Wool as usize] = 1;
@@ -2531,7 +2561,7 @@ mod tests {
     #[test]
     fn cannot_play_dev_card_bought_this_turn() {
         let mut game = game_in_continue_action();
-        game.dev_cards = ArrayVec::from([14, 0, 0, 0, 0]);
+        game.dev_cards = [14, 0, 0, 0, 0];
         game.players[0].cards[Resource::Ore as usize] = 1;
         game.players[0].cards[Resource::Grain as usize] = 1;
         game.players[0].cards[Resource::Wool as usize] = 1;
@@ -2562,11 +2592,14 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[
+                (2, TileType::Desert),
+                (5, TileType::Forest),
+            ])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
@@ -2590,11 +2623,14 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[
+                (2, TileType::Desert),
+                (5, TileType::Forest),
+            ])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             state: GameState::ContinueAction,
@@ -2605,8 +2641,11 @@ mod tests {
         game.players[0].cards[DevCard::Knight as usize] = 1;
         game.players[1].add_resource_card(Resource::Wool, 1);
         // Tile 1's nodes include node 1.
-        game.board
-            .build_structure(NodeId::new(1), p(1), Building::Settlement);
+        game.board_mut().build_structure(
+            NodeId::new(1),
+            p(1),
+            Building::Settlement,
+        );
 
         game.run_action(Action::UseDevCard(DevCard::Knight));
         let _ = game.get_actions();
@@ -2796,7 +2835,7 @@ mod tests {
         let mut game = game_in_continue_action();
         game.players[0].cards[DevCard::RoadBuilding as usize] = 1;
         // Legal location exists, but the player has placed all 15 roads.
-        game.board.build_road(RoadId::new(0), p(0));
+        game.board_mut().build_road(RoadId::new(0), p(0));
         game.players[0].num_road = 15;
 
         let actions = game.get_actions();
@@ -2814,7 +2853,7 @@ mod tests {
         let mut game = game_in_continue_action();
         game.players[0].cards[DevCard::RoadBuilding as usize] = 1;
         // Seed an existing road so get_available_roads has somewhere to extend.
-        game.board.build_road(RoadId::new(0), p(0));
+        game.board_mut().build_road(RoadId::new(0), p(0));
 
         game.run_action(Action::UseDevCard(DevCard::RoadBuilding));
 
@@ -2979,11 +3018,14 @@ mod tests {
         let mut game = Game {
             num_trade_offered_in_turn: 0,
             failed_trade_offers: ArrayVec::new(),
-            board: Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]),
-            players: ArrayVec::from(from_fn(|i| Player::new(i.into()))),
+            board: Arc::new(Board::new(&[
+                (2, TileType::Desert),
+                (5, TileType::Forest),
+            ])),
+            players: from_fn(|i| Player::new(i.into())),
             other_player_card_estimates: OtherPlayerCardEstimates::default(),
             current_player: 0,
-            dev_cards: ArrayVec::from([0; 5]),
+            dev_cards: [0; 5],
             bank: [CARDS_PER_RESOURCE; 5],
             game_detail: GameDetail::new(),
             // 7 was rolled but nobody is over the cap → AwaitingMoveRobber.
@@ -2991,8 +3033,11 @@ mod tests {
             last_dice_roll: Some(7),
             rng,
         };
-        game.board
-            .build_structure(NodeId::new(1), p(2), Building::Settlement);
+        game.board_mut().build_structure(
+            NodeId::new(1),
+            p(2),
+            Building::Settlement,
+        );
 
         for _ in 0..5 {
             let actions = game.get_actions();
@@ -3011,10 +3056,15 @@ mod tests {
     /// with the robber, tile 1 a forest where player 2 has a settlement.
     fn game_before_player_1_turn() -> Game {
         let mut game = game_in_continue_action();
-        game.board =
-            Board::new(&[(2, TileType::Desert), (5, TileType::Forest)]);
-        game.board
-            .build_structure(NodeId::new(1), p(2), Building::Settlement);
+        game.board = Arc::new(Board::new(&[
+            (2, TileType::Desert),
+            (5, TileType::Forest),
+        ]));
+        game.board_mut().build_structure(
+            NodeId::new(1),
+            p(2),
+            Building::Settlement,
+        );
         game.players[2].add_resource_card(Resource::Lumber, 1);
         game.bank[Resource::Lumber as usize] -= 1;
         game
@@ -3126,7 +3176,7 @@ mod tests {
 
         game.run_action(Action::UseDevCard(DevCard::Knight));
         // Back onto the desert: nobody to steal from.
-        game.board.move_robber_to(TileId::from(1usize));
+        game.board_mut().move_robber_to(TileId::from(1usize));
         game.run_action(Action::MoveRobber(TileId::from(0usize)));
 
         assert!(game.last_dice_roll.is_some());
@@ -3154,7 +3204,7 @@ mod tests {
     #[test]
     fn road_building_before_roll_then_rolls() {
         let mut game = game_before_player_1_turn();
-        game.board.build_road(RoadId::new(0), p(1));
+        game.board_mut().build_road(RoadId::new(0), p(1));
         game.players[1].num_road = 1;
         game.players[1].cards[DevCard::RoadBuilding as usize] = 1;
         game.run_action(Action::EndTurn);

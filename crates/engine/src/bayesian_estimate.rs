@@ -1,4 +1,3 @@
-use arrayvec::ArrayVec;
 use rustc_hash::FxHashMap;
 use std::array::from_fn;
 
@@ -8,7 +7,7 @@ use crate::Resource;
 
 pub struct OtherPlayerCardEstimates {
     enable_estimation: bool,
-    pub estimates: ArrayVec<ArrayVec<BayesianCardEstimate, 3>, 4>,
+    pub estimates: [[BayesianCardEstimate; 3]; 4],
 }
 
 impl Default for OtherPlayerCardEstimates {
@@ -21,13 +20,13 @@ impl OtherPlayerCardEstimates {
     pub fn new(enable_estimation: bool) -> Self {
         Self {
             enable_estimation,
-            estimates: ArrayVec::from(from_fn(|_| {
-                ArrayVec::from([
+            estimates: from_fn(|_| {
+                [
                     BayesianCardEstimate::new(),
                     BayesianCardEstimate::new(),
                     BayesianCardEstimate::new(),
-                ])
-            })),
+                ]
+            }),
         }
     }
 

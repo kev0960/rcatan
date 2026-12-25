@@ -237,7 +237,7 @@ pub static ROAD_TO_ROAD_CONNECTION: Lazy<RoadToRoadConnection> =
     Lazy::new(RoadToRoadConnection::new);
 
 pub struct RoadToRoadConnection {
-    data: ArrayVec<ArrayVec<u8, 72>, 72>,
+    data: [[u8; 72]; 72],
 }
 
 impl RoadToRoadConnection {
@@ -266,9 +266,8 @@ impl RoadToRoadConnection {
     }
 }
 
-fn compute_road_to_road_intersection() -> ArrayVec<ArrayVec<u8, 72>, 72> {
-    let mut road_to_road_connection: ArrayVec<ArrayVec<u8, 72>, 72> =
-        ArrayVec::from(from_fn(|_| ArrayVec::from([0; 72])));
+fn compute_road_to_road_intersection() -> [[u8; 72]; 72] {
+    let mut road_to_road_connection = [[0u8; 72]; 72];
 
     for (road_id, connecting_roads) in
         (*ROAD_TO_CONNECTED_ROADS).iter().enumerate()

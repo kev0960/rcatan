@@ -1,4 +1,3 @@
-use arrayvec::ArrayVec;
 use once_cell::sync::Lazy;
 
 use crate::util::vecset::VecSet;
@@ -71,10 +70,10 @@ pub struct Player {
     pub id: PlayerId,
 
     // Dev cards that are bought at the given turn.
-    pub dev_card_bought: ArrayVec<u8, 5>,
+    pub dev_card_bought: [u8; 5],
     used_dev_card_current_turn: bool,
 
-    pub cards: ArrayVec<u8, 10>,
+    pub cards: [u8; 10],
     pub num_road: u8,
     pub num_settlement: u8,
     pub num_city: u8,
@@ -84,8 +83,8 @@ pub struct Player {
 impl Player {
     pub fn new(id: PlayerId) -> Self {
         Self {
-            cards: ArrayVec::from([0; 10]),
-            dev_card_bought: ArrayVec::from([0; 5]),
+            cards: [0; 10],
+            dev_card_bought: [0; 5],
             used_dev_card_current_turn: false,
             id,
             num_road: 0,

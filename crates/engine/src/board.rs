@@ -26,7 +26,6 @@ pub enum TileType {
 #[derive(Clone, Copy, Debug)]
 pub struct Tile {
     pub tile_type: TileType,
-    pub has_robber: bool,
     pub tile_index: TileId,
 }
 
@@ -104,76 +103,80 @@ impl Structure {
 #[derive(Debug, Clone)]
 pub struct Board {
     // Coord to road.
-    pub roads: ArrayVec<Road, 72>,
+    pub roads: [Road; 72],
 
     // Coord to the structure
-    pub structures: ArrayVec<Structure, 54>,
+    pub structures: [Structure; 54],
 
     // Dice number to the tiles.
     // 2 to 12.
-    pub dice_to_tiles: ArrayVec<ArrayVec<Tile, 2>, 11>,
+    pub dice_to_tiles: [ArrayVec<Tile, 2>; 11],
+
+    // Node ID to the tiles around it that produce resources, so not the desert.
+    pub node_id_to_tiles: [ArrayVec<(TileId, /*dice=*/ u8, Resource), 3>; 54],
+
+    // The desert's tile until the robber moves. None on a board with no desert,
+    // which only tests build.
+    robber_tile_id: Option<TileId>,
 
     tiles: ArrayVec<TileType, 19>,
 }
 
 impl Board {
     pub fn new(tiles: &[(/*dice=*/ u8, TileType)]) -> Self {
-        let mut dice_to_tiles: ArrayVec<ArrayVec<Tile, 2>, 11> =
-            ArrayVec::from(from_fn(|_| ArrayVec::new()));
+        let mut dice_to_tiles: [ArrayVec<Tile, 2>; 11] =
+            from_fn(|_| ArrayVec::new());
 
         for (tile_index, tile) in tiles.iter().enumerate() {
             let (dice, tile_type) = *tile;
             dice_to_tiles[(dice - 2) as usize].push(Tile {
                 tile_type,
-                has_robber: tile_type == TileType::Desert,
                 tile_index: TileId::from(tile_index),
             });
         }
 
+        let node_id_to_tiles = from_fn(|node_id| {
+            NODE_TO_TILE[node_id]
+                .iter()
+                .filter_map(|tile_id| {
+                    // Tests build boards with fewer than 19 tiles.
+                    let (dice, tile_type) =
+                        *tiles.get(usize::from(*tile_id))?;
+                    // The desert produces nothing, so it is left out.
+                    Some((*tile_id, dice, tile_type_to_resource(tile_type)?))
+                })
+                .collect()
+        });
+
+        let robber_tile_id = tiles
+            .iter()
+            .position(|(_, t)| *t == TileType::Desert)
+            .map(TileId::from);
+
         Self {
-            roads: ArrayVec::from([Road::default(); 72]),
-            structures: ArrayVec::from([Structure::default(); 54]),
+            roads: [Road::default(); 72],
+            structures: [Structure::default(); 54],
             dice_to_tiles,
             tiles: ArrayVec::from_iter(tiles.iter().map(|(_, t)| *t)),
+            robber_tile_id,
+            node_id_to_tiles,
         }
     }
 
     pub fn get_tile_without_robber(&self) -> ArrayVec<TileId, 18> {
-        let mut v = ArrayVec::<TileId, 18>::new();
-
-        for tiles in &self.dice_to_tiles {
-            for t in tiles {
-                if !t.has_robber {
-                    v.push(t.tile_index);
-                }
-            }
-        }
-
-        v
+        (0..self.tiles.len())
+            .map(TileId::from)
+            .filter(|&id| Some(id) != self.robber_tile_id)
+            .collect()
     }
 
     pub fn get_robber_position(&self) -> TileId {
-        for tiles in &self.dice_to_tiles {
-            for t in tiles {
-                if t.has_robber {
-                    return t.tile_index;
-                }
-            }
-        }
-
-        panic!("The board does not have a robber")
+        self.robber_tile_id
+            .expect("The board does not have a robber")
     }
 
     pub fn move_robber_to(&mut self, tile_id: TileId) {
-        for tiles in &mut self.dice_to_tiles {
-            for t in tiles {
-                if t.has_robber {
-                    t.has_robber = false;
-                } else if t.tile_index == tile_id {
-                    t.has_robber = true
-                }
-            }
-        }
+        self.robber_tile_id = Some(tile_id);
     }
 
     pub fn new_from_rand(rng: &mut ChaCha8Rng) -> Self {
@@ -251,30 +254,6 @@ impl Board {
             .collect()
     }
 
-    // Each resource-producing tile adjacent to `node_id`, as (dice number,
-    // resource, whether the robber is on it). The desert is skipped.
-    pub fn get_tiles_near_node_id(
-        &self,
-        node_id: NodeId,
-    ) -> ArrayVec<(u8, Resource, bool), 3> {
-        let mut by_tile_id: [Option<(u8, Tile)>; 19] = [None; 19];
-        for (dice_offset, tiles) in self.dice_to_tiles.iter().enumerate() {
-            for t in tiles {
-                by_tile_id[usize::from(t.tile_index)] =
-                    Some((dice_offset as u8 + 2, *t));
-            }
-        }
-
-        NODE_TO_TILE[usize::from(node_id)]
-            .iter()
-            .filter_map(|id| {
-                let (dice, tile) = by_tile_id[usize::from(*id)]?;
-                let resource = tile_type_to_resource(tile.tile_type)?;
-                Some((dice, resource, tile.has_robber))
-            })
-            .collect()
-    }
-
     pub fn get_matching_resources(
         &self,
         dice: u8,
@@ -283,7 +262,7 @@ impl Board {
 
         tiles
             .iter()
-            .filter(|t| !t.has_robber)
+            .filter(|t| Some(t.tile_index) != self.robber_tile_id)
             .flat_map(|t| {
                 TILE_TO_NODE[usize::from(t.tile_index)]
                     .into_iter()
@@ -435,34 +414,45 @@ mod tests {
 
         board.build_structure(NodeId::new(0), player, Building::Settlement);
 
-        // Manually set the robber on tile 0
-        board.dice_to_tiles[(5 - 2) as usize][0].has_robber = true;
+        board.move_robber_to(TileId::new(0));
 
         let result = board.get_matching_resources(5);
         assert!(result.is_empty());
     }
 
     #[test]
-    fn get_tiles_near_node_id_reports_dice_and_resource() {
+    fn node_id_to_tiles_has_dice_and_resource() {
         let board = Board::new(&[(5, TileType::Fields)]);
 
-        let tiles = board.get_tiles_near_node_id(NodeId::new(0));
-        assert_eq!(tiles.as_slice(), &[(5, Resource::Grain, false)]);
+        assert_eq!(
+            board.node_id_to_tiles[0].as_slice(),
+            &[(TileId::new(0), 5, Resource::Grain)]
+        );
     }
 
     #[test]
-    fn get_tiles_near_node_id_reports_robber() {
-        let mut board = Board::new(&[(5, TileType::Fields)]);
-        board.dice_to_tiles[(5 - 2) as usize][0].has_robber = true;
-
-        let tiles = board.get_tiles_near_node_id(NodeId::new(0));
-        assert_eq!(tiles.as_slice(), &[(5, Resource::Grain, true)]);
-    }
-
-    #[test]
-    fn get_tiles_near_node_id_skips_desert() {
+    fn node_id_to_tiles_skips_desert() {
         let board = Board::new(&[(7, TileType::Desert)]);
 
-        assert!(board.get_tiles_near_node_id(NodeId::new(0)).is_empty());
+        assert!(board.node_id_to_tiles[0].is_empty());
+    }
+
+    #[test]
+    fn robber_starts_on_the_desert_and_moves() {
+        let mut board = Board::new(&[
+            (5, TileType::Fields),
+            (7, TileType::Desert),
+            (5, TileType::Hills),
+        ]);
+        let ids = |ids: &[u8]| {
+            ids.iter().map(|&id| TileId::new(id)).collect::<Vec<_>>()
+        };
+
+        assert_eq!(board.get_robber_position(), TileId::new(1));
+        assert_eq!(board.get_tile_without_robber().to_vec(), ids(&[0, 2]));
+
+        board.move_robber_to(TileId::new(2));
+        assert_eq!(board.get_robber_position(), TileId::new(2));
+        assert_eq!(board.get_tile_without_robber().to_vec(), ids(&[0, 1]));
     }
 }
