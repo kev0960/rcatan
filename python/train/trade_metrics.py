@@ -23,6 +23,8 @@ ROLLOUT_METRICS = (
     "trade_steps_fraction",
     "trade_proposal_entropy_share",
     "non_trade_steps",
+    "finished_games",
+    "avg_game_turns",
 )
 
 
@@ -32,12 +34,19 @@ def rollout_metrics(
     masks: torch.Tensor,
     entropy: torch.Tensor,
     next_masks: torch.Tensor,
+    game_ended: torch.Tensor,
+    game_turns: torch.Tensor,
     offer_entropy: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Summarize (time, games) actions and entropy using flattened legal masks.
 
     A missing phase or denominator reports zero. A forced action contributes
     to step counts but has no meaningful normalized entropy.
+
+    `game_ended`, (time, games), marks the steps that won a game. `game_turns`,
+    (games,), holds the turns completed so far in each slot's game in progress
+    and is updated in place: games carry over between rollouts. A game counts
+    in the rollout it finishes in, with all its turns, whoever's they were.
 
     With direct offers (`train.ppo.DIRECT_OFFERS`) a trade offer is one row,
     not two. Pass `offer_entropy`, (time, games): each row's entropy among
@@ -104,6 +113,35 @@ def rollout_metrics(
     resolved = offers + pending_before - pending_after
     completed = (a > SELECT_NO_TRADE_PARTNER).sum()
     turns = (a == END_TURN).sum()
+
+    # Add up the game lengths without a loop. `slot_turns` is a running count
+    # of each slot's EndTurns. It starts from the turns carried over in
+    # `game_turns` and doesn't reset when a game ends. `at_last_win` is that
+    # count at the slot's last win (0 if it has none): the count never goes
+    # down, so the largest one at a win is the last win's.
+    #
+    # Example: one slot, whose game had already completed 2 turns.
+    #
+    #   step  action       slot_turns  slot_turns * game_ended
+    #   0     other        2           0
+    #   1     EndTurn      3           0
+    #   2     wins game 1  3           3
+    #   3     EndTurn      4           0
+    #   4     EndTurn      5           0
+    #   5     wins game 2  5           5  <-- at_last_win
+    #   6     EndTurn      6           0
+    #   7     other        6           0
+    #
+    # Average length: game 1 completed 3 turns and game 2 completed 5 - 3 = 2,
+    # which add up to at_last_win. Each game also lasted the turn it was won
+    # in, which has no EndTurn, so the average is (5 + 2) / 2 = 3.5 turns.
+    #
+    # Carry-over: the 6 - 5 = 1 turn after the last win belongs to the next
+    # game, so it goes into `game_turns` for the next rollout.
+    slot_turns = game_turns + (actions == END_TURN).cumsum(dim=0)
+    at_last_win = (slot_turns * game_ended).amax(dim=0)
+    game_turns.copy_(slot_turns[-1] - at_last_win)
+    finished = game_ended.sum()
     out.update(
         trade_initiation_rate=ratio((a == INITIATE_TRADE).sum(), can_initiate.sum()),
         trade_acceptance_rate=ratio((a == ACCEPT_TRADE).sum(), response.sum()),
@@ -113,6 +151,8 @@ def rollout_metrics(
         trade_steps_fraction=(a >= INITIATE_TRADE).float().mean(),
         trade_proposal_entropy_share=(h * proposal).sum() / h.sum().clamp_min(1e-12),
         non_trade_steps=(a < INITIATE_TRADE).sum(),
+        finished_games=finished,
+        avg_game_turns=ratio(at_last_win.sum() + finished, finished),
     )
     # Transfer only the aggregated scalars, with a single device sync.
     values = torch.stack([out[key] for key in ROLLOUT_METRICS]).tolist()

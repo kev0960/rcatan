@@ -340,6 +340,11 @@ def test_rollout_metrics_count_a_direct_offer_as_its_two_decisions():
             masks[i, row] = True
         return masks
 
+    def won_on_last_step(legal):
+        ended = torch.zeros(len(legal), 1, dtype=torch.bool)
+        ended[-1] = True
+        return ended, torch.zeros(1, dtype=torch.int64)
+
     two_step_masks = masks_of(two_step_legal)
     probs = two_step_masks.float()
     probs[7, offer + 1] = 0  # Deterministic despite two legal offers.
@@ -349,6 +354,7 @@ def test_rollout_metrics_count_a_direct_offer_as_its_two_decisions():
         two_step_masks,
         two_step_entropy[:, None],
         two_step_masks[:1],
+        *won_on_last_step(two_step_legal),
     )
 
     # Main-phase entropy (trading as one option) and entropy among offers,
@@ -362,6 +368,7 @@ def test_rollout_metrics_count_a_direct_offer_as_its_two_decisions():
         direct_masks,
         main[:, None],
         direct_masks[:1],
+        *won_on_last_step(direct_legal),
         offer_entropy=among[:, None],
     )
     assert out == pytest.approx(expected)

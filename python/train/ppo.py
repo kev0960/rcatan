@@ -1143,6 +1143,9 @@ class PPO:
             self._actor_aux is not None
         )
         self.engine = Engine(batch_size=batch_size, seed=SEED)
+        # Per game slot, the turns completed so far in the game in progress.
+        # Kept between rollouts, as the games are (see `rollout_metrics`).
+        self.game_turns = torch.zeros(batch_size, dtype=torch.int64, device=DEVICE)
 
         # Keep the groups and Adam state across stage changes. The first
         # group is board play, the optional second one is all trading.
@@ -1605,6 +1608,8 @@ class PPO:
             flat_mask,
             torch.stack(self.buf_entropies),
             torch.as_tensor(self.engine.get_action_mask(), device=DEVICE),
+            torch.as_tensor(np.asarray(self.buf_game_ended_mask), device=DEVICE),
+            self.game_turns,
             offer_entropy=(
                 torch.stack(self.buf_offer_entropies) if self.direct_offers else None
             ),
