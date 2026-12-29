@@ -722,10 +722,17 @@ class AdaLNZero(nn.Module):
         WITHOUT concatenating 199 raw globals onto every node!
     """
 
-    def __init__(self, dim: int, cond_dim: int | None = None):
+    def __init__(
+        self,
+        dim: int,
+        cond_dim: int | None = None,
+        *,
+        norm_cond: bool = False,
+    ):
         super().__init__()
 
         self.norm = make_rms_norm(dim)
+        self.norm_cond = norm_cond
         self.proj = nn.Linear(cond_dim or dim, 3 * dim)
 
         nn.init.zeros_(self.proj.weight)
@@ -743,6 +750,11 @@ class AdaLNZero(nn.Module):
             modulated: (B, N, D) = norm(x) * (1 + scale) + shift
             gate: (B, 1, D) residual gate to multiply the sublayer output by.
         """
+        if self.norm_cond:
+            c = cond.float()
+            cond = (
+                c * torch.rsqrt(c.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            ).to(cond.dtype)
 
         # (B, 3 * D) -> (B, 1, 3 * D) -> (B, 1, D) * 3
         shift, scale, gate = self.proj(F.silu(cond)).unsqueeze(1).chunk(3, dim=-1)
@@ -1187,6 +1199,7 @@ class MultiGraphBlock(nn.Module):
         node_tile_valid: torch.Tensor,
         tile_node_inc: torch.Tensor,
         tile_hex_dist: torch.Tensor,
+        norm_cond: bool = False,
     ):
         super().__init__()
         self.register_buffer(
@@ -1204,7 +1217,7 @@ class MultiGraphBlock(nn.Module):
         )
 
         # Step 1: local Node <-> Road conv + opponent-blocked Line-Graph road update.
-        self.node_conv_adaln = AdaLNZero(dim)
+        self.node_conv_adaln = AdaLNZero(dim, norm_cond=norm_cond)
         self.node_conv = DenseRoadConv(dim, heads, road_dim, road_endpoints)
         self.road_update = LineGraphRoadUpdate(dim, road_dim, road_endpoints)
 
@@ -1235,7 +1248,7 @@ class MultiGraphBlock(nn.Module):
         self.td_player_norm = make_rms_norm(dim)
         self.t2n = nn.Linear(3 * dim, dim)
         self.t2n_gate = nn.Parameter(torch.zeros(dim))
-        self.node_ffn_adaln = AdaLNZero(dim)
+        self.node_ffn_adaln = AdaLNZero(dim, norm_cond=norm_cond)
         self.node_ffn = SwiGLU(dim)
 
     def forward(
@@ -1356,6 +1369,7 @@ class MultiGraphBackbone(nn.Module):
         road_dim: int = ROAD_HIDDEN_SIZE,
         heads: int = NUM_HEADS,
         privileged: bool = False,
+        norm_cond: bool = False,
     ):
         super().__init__()
         self.privileged = privileged
@@ -1401,6 +1415,7 @@ class MultiGraphBackbone(nn.Module):
                 node_tile_valid=node_tile_valid,
                 tile_node_inc=tile_node_inc,
                 tile_hex_dist=tile_hex_dist,
+                norm_cond=norm_cond,
             )
             for _ in range(num_layers)
         )
@@ -2122,6 +2137,7 @@ class MultiGraphCritic(nn.Module):
             road_dim=road_dim,
             heads=heads,
             privileged=privileged,
+            norm_cond=True,
         )
         readout = nn.Linear(dim, 1)
         nn.init.orthogonal_(readout.weight, gain=1.0)

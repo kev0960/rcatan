@@ -11,8 +11,6 @@ import torch
 from tqdm import tqdm
 
 from train.network_graph import (
-    DEFAULT_GLOBAL_CONDITIONING,
-    GLOBAL_CONDITIONINGS,
     GLOBAL_DIM,
     HIDDEN_SIZE,
     NUM_HEADS,
@@ -93,9 +91,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--network",
         choices=NETWORKS,
-        help="actor and critic architecture: graph (road-only graph attention), "
-        "multi_graph (heterogeneous node/road/tile/player/resource graph), "
-        f"or ff (feed-forward) (default: {DEFAULT_NETWORK}, or the resumed run's)",
+        help="actor (and default critic) architecture: graph (road-only graph "
+        "attention), multi_graph (heterogeneous node/road/tile/player/resource "
+        f"graph), or ff (feed-forward) (default: {DEFAULT_NETWORK}, or the "
+        "resumed run's)",
+    )
+    parser.add_argument(
+        "--critic-network",
+        choices=NETWORKS,
+        help="critic architecture: graph (298K road-only graph critic, default "
+        "width 128), multi_graph, or ff. Changing it on a resumed run keeps "
+        "the actor and starts the critic fresh (default: matches --network, "
+        "or the resumed run's)",
     )
     parser.add_argument(
         "--hidden-size",
@@ -110,15 +117,6 @@ def parse_args() -> argparse.Namespace:
         choices=TRAINING_STATE_LENS,
         help="public global features shared by the graph actor and critic. "
         f"Training includes the trade features (default: {GLOBAL_DIM}).",
-    )
-    parser.add_argument(
-        "--global-conditioning",
-        choices=GLOBAL_CONDITIONINGS,
-        help="how the graph encoder feeds global features into the 54 board "
-        "nodes: concat (legacy: concatenate 199/232 globals onto every node) "
-        "or adaln (pure 30-dim node input + per-layer AdaLN-Zero FiLM "
-        f"conditioning) (default: {DEFAULT_GLOBAL_CONDITIONING}, or the "
-        "resumed run's)",
     )
     parser.add_argument(
         "--critic-hidden-size",
@@ -441,10 +439,16 @@ def resolve_network_settings(
 ) -> None:
     """Restore the saved architecture or use the defaults for a new run."""
     network = resume.network if resume else args.network or DEFAULT_NETWORK
+    saved_critic_network = (
+        (resume.critic_network or resume.network) if resume else None
+    )
+    critic_network = args.critic_network or saved_critic_network or network
+    critic_switched = resume is not None and critic_network != saved_critic_network
+
     if network != "multi_graph" and args.hidden_size is not None:
         raise SystemExit("--hidden-size only applies to --network multi_graph")
     if network == "ff":
-        graph_options = ("global_features", "global_conditioning", "critic_hidden_size")
+        graph_options = ("global_features",)
         if not resume:
             graph_options += ("actor_layers", "actor_head")
         for name in graph_options:
@@ -457,16 +461,21 @@ def resolve_network_settings(
             raise SystemExit("--actor-head only applies to --network graph")
         if args.global_features is not None:
             raise SystemExit("--global-features only applies to --network graph")
-        if args.global_conditioning is not None:
-            raise SystemExit("--global-conditioning only applies to --network graph")
-        if (
-            args.critic_hidden_size is not None
-            and args.critic_hidden_size % MULTI_GRAPH_HEAD_DIM
-        ):
-            raise SystemExit(
-                "--critic-hidden-size for multi_graph must be a positive "
-                f"multiple of {MULTI_GRAPH_HEAD_DIM}"
-            )
+
+    if critic_network == "ff" and args.critic_hidden_size is not None:
+        raise SystemExit(
+            "--critic-hidden-size only applies to --network graph or multi_graph "
+            "critics"
+        )
+    if (
+        critic_network == "multi_graph"
+        and args.critic_hidden_size is not None
+        and args.critic_hidden_size % MULTI_GRAPH_HEAD_DIM
+    ):
+        raise SystemExit(
+            "--critic-hidden-size for multi_graph must be a positive "
+            f"multiple of {MULTI_GRAPH_HEAD_DIM}"
+        )
 
     if resume:
         if resume.state_len not in TRAINING_STATE_LENS.values():
@@ -478,14 +487,12 @@ def resolve_network_settings(
             "actor_layers": resume.actor_layers,
             "actor_head": resume.actor_head,
             "global_features": global_dim(resume.state_len),
-            "global_conditioning": (
-                resume.global_conditioning or DEFAULT_GLOBAL_CONDITIONING
-            ),
             "hidden_size": resume.hidden_size,
-            "critic_hidden_size": resume.critic_hidden_size,
             # The offer scores were learned in a different phase.
             "direct_offers": resume.direct_offers,
         }
+        if not critic_switched:
+            saved["critic_hidden_size"] = resume.critic_hidden_size
         for name, value in saved.items():
             requested = getattr(args, name)
             if requested is not None and requested != value:
@@ -494,30 +501,39 @@ def resolve_network_settings(
                     f"{resume.path} ({value}); start a new run to change it"
                 )
             setattr(args, name, value)
+        args.critic_network = critic_network
+        if critic_switched:
+            if critic_network == "graph":
+                args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
+            elif critic_network == "multi_graph":
+                args.critic_hidden_size = args.critic_hidden_size or (
+                    args.hidden_size
+                    if args.hidden_size is not None
+                    else MULTI_GRAPH_HIDDEN_SIZE
+                )
+            else:
+                args.critic_hidden_size = None
     else:
         args.network = network
+        args.critic_network = critic_network
         args.actor_head = args.actor_head or DEFAULT_ACTOR_HEAD
         default_layers = (
             MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
         )
         args.actor_layers = args.actor_layers or default_layers
         args.global_features = args.global_features or GLOBAL_DIM
-        args.global_conditioning = (
-            args.global_conditioning or DEFAULT_GLOBAL_CONDITIONING
-        )
-        if (
-            args.network == "graph"
-            and args.global_conditioning != DEFAULT_GLOBAL_CONDITIONING
-            and args.actor_head.startswith("transformer")
-        ):
-            raise SystemExit(
-                "--global-conditioning adaln only applies to entity graph heads"
-            )
-        if args.network == "graph":
-            args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
-        elif args.network == "multi_graph":
+        if args.network == "multi_graph":
             args.hidden_size = args.hidden_size or MULTI_GRAPH_HIDDEN_SIZE
-            args.critic_hidden_size = args.critic_hidden_size or args.hidden_size
+        if critic_network == "graph":
+            args.critic_hidden_size = args.critic_hidden_size or HIDDEN_SIZE
+        elif critic_network == "multi_graph":
+            args.critic_hidden_size = args.critic_hidden_size or (
+                args.hidden_size
+                if args.hidden_size is not None
+                else MULTI_GRAPH_HIDDEN_SIZE
+            )
+        else:
+            args.critic_hidden_size = None
         if args.direct_offers is None:
             args.direct_offers = DIRECT_OFFERS
     if args.critic_privileged is None:
@@ -686,6 +702,7 @@ def write_config(checkpoint_dir: Path, config: dict, start_iter: int) -> dict:
     if previous is not None:
         # Older runs applied gamma and lambda at each of a player's decisions.
         previous.setdefault("discount_unit", "decision")
+        previous.setdefault("critic_network", previous.get("network"))
     resumes = previous["resumes"] if previous else []
     if start_iter:
         changed = {
@@ -746,11 +763,11 @@ def main():
         max_grad_norm=args.max_grad_norm or None,
         critic_privileged=args.critic_privileged,
         state_len=TRAINING_STATE_LENS[args.global_features],
+        critic_network=args.critic_network,
         critic_hidden_size=args.critic_hidden_size,
         trade_proposal_entropy_coef=args.trade_proposal_entropy_coef,
         direct_offers=args.direct_offers,
         hidden_size=args.hidden_size,
-        global_conditioning=args.global_conditioning,
     )
     start_iter = 0
     if resume:
@@ -801,6 +818,7 @@ def main():
         # Total iterations once this invocation finishes.
         "iterations": start_iter + args.iterations,
         "network": args.network,
+        "critic_network": ppo.critic_network,
         "actor_layers": args.actor_layers,
         "actor_head": ppo.actor_head,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
@@ -845,12 +863,13 @@ def main():
     }
     if args.network == "graph":
         config["global_features"] = args.global_features
-        config["global_conditioning"] = ppo.global_conditioning
-        config["critic_hidden_size"] = ppo.critic_hidden_size
     elif args.network == "multi_graph":
         config["hidden_size"] = ppo.hidden_size
-        config["critic_hidden_size"] = ppo.critic_hidden_size
         config["belief_loss_coef"] = ppo.belief_loss_coef
+    if ppo.critic_network in ("graph", "multi_graph"):
+        config["critic_hidden_size"] = ppo.critic_hidden_size
+    if ppo.critic_weight_decay:
+        config["critic_weight_decay"] = ppo.critic_weight_decay
     # Every checkpoint saved from here on carries the run's config.
     ppo.config = write_config(checkpoint_dir, config, start_iter)
     train_file, train_writer = _open_csv(
@@ -913,18 +932,26 @@ def main():
     )
 
     try:
+        critic_desc = (
+            f"critic: {ppo.critic_network}"
+            + (
+                f" width {ppo.critic_hidden_size}"
+                if ppo.critic_network in ("graph", "multi_graph")
+                else ""
+            )
+        )
         tqdm.write(
             f"network: {args.network}"
             + (
                 f" (actor layers {args.actor_layers}, "
                 f"actor head: {ppo.actor_head}, globals: {args.global_features}, "
-                f"actor width: {HIDDEN_SIZE}, critic width: {ppo.critic_hidden_size})"
+                f"actor width: {HIDDEN_SIZE}, {critic_desc})"
                 if args.network == "graph"
                 else (
                     f" (actor layers {args.actor_layers}, "
-                    f"actor width: {ppo.hidden_size}, critic width: {ppo.critic_hidden_size})"
+                    f"actor width: {ppo.hidden_size}, {critic_desc})"
                     if args.network == "multi_graph"
-                    else ""
+                    else (f" ({critic_desc})" if ppo.critic_network != args.network else "")
                 )
             )
             + f", compile: {args.compile}, "
@@ -941,6 +968,10 @@ def main():
             + (
                 f", actor weight decay: {args.actor_weight_decay:g}"
                 if args.actor_weight_decay else ""
+            )
+            + (
+                f", critic weight decay: {ppo.critic_weight_decay:g}"
+                if ppo.critic_weight_decay else ""
             )
             + (
                 ", vp reward fade: {}-{}".format(*args.vp_reward_fade)

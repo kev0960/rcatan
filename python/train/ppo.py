@@ -14,9 +14,7 @@ from train.network_ff import FeedForwardNN
 from train.network_graph import (
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
-    DEFAULT_GLOBAL_CONDITIONING,
     END_TURN,
-    GLOBAL_CONDITIONINGS,
     HIDDEN_SIZE,
     INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
@@ -208,21 +206,32 @@ def entropy_bonus(
     entropy: torch.Tensor,
     actions: torch.Tensor,
     trade_proposal_entropy_coef: float,
-    proposal_entropy: torch.Tensor | None = None,
+    *,
+    p_trade: torch.Tensor | None = None,
+    among_offers: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Weight offer selection separately, keeping the full minibatch denominator.
 
     Two-step route: a row is either an offer selection or not, by its action.
-    Direct offers: one row holds both kinds, so pass `proposal_entropy`, the
-    row's P(trade) * H(offer | trade) (see `offer_entropy`); the rest of its
-    entropy keeps ENTROPY_COEF. Both weight the same thing in expectation."""
+    Direct offers: one row holds both kinds, so pass `p_trade` and
+    `among_offers` from `offer_entropy`. The row's entropy splits into
+    `main_entropy = entropy - p_trade * among_offers` (weighted by
+    `ENTROPY_COEF`) plus `p_trade.detach() * among_offers` (weighted by
+    `trade_proposal_entropy_coef`). Detaching `p_trade` in the proposal term
+    blocks the extra gradient through `P(trade)` that would otherwise push
+    `InitiateTrade` up whenever many offers are legal, matching the two-step
+    route's entropy gradient in expectation."""
+    if (p_trade is None) != (among_offers is None):
+        raise ValueError("p_trade and among_offers must be passed together")
+    if p_trade is not None:
+        assert among_offers is not None
+        main_entropy = entropy - p_trade * among_offers
+        return (
+            ENTROPY_COEF * main_entropy
+            + trade_proposal_entropy_coef * p_trade.detach() * among_offers
+        ).mean()
     if trade_proposal_entropy_coef == ENTROPY_COEF:
         return ENTROPY_COEF * entropy.mean()
-    if proposal_entropy is not None:
-        return (
-            ENTROPY_COEF * (entropy - proposal_entropy)
-            + trade_proposal_entropy_coef * proposal_entropy
-        ).mean()
     proposal = (actions >= TRADE_OFFERS.start) & (actions < TRADE_OFFERS.stop)
     coef = torch.where(proposal, trade_proposal_entropy_coef, ENTROPY_COEF)
     return (coef * entropy).mean()
@@ -285,6 +294,10 @@ CRITIC_PRIVILEGED = True
 # optimizer state is the same with or without it and checkpoints load either
 # way. 0 = off, as in every run before 2026-12-06.
 ACTOR_WEIGHT_DECAY = 0.0
+# Decoupled weight decay on MultiGraphCritic's 2D+ weight matrices. Without
+# decay, SwiGLU weights in the 3rd critic block grew unboundedly and blew up
+# the global/node residual streams (20261223-024713, 20261227-223802).
+MULTI_GRAPH_CRITIC_WEIGHT_DECAY = 0.01
 # Actors trained on an older state read only the prefix they learned from.
 LOADABLE_STATE_LENS = (
     STATE_LEN,
@@ -368,20 +381,12 @@ def build_actor(
     state_len: int = ACTOR_INPUT_SIZE,
     num_actions: int = ACTOR_OUTPUT_SIZE,
     hidden_size: int | None = None,
-    global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
 ) -> nn.Module:
     """Build the actor; layer count applies to graph/multi_graph, actor_head
-    and global_conditioning apply to graph, and hidden_size applies to
-    multi_graph. `state_len` is the state the actor was trained on (see
-    LOADABLE_STATE_LENS); it always runs on the current state. `num_actions`
-    is the action space it outputs logits for (see LOADABLE_NUM_ACTIONS)."""
-    if global_conditioning not in GLOBAL_CONDITIONINGS:
-        raise ValueError(
-            f"unknown global_conditioning: {global_conditioning!r} "
-            f"(expected {GLOBAL_CONDITIONINGS})"
-        )
-    if network != "graph" and global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
-        raise ValueError("global_conditioning only applies to graph networks")
+    applies to graph, and hidden_size applies to multi_graph. `state_len` is
+    the state the actor was trained on (see LOADABLE_STATE_LENS); it always
+    runs on the current state. `num_actions` is the action space it outputs
+    logits for (see LOADABLE_NUM_ACTIONS)."""
     if network == "multi_graph":
         if state_len != ACTOR_INPUT_SIZE:
             raise ValueError(
@@ -415,10 +420,6 @@ def build_actor(
             else None
         )
         if actor_head.startswith("transformer"):
-            if global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
-                raise ValueError(
-                    "global_conditioning='adaln' only applies to entity graph heads"
-                )
             return TransformerActor(
                 road_endpoints, num_layers, state_len, tile_nodes, num_actions
             )
@@ -433,7 +434,6 @@ def build_actor(
             ),
             proposal_only=actor_head == "entity-trade",
             split_trade=actor_head == "entity-trade-split",
-            global_conditioning=global_conditioning,
         )
     if network == "ff":
         return FeedForwardNN(input_size=state_len, output_size=num_actions)
@@ -451,17 +451,9 @@ def build_critic(
     privileged: bool = False,
     state_len: int = ACTOR_INPUT_SIZE,
     hidden_size: int | None = None,
-    global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
 ) -> nn.Module:
     """A critic over the state, plus the privileged features if
     `privileged` (see CRITIC_PRIVILEGED)."""
-    if global_conditioning not in GLOBAL_CONDITIONINGS:
-        raise ValueError(
-            f"unknown global_conditioning: {global_conditioning!r} "
-            f"(expected {GLOBAL_CONDITIONINGS})"
-        )
-    if network != "graph" and global_conditioning != DEFAULT_GLOBAL_CONDITIONING:
-        raise ValueError("global_conditioning only applies to graph networks")
     input_size = critic_input_size(privileged, state_len)
     if network == "multi_graph":
         if state_len != ACTOR_INPUT_SIZE:
@@ -481,7 +473,6 @@ def build_critic(
             torch.from_numpy(Engine.road_endpoints()),
             state_len=input_size,
             hidden_size=HIDDEN_SIZE if hidden_size is None else hidden_size,
-            global_conditioning=global_conditioning,
         )
     if network == "ff":
         if hidden_size is not None:
@@ -634,6 +625,7 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         )
 
     _reject_global_fusion(checkpoint, path)
+    _reject_adaln(checkpoint, path)
     actor = build_actor(
         network,
         num_layers,
@@ -641,11 +633,6 @@ def load_actor(path: str | Path, device: str | torch.device = DEVICE) -> nn.Modu
         state_len,
         num_actions,
         hidden_size=checkpoint.get("hidden_size") if network == "multi_graph" else None,
-        global_conditioning=(
-            checkpoint.get("global_conditioning", DEFAULT_GLOBAL_CONDITIONING)
-            if network == "graph"
-            else DEFAULT_GLOBAL_CONDITIONING
-        ),
     )
     actor.load_state_dict(state_dict)
     if num_actions == LEGACY_NUM_ACTIONS:
@@ -882,7 +869,7 @@ class ResumeCheckpoint(NamedTuple):
     direct_offers: bool
     config: dict | None = None
     hidden_size: int | None = None
-    global_conditioning: str | None = None
+    critic_network: str | None = None
 
 
 def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
@@ -903,7 +890,9 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         path = actors[-1]
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     _reject_global_fusion(checkpoint, path)
+    _reject_adaln(checkpoint, path)
     network = checkpoint.get("network", "ff")
+    critic_network = checkpoint.get("critic_network", network)
     config = checkpoint.get("config") or {}
     default_layers = MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
     hidden_size = (
@@ -912,17 +901,9 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         else None
     )
     default_critic_width = (
-        hidden_size
-        if network == "multi_graph"
-        else (HIDDEN_SIZE if network == "graph" else None)
-    )
-    saved_conditioning = checkpoint.get(
-        "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
-    )
-    global_conditioning = (
-        saved_conditioning
-        if network == "graph" and saved_conditioning != DEFAULT_GLOBAL_CONDITIONING
-        else None
+        (hidden_size if hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE)
+        if critic_network == "multi_graph"
+        else (HIDDEN_SIZE if critic_network == "graph" else None)
     )
     return ResumeCheckpoint(
         path=path,
@@ -937,7 +918,7 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         direct_offers=checkpoint.get("direct_offers", False),
         config=checkpoint.get("config"),
         hidden_size=hidden_size,
-        global_conditioning=global_conditioning,
+        critic_network=critic_network,
     )
 
 
@@ -951,6 +932,20 @@ def _reject_global_fusion(checkpoint: dict, path: str | Path) -> None:
         raise ValueError(
             f"{path} was trained with global fusion, which was removed; "
             "it can't be loaded by this version"
+        )
+
+
+def _reject_adaln(checkpoint: dict, path: str | Path) -> None:
+    """AdaLN global conditioning for `GraphEncoder` was removed on 2026-12-27:
+    its runs (20261224-195342, 20261224-202821, 20261224-223904) trailed the
+    concat encoder. Checkpoints from that window record `global_conditioning`;
+    those with `"concat"` still load, and those with `"adaln"` can't, since
+    their encoder layers were removed."""
+    conditioning = checkpoint.get("global_conditioning", "concat")
+    if conditioning != "concat":
+        raise ValueError(
+            f"{path} was trained with global_conditioning={conditioning!r} "
+            "(AdaLN), which was removed; it can't be loaded by this version"
         )
 
 
@@ -1011,13 +1006,14 @@ class PPO:
         max_grad_norm: float | None = MAX_GRAD_NORM,
         critic_privileged: bool = CRITIC_PRIVILEGED,
         actor_weight_decay: float = ACTOR_WEIGHT_DECAY,
+        critic_weight_decay: float | None = None,
         state_len: int = ACTOR_INPUT_SIZE,
+        critic_network: str | None = None,
         critic_hidden_size: int | None = None,
         trade_proposal_entropy_coef: float = ENTROPY_COEF,
         direct_offers: bool = DIRECT_OFFERS,
         hidden_size: int | None = None,
         belief_loss_coef: float = BELIEF_LOSS_COEF,
-        global_conditioning: str = DEFAULT_GLOBAL_CONDITIONING,
     ):
         if state_len not in TRAINING_STATE_LENS.values():
             raise ValueError(
@@ -1025,6 +1021,12 @@ class PPO:
             )
         if network != "graph" and state_len != ACTOR_INPUT_SIZE:
             raise ValueError("a shorter public state only applies to graph networks")
+        if critic_network is None:
+            critic_network = network
+        if critic_network not in NETWORKS:
+            raise ValueError(
+                f"unknown critic_network: {critic_network!r} (expected {NETWORKS})"
+            )
         if actor_layers is None:
             actor_layers = (
                 MULTI_GRAPH_NUM_LAYERS if network == "multi_graph" else NUM_LAYERS
@@ -1033,18 +1035,20 @@ class PPO:
             hidden_size = (
                 MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
             )
-            if critic_hidden_size is None:
-                critic_hidden_size = hidden_size
         elif hidden_size is not None:
             raise ValueError("hidden_size only applies to multi_graph networks")
-        if network == "graph" and critic_hidden_size is None:
+        if critic_network == "multi_graph" and critic_hidden_size is None:
+            critic_hidden_size = (
+                hidden_size if hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE
+            )
+        if critic_network == "graph" and critic_hidden_size is None:
             critic_hidden_size = HIDDEN_SIZE
         if advantage not in ADVANTAGES:
             raise ValueError(
                 f"unknown advantage: {advantage!r} (expected {ADVANTAGES})"
             )
         if critic_passes is None:
-            critic_passes = min(CRITIC_PASSES[network], actor_passes)
+            critic_passes = min(CRITIC_PASSES[critic_network], actor_passes)
         if actor_passes < 1:
             raise ValueError(f"actor_passes must be at least 1, got {actor_passes}")
         # The critic trains on the first `critic_passes` of the actor's passes.
@@ -1056,6 +1060,16 @@ class PPO:
         if actor_weight_decay < 0:
             raise ValueError(
                 f"actor_weight_decay must be 0 or positive, got {actor_weight_decay}"
+            )
+        if critic_weight_decay is None:
+            critic_weight_decay = (
+                MULTI_GRAPH_CRITIC_WEIGHT_DECAY
+                if critic_network == "multi_graph"
+                else 0.0
+            )
+        if critic_weight_decay < 0:
+            raise ValueError(
+                f"critic_weight_decay must be 0 or positive, got {critic_weight_decay}"
             )
         if max_grad_norm is not None and max_grad_norm <= 0:
             raise ValueError(
@@ -1082,7 +1096,6 @@ class PPO:
         self.hidden_size = hidden_size
         # The feed-forward and multi_graph actors each have a single head.
         self.actor_head = actor_head if network == "graph" else LEGACY_ACTOR_HEAD
-        self.global_conditioning = global_conditioning
         self.state_len = state_len
         self.actor = build_actor(
             network,
@@ -1090,22 +1103,22 @@ class PPO:
             self.actor_head,
             state_len,
             hidden_size=hidden_size,
-            global_conditioning=global_conditioning,
         ).to(DEVICE)
         # The actor as matches play it: on the two-step route (see
         # DirectOfferActor). Shares the actor's parameters.
         self.match_actor = (
             DirectOfferActor(self.actor).to(DEVICE) if direct_offers else self.actor
         )
+        self.critic_network = critic_network
         self.critic_privileged = critic_privileged
         self.critic_hidden_size = critic_hidden_size
         self.actor_weight_decay = actor_weight_decay
+        self.critic_weight_decay = critic_weight_decay
         self.critic = build_critic(
-            network,
+            critic_network,
             critic_privileged,
             state_len,
             critic_hidden_size,
-            global_conditioning=global_conditioning,
         ).to(DEVICE)
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
@@ -1148,6 +1161,9 @@ class PPO:
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(), lr=LEARNING_RATE * critic_lr_scale
         )
+        self._decayed_critic_params = [
+            p for p in self.critic.parameters() if p.ndim >= 2
+        ]
 
         # The run's config, saved into every checkpoint (see `train.__main__`).
         self.config: dict | None = None
@@ -1178,6 +1194,7 @@ class PPO:
     def _checkpoint_metadata(self) -> dict:
         metadata = {
             "network": self.network,
+            "critic_network": self.critic_network,
             "num_layers": self.actor_layers,
             "actor_head": self.actor_head,
             "state_len": self.state_len,
@@ -1186,12 +1203,12 @@ class PPO:
             "direct_offers": self.direct_offers,
             "config": self.config,
         }
-        if self.network in ("graph", "multi_graph"):
+        if self.critic_network in ("graph", "multi_graph"):
             metadata["critic_hidden_size"] = self.critic_hidden_size
-        if self.network == "graph":
-            metadata["global_conditioning"] = self.global_conditioning
         if self.network == "multi_graph":
             metadata["hidden_size"] = self.hidden_size
+        if self.critic_network == "multi_graph":
+            metadata["critic_adaln_norm"] = True
         return metadata
 
     def save_actor(self, path: str | Path) -> None:
@@ -1272,30 +1289,13 @@ class PPO:
                 f"actor, but this run uses {self.actor_layers}"
             )
         _reject_global_fusion(checkpoint, path)
-        donor_conditioning = checkpoint.get(
-            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
-        )
-        if donor_conditioning != self.global_conditioning:
-            raise ValueError(
-                f"{path} has global_conditioning={donor_conditioning}, but this "
-                f"run uses global_conditioning={self.global_conditioning}; "
-                "start from scratch when changing the graph encoder"
-            )
+        _reject_adaln(checkpoint, path)
         saved_head = checkpoint.get("actor_head", LEGACY_ACTOR_HEAD)
         if saved_head != self.actor_head:
             raise ValueError(
                 f"{path} has actor_head={saved_head}, but this run uses "
                 f"actor_head={self.actor_head}; resume with the checkpoint's "
                 "architecture or start a new run"
-            )
-        saved_conditioning = checkpoint.get(
-            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
-        )
-        if self.network == "graph" and saved_conditioning != self.global_conditioning:
-            raise ValueError(
-                f"{path} has global_conditioning={saved_conditioning}, but this "
-                f"run uses global_conditioning={self.global_conditioning}; "
-                "resume with the checkpoint's architecture or start a new run"
             )
         saved_len = checkpoint.get("state_len", ACTOR_INPUT_SIZE)
         if saved_len != self.state_len:
@@ -1310,12 +1310,18 @@ class PPO:
                     f"{path} has hidden_size={saved_dim}, "
                     f"but this run uses {self.hidden_size}"
                 )
+        saved_critic_network = checkpoint.get(
+            "critic_network", checkpoint.get("network", "ff")
+        )
         default_saved_critic_width = (
-            self.hidden_size if self.network == "multi_graph" else HIDDEN_SIZE
+            (self.hidden_size if self.hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE)
+            if saved_critic_network == "multi_graph"
+            else HIDDEN_SIZE
         )
         saved_width = checkpoint.get("critic_hidden_size", default_saved_critic_width)
         if (
-            self.network in ("graph", "multi_graph")
+            saved_critic_network == self.critic_network
+            and self.critic_network in ("graph", "multi_graph")
             and "critic" in checkpoint
             and saved_width != self.critic_hidden_size
         ):
@@ -1344,8 +1350,18 @@ class PPO:
             if self.actor_head == "entity-trade-split":
                 # requires_grad isn't part of a state dict.
                 self._set_board_frozen(self.actor_lr == 0)
-            if checkpoint.get("critic_privileged", False) != self.critic_privileged:
-                # The critic's input changed size. Start it fresh.
+            if (
+                saved_critic_network != self.critic_network
+                or checkpoint.get("critic_privileged", False) != self.critic_privileged
+            ):
+                # The critic architecture or input changed. Start it fresh.
+                return checkpoint["iteration"], False
+            if self.critic_network == "multi_graph" and not checkpoint.get(
+                "critic_adaln_norm", False
+            ):
+                # Old MultiGraphCritic checkpoints predated AdaLN cond
+                # normalization (whose block-2 activations exploded). Keep the
+                # actor and start the fixed critic fresh.
                 return checkpoint["iteration"], False
             self.critic.load_state_dict(checkpoint["critic"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
@@ -1387,15 +1403,7 @@ class PPO:
         if checkpoint.get("network", "ff") != "graph" or donor_actor is None:
             raise ValueError(f"{path} is not a graph checkpoint")
         _reject_global_fusion(checkpoint, path)
-        donor_conditioning = checkpoint.get(
-            "global_conditioning", DEFAULT_GLOBAL_CONDITIONING
-        )
-        if donor_conditioning != self.global_conditioning:
-            raise ValueError(
-                f"{path} has global_conditioning={donor_conditioning}, but this "
-                f"run uses global_conditioning={self.global_conditioning}; "
-                "start from scratch when changing the graph encoder"
-            )
+        _reject_adaln(checkpoint, path)
         donor_layers = checkpoint.get("num_layers", NUM_LAYERS)
         if donor_layers != self.actor_layers:
             raise ValueError(
@@ -1456,8 +1464,12 @@ class PPO:
         donor_privileged = checkpoint.get(
             "critic_privileged", config.get("critic_privileged", False)
         )
+        donor_critic_network = checkpoint.get(
+            "critic_network", checkpoint.get("network", "ff")
+        )
         if (
             "critic" not in checkpoint
+            or donor_critic_network != self.critic_network
             or donor_privileged != self.critic_privileged
             or checkpoint.get("critic_hidden_size", HIDDEN_SIZE)
             != self.critic_hidden_size
@@ -1741,16 +1753,22 @@ class PPO:
                     actor_loss = -torch.min(unclipped, clipped).mean()
 
                     entropy = dist.entropy()
-                    proposal_entropy = None
                     if self.direct_offers:
                         p_trade, among_offers = offer_entropy(dist, offer_log_probs)
-                        proposal_entropy = p_trade * among_offers
-                    loss = actor_loss - entropy_bonus(
-                        entropy,
-                        mb_actions,
-                        self.trade_proposal_entropy_coef,
-                        proposal_entropy,
-                    )
+                        bonus = entropy_bonus(
+                            entropy,
+                            mb_actions,
+                            self.trade_proposal_entropy_coef,
+                            p_trade=p_trade,
+                            among_offers=among_offers,
+                        )
+                    else:
+                        bonus = entropy_bonus(
+                            entropy,
+                            mb_actions,
+                            self.trade_proposal_entropy_coef,
+                        )
+                    loss = actor_loss - bonus
                     if belief_loss is not None:
                         loss = loss + self.belief_loss_coef * belief_loss
                         sum_belief_loss += belief_loss.detach() * weight
@@ -1805,6 +1823,8 @@ class PPO:
                         max_critic_grad_norm, critic_grad_norm
                     )
                     self.critic_optimizer.step()
+                    if self.critic_weight_decay:
+                        self._decay_critic_weights()
                     n_critic_updates += 1
                 n_updates += 1
 
@@ -1841,6 +1861,15 @@ class PPO:
         for group, matrices in zip(self.actor_optimizer.param_groups, self._decayed_params):
             if group["lr"]:
                 torch._foreach_mul_(matrices, 1 - group["lr"] * self.actor_weight_decay)
+
+    @torch.no_grad()
+    def _decay_critic_weights(self) -> None:
+        """Shrink the critic's 2D+ weight matrices at the critic learning rate."""
+        lr = self.critic_lr
+        if lr and self._decayed_critic_params:
+            torch._foreach_mul_(
+                self._decayed_critic_params, 1 - lr * self.critic_weight_decay
+            )
 
     @torch.no_grad()
     def actor_weight_norm(self) -> float:

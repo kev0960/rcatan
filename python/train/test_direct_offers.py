@@ -165,19 +165,96 @@ def test_entropy_splits_into_the_two_decisions():
 
 def test_entropy_bonus_weights_the_offer_part_of_a_direct_row():
     entropy = torch.tensor([1.0, 2.0, 0.5], requires_grad=True)
-    proposal = torch.tensor([0.4, 0.0, 0.5], requires_grad=True)
+    p_trade = torch.tensor([0.5, 0.0, 0.25], requires_grad=True)
+    among_offers = torch.tensor([0.8, 1.5, 2.0], requires_grad=True)
     actions = torch.tensor([400, END_TURN, 302])
+    proposal = p_trade * among_offers
     torch.testing.assert_close(
-        entropy_bonus(entropy, actions, ENTROPY_COEF, proposal),
+        entropy_bonus(
+            entropy, actions, ENTROPY_COEF, p_trade=p_trade, among_offers=among_offers
+        ),
         ENTROPY_COEF * entropy.mean(),
     )
-    bonus = entropy_bonus(entropy, actions, 0.002, proposal)
+    bonus = entropy_bonus(
+        entropy, actions, 0.002, p_trade=p_trade, among_offers=among_offers
+    )
     torch.testing.assert_close(
         bonus, (ENTROPY_COEF * (entropy - proposal) + 0.002 * proposal).mean()
     )
     bonus.backward()
     torch.testing.assert_close(entropy.grad, torch.full((3,), ENTROPY_COEF / 3))
-    torch.testing.assert_close(proposal.grad, torch.full((3,), (0.002 - ENTROPY_COEF) / 3))
+    # p_trade only flows through the main_entropy subtraction (not the proposal term).
+    torch.testing.assert_close(
+        p_trade.grad, -ENTROPY_COEF * among_offers.detach() / 3
+    )
+    torch.testing.assert_close(
+        among_offers.grad, (0.002 - ENTROPY_COEF) * p_trade.detach() / 3
+    )
+
+
+@pytest.mark.parametrize("proposal_coef", [0.002, ENTROPY_COEF, 0.0])
+def test_direct_entropy_bonus_matches_two_step_gradients(proposal_coef):
+    """Detaching p_trade in the proposal term means the offer entropy never
+    pushes InitiateTrade up: gradients on main-phase logits match the
+    two-step main-phase entropy alone, and gradients on offer logits match
+    P(trade) * proposal_coef * dH(offer | trade)."""
+    logits_raw, masks = _rows()
+    logits = logits_raw.double().requires_grad_()
+    folded, offer_log_probs = fold_offers(logits, masks)
+    dist = Categorical(logits=folded)
+    p_trade, among_offers = offer_entropy(dist, offer_log_probs)
+    actions = torch.tensor([400, END_TURN, 1])
+
+    bonus = entropy_bonus(
+        dist.entropy(),
+        actions,
+        proposal_coef,
+        p_trade=p_trade,
+        among_offers=among_offers,
+    )
+    (grad,) = torch.autograd.grad(bonus, logits)
+    assert torch.isfinite(grad).all()
+
+    # Compare row 0 (3 legal offers) against independent two-step distributions.
+    z_main = logits_raw[0, [5, END_TURN, INITIATE_TRADE]].double().requires_grad_()
+    d_main = Categorical(logits=z_main)
+    (g_main,) = torch.autograd.grad(ENTROPY_COEF * d_main.entropy() / 3, z_main)
+    torch.testing.assert_close(
+        grad[0, [5, END_TURN, INITIATE_TRADE]], g_main, atol=1e-12, rtol=1e-9
+    )
+
+    z_offer = logits_raw[0, [310, 400, 621]].double().requires_grad_()
+    d_offer = Categorical(logits=z_offer)
+    (g_offer,) = torch.autograd.grad(
+        proposal_coef * d_main.probs[2].detach() * d_offer.entropy() / 3, z_offer
+    )
+    torch.testing.assert_close(
+        grad[0, [310, 400, 621]], g_offer, atol=1e-12, rtol=1e-9
+    )
+
+    # Row 1 (single legal offer): main-phase gradient matches, offer grad is 0.
+    z_main1 = logits_raw[1, [END_TURN, INITIATE_TRADE]].double().requires_grad_()
+    (g_main1,) = torch.autograd.grad(
+        ENTROPY_COEF * Categorical(logits=z_main1).entropy() / 3, z_main1
+    )
+    torch.testing.assert_close(
+        grad[1, [END_TURN, INITIATE_TRADE]], g_main1, atol=1e-12, rtol=1e-9
+    )
+    torch.testing.assert_close(
+        grad[1, TRADE_OFFERS], torch.zeros_like(grad[1, TRADE_OFFERS])
+    )
+
+    # Row 2 (no legal offers): plain main-phase entropy gradient, zero offer grad.
+    z_main2 = logits_raw[2, [1, 2, END_TURN]].double().requires_grad_()
+    (g_main2,) = torch.autograd.grad(
+        ENTROPY_COEF * Categorical(logits=z_main2).entropy() / 3, z_main2
+    )
+    torch.testing.assert_close(
+        grad[2, [1, 2, END_TURN]], g_main2, atol=1e-12, rtol=1e-9
+    )
+    torch.testing.assert_close(
+        grad[2, TRADE_OFFERS], torch.zeros_like(grad[2, TRADE_OFFERS])
+    )
 
 
 def test_wrapper_turns_propose_trade_back_into_the_main_phase_state():

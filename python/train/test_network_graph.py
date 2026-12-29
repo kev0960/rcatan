@@ -665,7 +665,9 @@ def test_ppo_smoke_and_checkpoint_round_trip(network, head, tmp_path):
         saved["global_fusion"] = False
         torch.save(saved, path)
     width = 128 if network == "graph" else None
-    saved_arch = ResumeCheckpoint(path, network, 3, head, STATE_LEN, width, True, True)
+    saved_arch = ResumeCheckpoint(
+        path, network, 3, head, STATE_LEN, width, True, True, critic_network=network
+    )
     assert find_resume_checkpoint(tmp_path) == saved_arch
     # Trained with direct offers, so it loads ready for the two-step route.
     loaded = load_actor(path, device="cpu")
@@ -800,6 +802,39 @@ def test_global_fusion_checkpoints_are_rejected(tmp_path):
         PPO(batch_size=1, network="graph").load_checkpoint(training_path)
 
 
+def test_adaln_checkpoints_are_rejected_and_concat_still_loads(tmp_path):
+    """AdaLN global conditioning was removed; its checkpoints fail with a
+    clear error, while checkpoints recording global_conditioning='concat'
+    still load."""
+    ppo = PPO(batch_size=1, network="graph")
+    actor_path = tmp_path / "actor_iter_10.pt"
+    ppo.save_actor(actor_path)
+    training_path = tmp_path / TRAINING_STATE
+    ppo.save_training_state(training_path, iteration=10)
+
+    for path in (actor_path, training_path):
+        saved = torch.load(path, weights_only=True)
+        saved["global_conditioning"] = "concat"
+        torch.save(saved, path)
+    load_actor(actor_path, device="cpu")
+    find_resume_checkpoint(tmp_path)
+    PPO(batch_size=1, network="graph").load_checkpoint(training_path)
+
+    for path in (actor_path, training_path):
+        saved = torch.load(path, weights_only=True)
+        saved["global_conditioning"] = "adaln"
+        torch.save(saved, path)
+
+    with pytest.raises(ValueError, match="AdaLN"):
+        load_actor(actor_path, device="cpu")
+    with pytest.raises(ValueError, match="AdaLN"):
+        find_resume_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="AdaLN"):
+        PPO(batch_size=1, network="graph").load_checkpoint(training_path)
+    with pytest.raises(ValueError, match="AdaLN"):
+        PPO(batch_size=1, network="graph").init_from(training_path)
+
+
 @pytest.mark.parametrize("flags", [[], ["--network", "ff"]])
 def test_cli_resume_continues_the_run(flags, tmp_path, monkeypatch):
     from train import __main__ as cli
@@ -819,6 +854,7 @@ def test_cli_resume_continues_the_run(flags, tmp_path, monkeypatch):
     config_path = run_dir / cli.RUN_CONFIG
     config = json.loads(config_path.read_text())
     assert "global_fusion" not in config
+    assert "global_conditioning" not in config
     # Simulate resuming a run that predates turn-based discounting.
     assert config.pop("discount_unit") == "turn"
     config_path.write_text(json.dumps(config))

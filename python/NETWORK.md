@@ -261,13 +261,13 @@ was mostly an initialization effect rather than `GraphEncoder`'s real limit:
   as the learning rate decayed (0.0040 → 0.0074 and 3.3% → 7.1%, opposite
   the downward trend in `concat`).
 
-**Next test.** Keep `--global-conditioning concat` for `graph` baselines
-(repeat the three-layer `concat` run on this revision if a clean control is
-needed). To close the gap with `multi_graph` without paying its full compute
-cost, test smaller `multi_graph` configs (`--actor-layers 3 --hidden-size 96`
-below) or port its structural pieces—explicit build-unlock trade features,
-entity heads and cheap global board-context attention—rather than AdaLN +
-SwiGLU over flat globals.
+**Next test.** Keep `GraphEncoder` on its concat encoder—AdaLN was removed
+from `network_graph.py` on 2026-12-27 (and `20261224-223904` removed from the
+Elo pool), so those checkpoints no longer load. To close the gap with
+`multi_graph` without paying its full compute cost, test smaller `multi_graph`
+configs (`--actor-layers 3 --hidden-size 96` below) or port its structural
+pieces—explicit build-unlock trade features, entity heads and cheap global
+board-context attention—rather than AdaLN + SwiGLU over flat globals.
 
 ### 20261223-024713 — Multi-graph, stopped at iteration 1,286
 
