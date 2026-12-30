@@ -952,6 +952,7 @@ def test_gradient_accumulation_matches_one_big_minibatch():
         # accumulation itself with a double-precision actor in this test.
         ppo.actor.double()
         ppo._actor = lambda states: ppo.actor(states.double()).float()
+        ppo._rollout_actor = ppo._actor
     ppo.observe(30)
     buffers = {k: list(v) for k, v in vars(ppo).items() if k.startswith("buf_")}
 

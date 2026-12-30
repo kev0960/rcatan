@@ -1123,13 +1123,23 @@ class PPO:
         # Compiled wrappers share parameters with the modules above; collection
         # and training run through them. Checkpoints and validation use the
         # plain modules, so saved state dicts keep their usual key names.
-        # dynamic=True: collection, mini-batches and the last partial
-        # mini-batch all have different batch sizes.
+        # dynamic=True: mini-batches and the last partial mini-batch have
+        # different batch sizes.
         if compile:
             self._actor = torch.compile(self.actor, dynamic=True)
             self._critic = torch.compile(self.critic, dynamic=True)
         else:
             self._actor, self._critic = self.actor, self.critic
+        # Collection always runs one batch size, so there the actor can be
+        # recorded as a CUDA graph: the CPU launches it with one call instead
+        # of one per kernel, which took longer than the GPU's own work. It
+        # reads the live weights, so optimizer steps need no new recording.
+        # Each call overwrites the previous call's output: never store it.
+        self._rollout_actor = (
+            torch.compile(self.actor, mode="reduce-overhead", dynamic=False)
+            if compile
+            else self.actor
+        )
         if network == "multi_graph" and self.belief_loss_coef > 0:
             aux_actor = _ActorWithAux(self.actor)
             self._actor_aux = (
@@ -2167,7 +2177,9 @@ class PPO:
         # it. Otherwise the critic would read the extra board features instead.
         public = np.ascontiguousarray(states[:, : self.state_len])
         state_tensor = torch.from_numpy(public).float().to(DEVICE)
-        logits = self._actor(*self._actor_inputs(state_tensor, masks, two_step_offers))
+        logits = self._rollout_actor(
+            *self._actor_inputs(state_tensor, masks, two_step_offers)
+        )
 
         # Set invalid actions to -inf.
         if self.direct_offers:

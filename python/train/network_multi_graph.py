@@ -1936,8 +1936,17 @@ class MultiGraphActor(nn.Module):
 
         # [208, 283) Maritime, [302, 622) Proposals, [622, 624) Accept/Reject,
         # plus legal-offer summary (B, 2*D) for scalar_head / InitiateTrade.
+        # In bf16 like the backbone, as it scores 196 trades per state. This
+        # adds a little rounding noise to the logits. The other heads are
+        # cheap, so they stay in float32.
+        with torch.autocast(
+            device_type=state.device.type,
+            dtype=AUTOCAST_DTYPE,
+            enabled=state.device.type == "cuda",
+        ):
+            exchange = self.exchange_head(state, global_, players, resources, offer_mask)
         maritime_logits, proposal_logits, response_logits, offer_summary = (
-            self.exchange_head(state, global_, players, resources, offer_mask)
+            x.float() for x in exchange
         )
 
         # [624, 628) SelectTradePartner: seat 0 is offerer -> partner p gets

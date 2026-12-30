@@ -303,3 +303,17 @@ def test_multi_graph_with_graph_critic_and_cli_resume_switch(tmp_path, monkeypat
         direct_offers=res.direct_offers,
     )
     assert reloaded.load_checkpoint(res.path) == (2, True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="bf16 only runs on the GPU")
+def test_bf16_heads_return_float32_logits_close_to_full_precision():
+    torch.manual_seed(0)
+    actor = build_actor("multi_graph", num_layers=1, hidden_size=64)
+    engine = Engine(batch_size=8, seed=0)
+    state = torch.from_numpy(np.ascontiguousarray(engine.state()[0][:, :STATE_LEN]))
+    offers = torch.ones(8, NUM_TRADE_OFFERS, dtype=torch.bool)
+    with torch.no_grad():
+        exact = actor.cpu()(state, offers)
+        logits = actor.cuda()(state.cuda(), offers.cuda())
+    assert logits.dtype == torch.float32
+    torch.testing.assert_close(logits.cpu(), exact, atol=0.02, rtol=0)
