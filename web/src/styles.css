@@ -147,6 +147,26 @@ body {
   margin-bottom: 4px;
 }
 .chart-latest { font-weight: 400; color: #6a7280; font-family: monospace; font-size: 12px; }
+/* Let the plot use most of the card's side padding. */
+.chart-plot { margin: 0 -7px; }
+.chart-card .uplot { font-family: inherit; }
+.chart-card .u-legend { font-size: 12px; line-height: 1.2; color: #4a5568; }
+.chart-card .u-legend tr { margin-right: 0; }
+.chart-card .u-legend th { font-weight: 400; padding: 2px 5px; }
+.chart-card .u-legend .u-marker { height: 0; border-width: 1px !important; }
+.chart-card .u-cursor-x { border-right: 1px solid #cfd6e0; }
+.chart-tooltip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  padding: 6px 10px;
+  background: #fff;
+  border: 1px solid #cfd6e0;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
 
 @media (max-width: 760px) {
   .training-layout { grid-template-columns: 1fr; }

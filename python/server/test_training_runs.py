@@ -36,3 +36,18 @@ def test_a_resumed_run_sorts_by_when_it_was_resumed(tmp_path, monkeypatch):
         ("20261218-161303", "20261218-161303"),
         ("20261107-194817-from160", "20261107-194817"),
     ]
+
+
+def test_metrics_are_one_list_per_column(tmp_path):
+    log = tmp_path / "train.csv"
+    # The last row is cut short, as when read while training is writing it.
+    log.write_text("iter,loss,approx_kl\n1,0.5,nan\n2,,0.01\n3,0.25\n")
+
+    assert app._read_metrics_csv(log) == {
+        "iter": [1, 2, 3],
+        "loss": [0.5, None, 0.25],
+        "approx_kl": [None, 0.01, None],
+    }
+    log.write_text("iter,loss\n")
+    assert app._read_metrics_csv(log) == {"iter": [], "loss": []}
+    assert app._read_metrics_csv(tmp_path / "missing.csv") == {}

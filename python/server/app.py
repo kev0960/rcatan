@@ -172,27 +172,28 @@ def list_training_runs(root: Path | None = None) -> list[dict[str, Any]]:
     return runs
 
 
-def _read_metrics_csv(path: Path) -> dict[str, Any]:
-    """Parse a numeric metrics CSV into `{"columns": [...], "rows": [{...}]}`.
-    Non-finite / unparseable cells become None so the result is valid JSON."""
+def _parse_cell(cell: str) -> float | None:
+    try:
+        x = float(cell)
+    except ValueError:
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _read_metrics_csv(path: Path) -> dict[str, list[float | None]]:
+    """Parse a numeric metrics CSV into one list of values per column, so the
+    response names each column once instead of in every row. Missing,
+    non-finite and unparseable cells become None so the result is valid JSON."""
     if not path.is_file():
-        return {"columns": [], "rows": []}
+        return {}
     with path.open(newline="") as f:
-        reader = csv.DictReader(f)
-        columns = list(reader.fieldnames or [])
-        rows = []
-        for raw in reader:
-            row: dict[str, float | None] = {}
-            for k, v in raw.items():
-                if k is None:
-                    continue
-                try:
-                    x = float(v) if v not in (None, "") else math.nan
-                except ValueError:
-                    x = math.nan
-                row[k] = x if math.isfinite(x) else None
-            rows.append(row)
-    return {"columns": columns, "rows": rows}
+        reader = csv.reader(f)
+        columns = next(reader, [])
+        rows = [row for row in reader if row]
+    return {
+        name: [_parse_cell(row[i]) if i < len(row) else None for row in rows]
+        for i, name in enumerate(columns)
+    }
 
 
 def _load_bot(run: str | None = None) -> Bot | RandomBot:

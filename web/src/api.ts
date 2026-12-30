@@ -83,10 +83,9 @@ export interface RunConfig {
   [key: string]: unknown;
 }
 
-export interface MetricsTable {
-  columns: string[];
-  rows: Record<string, number | null>[];
-}
+/** A metrics log by column name, in the log's column order. Every column has
+ * one value per logged iteration, null where the log has no number. */
+export type MetricsTable = Record<string, (number | null)[]>;
 
 export interface TrainingRun {
   name: string;

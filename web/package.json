@@ -13,7 +13,7 @@
     "@rcatan/game": "workspace:*",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "recharts": "^3.10.1"
+    "uplot": "^1.6.32"
   },
   "devDependencies": {
     "@types/react": "^19.2.0",

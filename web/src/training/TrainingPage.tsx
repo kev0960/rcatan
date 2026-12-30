@@ -1,14 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import {
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import uPlot from "uplot";
+import "uplot/dist/uPlot.min.css";
 import {
   getTrainingRun,
   listTrainingRuns,
@@ -29,8 +21,6 @@ const SERIES_COLORS = [
   "#6250d6",
   "#e34948",
 ];
-
-type Row = Record<string, number | null>;
 
 interface SeriesSpec {
   key: string;
@@ -95,11 +85,9 @@ function configTag(c: RunConfig): string {
 /** Opponent name from a validation column, e.g. "win_rate_vs_75" -> "75". */
 function opponentsOf(table: MetricsTable): string[] {
   const opps: string[] = [];
-  for (const c of table.columns) {
+  for (const [c, values] of Object.entries(table)) {
     const m = /^win_rate_vs_(.+)$/.exec(c);
-    if (m && table.rows.some((r) => r[c] !== null && r[c] !== undefined)) {
-      opps.push(m[1]);
-    }
+    if (m && values.some((v) => v !== null)) opps.push(m[1]);
   }
   return opps;
 }
@@ -133,7 +121,7 @@ function validationCharts(table: MetricsTable): ChartSpec[] {
       percent: g.percent,
       yDomain: g.yDomain,
       series: opps
-        .filter((o) => table.columns.includes(g.prefix + o))
+        .filter((o) => g.prefix + o in table)
         .map((o, i) => ({
           key: g.prefix + o,
           label: opponentLabel(o),
@@ -196,11 +184,10 @@ const TRAIN_GROUPS: { title: string; keys: string[]; percent?: boolean; yDomain?
 ];
 
 function trainCharts(table: MetricsTable): ChartSpec[] {
-  const cols = new Set(table.columns);
   const used = new Set<string>(["iter"]);
   const charts: ChartSpec[] = [];
   for (const g of TRAIN_GROUPS) {
-    const keys = g.keys.filter((k) => cols.has(k));
+    const keys = g.keys.filter((k) => k in table);
     keys.forEach((k) => used.add(k));
     if (keys.length === 0) continue;
     charts.push({
@@ -213,7 +200,7 @@ function trainCharts(table: MetricsTable): ChartSpec[] {
   }
   // Any metric not covered above gets its own chart, so new columns show up
   // without code changes.
-  for (const c of table.columns) {
+  for (const c of Object.keys(table)) {
     if (used.has(c)) continue;
     charts.push({
       id: `train-${c}`,
@@ -225,124 +212,175 @@ function trainCharts(table: MetricsTable): ChartSpec[] {
 }
 
 /** Exponential moving average (TensorBoard-style, debiased), skipping nulls. */
-function smooth(rows: Row[], keys: string[], weight: number): Row[] {
-  if (weight <= 0) return rows;
-  const state: Record<string, { last: number; n: number }> = {};
-  return rows.map((r) => {
-    const out: Row = { ...r };
-    for (const k of keys) {
-      const v = r[k];
-      if (v === null || v === undefined) continue;
-      const s = (state[k] ??= { last: 0, n: 0 });
-      s.last = s.last * weight + (1 - weight) * v;
-      s.n += 1;
-      out[k] = s.last / (1 - Math.pow(weight, s.n));
-    }
-    return out;
+function smooth(values: (number | null)[], weight: number): (number | null)[] {
+  if (weight <= 0) return values;
+  let last = 0;
+  let n = 0;
+  return values.map((v) => {
+    if (v === null) return null;
+    last = last * weight + (1 - weight) * v;
+    n += 1;
+    return last / (1 - Math.pow(weight, n));
   });
 }
 
 // ---------- components ----------
 
-function MetricChart({ spec, rows }: { spec: ChartSpec; rows: Row[] }) {
-  const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const multi = spec.series.length > 1;
-  const latest = useMemo(() => {
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const v = rows[i][spec.series[0].key];
-      if (v !== null && v !== undefined) return v;
-    }
-    return null;
-  }, [rows, spec.series]);
+/** Height of a plot with its axes. The legend goes below it. */
+const PLOT_HEIGHT = 200;
 
-  function toggle(key: string) {
-    setHidden((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+/** A box next to the cursor with the values at the hovered iteration. */
+function tooltip(spec: ChartSpec): uPlot.Plugin {
+  const box = document.createElement("div");
+  box.className = "chart-tooltip";
+  box.hidden = true;
+
+  function line(text: string, color = ""): HTMLElement {
+    const div = document.createElement("div");
+    div.textContent = text;
+    div.style.color = color;
+    return div;
   }
+
+  return {
+    hooks: {
+      init: (u) => u.over.append(box),
+      setCursor: (u) => {
+        const { idx, left = 0 } = u.cursor;
+        box.hidden = true;
+        if (idx === null || idx === undefined) return;
+        box.hidden = false;
+        const lines = [line(`iter ${u.data[0][idx]}`)];
+        spec.series.forEach((s, i) => {
+          const v = u.data[i + 1][idx];
+          if (!u.series[i + 1].show || v === null || v === undefined) return;
+          lines.push(line(`${s.label}: ${formatValue(v, spec.percent)}`, s.color));
+        });
+        box.replaceChildren(...lines);
+        // On the side of the cursor with more room.
+        const width = u.over.clientWidth;
+        const onLeft = left > width / 2;
+        box.style.left = onLeft ? "" : `${left + 12}px`;
+        box.style.right = onLeft ? `${width - left + 12}px` : "";
+      },
+    },
+  };
+}
+
+function plotOptions(spec: ChartSpec, width: number): uPlot.Options {
+  const [low, high] = spec.yDomain ?? ["auto", "auto"];
+  const axis: uPlot.Axis = {
+    stroke: "#6a7280",
+    font: "11px system-ui, sans-serif",
+    ticks: { show: false },
+  };
+  return {
+    width,
+    height: PLOT_HEIGHT,
+    // The right side fits half of an x label at the very end of the axis.
+    padding: [10, 14, 0, 0],
+    scales: {
+      x: { time: false },
+      y: {
+        range: (_, min, max) => {
+          // Nothing to fit: no values yet, or every line is hidden.
+          if (min === null) return [null, null];
+          const auto = uPlot.rangeNum(min, max, 0.1, true);
+          return [low === "auto" ? auto[0] : low, high === "auto" ? auto[1] : high];
+        },
+      },
+    },
+    axes: [
+      {
+        ...axis,
+        size: 28,
+        grid: { show: false },
+        border: { show: true, stroke: "#cfd6e0", width: 1 },
+      },
+      {
+        ...axis,
+        // As wide as the longest label needs, at about 6.5px per character.
+        size: (_, labels) => 8 + 6.5 * Math.max(0, ...(labels ?? []).map((l) => l.length)),
+        grid: { stroke: "#e6e8ec", width: 1 },
+        values: (_, ticks) => ticks.map((v) => formatValue(v, spec.percent)),
+      },
+    ],
+    series: [
+      {},
+      ...spec.series.map((s) => ({
+        label: s.label,
+        stroke: s.color,
+        width: 2,
+        points: { show: false },
+      })),
+    ],
+    cursor: { y: false },
+    // Click a name to hide or show its line.
+    legend: { show: spec.series.length > 1, live: false },
+    plugins: [tooltip(spec)],
+  };
+}
+
+function MetricChart({
+  spec,
+  table,
+  smoothing = 0,
+}: {
+  spec: ChartSpec;
+  table: MetricsTable;
+  smoothing?: number;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const plot = useRef<uPlot>(null);
+  const lines = useMemo(
+    () => spec.series.map((s) => smooth(table[s.key], smoothing)),
+    [spec, table, smoothing],
+  );
+  const latest = lines.length === 1 ? lines[0].filter((v) => v !== null).at(-1) : undefined;
+
+  useEffect(() => {
+    const el = host.current!;
+    const u = new uPlot(plotOptions(spec, el.clientWidth), undefined, el);
+    plot.current = u;
+    const resize = new ResizeObserver(() => {
+      if (el.clientWidth !== u.width) u.setSize({ width: el.clientWidth, height: PLOT_HEIGHT });
+    });
+    resize.observe(el);
+    return () => {
+      resize.disconnect();
+      u.destroy();
+    };
+  }, [spec]);
+
+  // Runs after the effect above, so a new plot gets its data here too.
+  useEffect(() => {
+    plot.current?.setData([table.iter, ...lines] as uPlot.AlignedData);
+  }, [table, lines]);
 
   return (
     <div className="chart-card">
       <div className="chart-title">
         <span>{spec.title}</span>
-        {!multi && latest !== null && (
+        {latest !== undefined && (
           <span className="chart-latest">latest {formatValue(latest, spec.percent)}</span>
         )}
       </div>
-      <ResponsiveContainer width="100%" height={220}>
-        <LineChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-          <CartesianGrid stroke="#e6e8ec" vertical={false} />
-          <XAxis
-            dataKey="iter"
-            type="number"
-            domain={["dataMin", "dataMax"]}
-            tick={{ fontSize: 11, fill: "#6a7280" }}
-            tickLine={false}
-            axisLine={{ stroke: "#cfd6e0" }}
-          />
-          <YAxis
-            domain={spec.yDomain ?? ["auto", "auto"]}
-            allowDataOverflow={spec.yDomain !== undefined}
-            tickFormatter={(v: number) => formatValue(v, spec.percent)}
-            tick={{ fontSize: 11, fill: "#6a7280" }}
-            tickLine={false}
-            axisLine={false}
-            width={56}
-          />
-          <Tooltip
-            formatter={(v) => (typeof v === "number" ? formatValue(v, spec.percent) : String(v))}
-            labelFormatter={(l) => `iter ${l}`}
-            contentStyle={{ fontSize: 12, borderRadius: 4, borderColor: "#cfd6e0" }}
-          />
-          {multi && (
-            <Legend
-              itemSorter={null}
-              wrapperStyle={{ fontSize: 12, color: "#4a5568", cursor: "pointer" }}
-              onClick={(e) => {
-                const key = (e as { dataKey?: unknown }).dataKey;
-                if (typeof key === "string") toggle(key);
-              }}
-              formatter={(value: string, entry) => {
-                const key = (entry as { dataKey?: unknown }).dataKey;
-                const off = typeof key === "string" && hidden.has(key);
-                return <span style={{ color: off ? "#b0b6c0" : "#4a5568" }}>{value}</span>;
-              }}
-            />
-          )}
-          {spec.series.map((s) => (
-            <Line
-              key={s.key}
-              dataKey={s.key}
-              name={s.label}
-              stroke={s.color}
-              strokeWidth={2}
-              dot={false}
-              activeDot={{ r: 4, strokeWidth: 2, stroke: "#fff" }}
-              isAnimationActive={false}
-              hide={hidden.has(s.key)}
-            />
-          ))}
-        </LineChart>
-      </ResponsiveContainer>
+      <div className="chart-plot" ref={host} />
     </div>
   );
 }
 
 function LatestValidation({ table }: { table: MetricsTable }) {
   const opps = opponentsOf(table);
-  if (table.rows.length === 0 || opps.length === 0) return null;
-  const last = table.rows[table.rows.length - 1];
+  if (opps.length === 0) return null;
   return (
     <div className="stat-row">
       <div className="stat">
         <div className="stat-label">validated at iter</div>
-        <div className="stat-value">{last.iter ?? "—"}</div>
+        <div className="stat-value">{table.iter.at(-1) ?? "—"}</div>
       </div>
       {opps.map((o) => {
-        const v = last[`win_rate_vs_${o}`];
+        const v = table[`win_rate_vs_${o}`].at(-1);
         return (
           <div className="stat" key={o}>
             <div className="stat-label">win rate {opponentLabel(o)}</div>
@@ -360,15 +398,6 @@ function RunDetail({ run }: { run: TrainingRun }) {
   const [smoothing, setSmoothing] = useState(0.6);
   const valCharts = useMemo(() => validationCharts(run.validation), [run]);
   const trCharts = useMemo(() => trainCharts(run.train), [run]);
-  const trainRows = useMemo(
-    () =>
-      smooth(
-        run.train.rows,
-        run.train.columns.filter((c) => c !== "iter"),
-        smoothing,
-      ),
-    [run, smoothing],
-  );
 
   return (
     <div className="run-detail">
@@ -391,7 +420,7 @@ function RunDetail({ run }: { run: TrainingRun }) {
         ) : (
           <div className="chart-grid">
             {valCharts.map((c) => (
-              <MetricChart key={c.id} spec={c} rows={run.validation.rows} />
+              <MetricChart key={c.id} spec={c} table={run.validation} />
             ))}
           </div>
         )}
@@ -420,7 +449,7 @@ function RunDetail({ run }: { run: TrainingRun }) {
         ) : (
           <div className="chart-grid">
             {trCharts.map((c) => (
-              <MetricChart key={c.id} spec={c} rows={trainRows} />
+              <MetricChart key={c.id} spec={c} table={run.train} smoothing={smoothing} />
             ))}
           </div>
         )}
