@@ -843,7 +843,7 @@ def test_cli_resume_continues_the_run(flags, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "NUM_STEPS", 6)
     monkeypatch.setattr(cli, "MINI_BATCH_SIZE", 8)
     monkeypatch.setattr(cli, "BASELINE_CHECKPOINT", None)
-    common = ["--iterations", "1", "--batch-size", "2", "--actor-passes", "1", "--no-compile"]
+    common = ["--iterations", "1", "--batch-size", "2", "--actor-passes", "1", "--yes", "--no-compile"]
     monkeypatch.setattr(sys, "argv", ["train", *common, *flags])
     cli.main()
 
@@ -908,13 +908,13 @@ def test_cli_resume_keeps_the_runs_training_settings(tmp_path, monkeypatch):
     }
     flags = [f"--{k.replace('_', '-')}={v}" for k, v in settings.items()]
     monkeypatch.setattr(
-        sys, "argv", ["train", "--iterations", "1", "--no-compile", *flags]
+        sys, "argv", ["train", "--iterations", "1", "--yes", "--no-compile", *flags]
     )
     cli.main()
     run_dir = cli.CHECKPOINT_ROOT / cli.RUN_TIMESTAMP
     config_path = run_dir / cli.RUN_CONFIG
 
-    resume = ["train", "--iterations", "1", "--no-compile", "--resume", str(run_dir)]
+    resume = ["train", "--iterations", "1", "--yes", "--no-compile", "--resume", str(run_dir)]
     monkeypatch.setattr(sys, "argv", resume)
     cli.main()
     config = json.loads(config_path.read_text())

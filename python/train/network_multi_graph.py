@@ -1,9 +1,8 @@
-"""Multi-graph (heterogeneous entity) policy and value networks for PPO.
+"""Multi-graph actor and graph critic with board-grounded player embeddings for PPO.
 
-This file is a structured implementation skeleton for a multi-graph Catan
-network (`--network multi_graph`) designed to beat `train/network_graph.py`
-in playing strength (Elo), especially on full-board planning, Longest Road,
-robber placement, and player-to-player trading.
+The actor and critic share the player feature layout and learn separate weights.
+The actor runs a heterogeneous graph. The critic uses the board encoder from
+`network_graph.py` and a small network shared across the four seats.
 
 Why "multi-graph"?
 ------------------
@@ -13,8 +12,7 @@ In `network_graph.py`, Catan is modeled as a SINGLE homogeneous graph:
     trade state) is flattened into a 199-float global vector and stamped
     identically onto all 54 nodes at layer 0 (`Linear(30 + 199, 128)`).
 
-In `network_multi_graph.py`, Catan is decomposed into its TRUE interacting
-graphs and entity types:
+The multi-graph actor uses the following entity types:
   - Nodes (54):     intersections (local buildings, pips, dice, ports)
   - Roads (72):     evolving edge embeddings on an opponent-blocked
                     LINE GRAPH (road <-> adjacent road, for Longest Road)
@@ -27,10 +25,10 @@ graphs and entity types:
 Architecture at a glance (per game; seat 0 is always the acting player):
 ------------------------------------------------------------------------
 
-    State (2107) [+ 33 privileged floats for Critic]
+    MultiGraphActor (2107 public inputs)
       -> split_multi_graph_state (Part 2):
-           N (54, 30), E (72, 4), T (19, 27), P (4, 22|33), R (5, 23|26), G (29)
-      -> Separate input projections (NO 54x global concat!) -> width D=192, De=64
+           N (54, 30), E (72, 4), T (19, 27), P (4, 22), R (5, 23), G (29)
+      -> Separate input projections (PPO default D=128, road width De=64)
       -> L x MultiGraphBlock (Parts 3-6, runs in bf16 autocast on CUDA):
            1a. Local Node <-> Road conv (QK-Norm, evolving E, signed residual)
            1b. Opponent-blocked Line-Graph road update (72 x 4 adjacent roads)
@@ -59,10 +57,19 @@ Architecture at a glance (per game; seat 0 is always the acting player):
       -> Training-only Actor Aux Head:
            +-- belief_head:    P[1..3] -> (3, 11) true opponent hands/devs/VP
 
-    MultiGraphCritic (Part 9, separate backbone weights):
-      -> Privileged 33 floats routed directly into P[1..3] and R[0..4]
-      -> HL-Gauss 51-bin distributional value head over [-1.3, +2.1]
-      -> Shared 4-player win-probability head over P[0..3]
+    MultiGraphCritic (Part 9, shown at graph width 128)
+      State (2107 public inputs + optional 33 hidden opponent features)
+        |-- GraphEncoder (3 layers, 4 heads) -> 54 intersection embeddings h
+        |     -> node mean + node max + globals (199 public or 232 privileged)
+        |     -> board vector (455 or 488)
+        +-- per-seat [p_settle (128), p_city (128), player_features (22 or 33), seat_onehot (4)]
+              -> shared 2-layer SiLU MLP (282|293 -> 32 -> 32)
+              -> residual 4-seat self-attention (QK-Norm, 2 heads) + SiLU FFN + LayerNorm -> P (4, 32)
+              |-- training-only winner_head: shared Linear(32, 1) -> (4,) win logits (4-way CE)
+              +-- pool [P0, mean(P1..3), max(P1..3)] (96)
+      Concatenate board and pooled players (551 or 584)
+        -> Linear(551 or 584, 128) -> SiLU -> Linear(128, 1)
+        -> acting player's scalar value, trained with PPO's mean squared error
 
 See `state_to_vec` and `action_to_index` in `crates/engine/src/encoding.rs`
 and `privileged_to_vec` in `crates/engine_py/src/lib.rs` for exact layouts.
@@ -70,6 +77,7 @@ and `privileged_to_vec` in `crates/engine_py/src/lib.rs` for exact layouts.
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -77,6 +85,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from train.dense_conv import build_neighbor_table
+from train.network_graph import HIDDEN_SIZE as GRAPH_HIDDEN_SIZE
 from train.network_graph import (
     ACCEPT_TRADE,
     CITIES,
@@ -104,19 +113,23 @@ from train.network_graph import (
     SETTLEMENTS,
     STATE_LEN,
     TRADE_OFFERS,
+    GraphEncoder,
+    _pool,
+    pooled_dim,
 )
 
 # ---------------------------------------------------------------------------
 # Model Hyperparameters (defaults tuned for RTX 4090 + bf16 autocast)
 # ---------------------------------------------------------------------------
-# Compare with `network_graph.py`: HIDDEN_SIZE=128, NUM_LAYERS=3, NUM_HEADS=4,
-# static 4-dim roads. Increasing to D=192, H=6 (32 dim/head), De=64, L=4
-# gives ~2.7M actor params while staying fast via 29-token attention and bf16.
+# MultiGraphActor constructor defaults. PPO supplies its configured width
+# and uses 32 features per attention head. The critic uses GraphEncoder.
 HIDDEN_SIZE = 192
 ROAD_HIDDEN_SIZE = 64
+PLAYER_HIDDEN_SIZE = 32
+PLAYER_ATTN_HEADS = 2
+MULTI_GRAPH_CRITIC_VERSION = 2
 NUM_HEADS = 6
 NUM_LAYERS = 4
-CRITIC_NUM_LAYERS = 3
 FFN_MULT = 2  # SwiGLU hidden width = FFN_MULT * HIDDEN_SIZE
 AUTOCAST_DTYPE = torch.bfloat16
 
@@ -181,7 +194,7 @@ TILE_RAW_DIM = 5 + 5 + 10 + 1 + 6  # 27
 PLAYER_RAW_DIM = 22  # aligned public features per seat (all 4 seats)
 PLAYER_PRIV_RAW_DIM = PLAYER_RAW_DIM + PRIVILEGED_PER_OPP  # 33 for critic
 RESOURCE_RAW_DIM = 23  # per-resource features (actor)
-RESOURCE_PRIV_RAW_DIM = RESOURCE_RAW_DIM + 3  # +3 opponent true counts (critic)
+RESOURCE_PRIV_RAW_DIM = RESOURCE_RAW_DIM + 3  # +3 true counts in the privileged view
 GLOBAL_RAW_DIM = 29  # truly game-global scalars
 
 # Dice pips in `encoding.rs` dice_slot order: [2, 3, 4, 5, 6, 8, 9, 10, 11, 12].
@@ -196,7 +209,7 @@ BUILD_COSTS = (
     (0.0, 0.0, 1.0, 1.0, 1.0),  # Dev Card
 )
 
-# HL-Gauss distributional critic support (Part 9).
+# Proposed HL-Gauss experiment, unused by the scalar critic.
 # Why [-1.3, +2.1]? With VP reward shaping (+0.1/VP up to ~8 VP) plus terminal
 # win/loss (+1 / -1) and possible Longest Road loss (-0.2), discounted returns
 # span roughly [-1.2, +1.8]. Leaving margin on both ends prevents boundary bias.
@@ -447,6 +460,72 @@ def build_active_trade_offers(
 # ===========================================================================
 
 
+def extract_player_features(
+    state: torch.Tensor, *, privileged: bool = False
+) -> torch.Tensor:
+    """Group the flat state by relative seat, starting with the acting player.
+
+    The public rows (B, 4, 22) include estimated opponent hands and visible
+    victory points. Privileged rows (B, 4, 33) append each seat's
+    hand, development card breakdown and full VP. Seat 0 uses its own visible
+    information, while seats 1..3 use the engine's extra 33 inputs.
+    """
+    b = state.shape[0]
+    required = STATE_LEN + (PRIVILEGED_LEN if privileged else 0)
+    if state.shape[-1] < required:
+        raise ValueError(
+            f"Expected at least {required} state features, got {state.shape[-1]}"
+        )
+
+    # Derived Seat-0 features aligned to the exact same units as Seats 1..3.
+    my_hand = state[:, HAND]  # (B, 5), /10 clipped
+    my_total_cards = (my_hand.sum(dim=-1, keepdim=True) * 0.5).clamp(max=1.0)
+
+    # For each resource (5), 10 producing dice slots (2..12 except 7).
+    my_roll_prod = state[:, MY_ROLL_PRODUCTION].view(b, NUM_RESOURCES, 10)
+    pips_scale = state.new_tensor(PIPS_10) / 9.0  # (cards/4) * (pips/9) = cards*pips/36
+    my_expected_prod = (my_roll_prod * pips_scale).sum(dim=-1)  # (B, 5)
+
+    my_dev_total = (
+        state[:, MY_PLAYABLE_DEVS].sum(dim=-1, keepdim=True)
+        + 0.4 * state[:, MY_BOUGHT_DEVS].sum(dim=-1, keepdim=True)
+    ).clamp(max=1.0)
+
+    # Opponent slices (seats 1..3).
+    opp_est = state[:, OPP_CARD_ESTIMATES].view(b, 3, NUM_RESOURCES)
+    opp_totals = state[:, OPP_TOTAL_CARDS]  # (B, 3)
+    opp_prod = state[:, OPP_EXPECTED_PROD].view(b, 3, NUM_RESOURCES)
+    opp_dev_counts = state[:, OPP_DEV_COUNTS]  # (B, 3)
+
+    # Players: (B, 4, 22) aligned across all 4 seats.
+    player_parts = [
+        torch.cat([my_hand.unsqueeze(1), opp_est], dim=1),  # 5
+        torch.cat([my_total_cards, opp_totals], dim=1).unsqueeze(-1),  # 1
+        torch.cat([my_expected_prod.unsqueeze(1), opp_prod], dim=1),  # 5
+        state[:, VPS].unsqueeze(-1),  # 1
+        state[:, KNIGHTS_PLAYED].unsqueeze(-1),  # 1
+        state[:, LARGEST_ARMY_HOLDER].unsqueeze(-1),  # 1
+        state[:, ROAD_LENGTHS].unsqueeze(-1),  # 1
+        state[:, LONGEST_ROAD_HOLDER].unsqueeze(-1),  # 1
+        state[:, PIECES_LEFT].view(b, NUM_PLAYERS, 3),  # 3
+        torch.cat([my_dev_total, opp_dev_counts], dim=1).unsqueeze(-1),  # 1
+        state[:, OFFERER].unsqueeze(-1),  # 1
+        state[:, ACCEPTED].unsqueeze(-1),  # 1
+    ]
+
+    if privileged:
+        priv = state[:, PRIVILEGED_SLICE].view(b, 3, PRIVILEGED_PER_OPP)
+        my_dev_breakdown = (
+            state[:, MY_PLAYABLE_DEVS] + 0.4 * state[:, MY_BOUGHT_DEVS]
+        ).clamp(max=1.0)
+        seat0_priv = torch.cat(
+            [my_hand, my_dev_breakdown, state[:, VPS.start : VPS.start + 1]],
+            dim=-1,
+        )
+        player_parts.append(torch.cat([seat0_priv.unsqueeze(1), priv], dim=1))  # +11
+    return torch.cat(player_parts, dim=-1)
+
+
 def split_multi_graph_state(
     state: torch.Tensor,
     tile_nodes: torch.Tensor,
@@ -466,7 +545,7 @@ def split_multi_graph_state(
         - Per-tile production/dice features are recovered EXACTLY via
           `tile_decoder @ node_feats[..., :15]` (in float32) with zero bleed
           from neighboring hexes.
-        - For the privileged critic (`privileged=True`), the 33 hidden floats
+        - In the privileged view (`privileged=True`), the 33 hidden floats
           align directly into `players[:, 1:4]` (+11 per seat, with seat 0's own
           exact hand/devs/VP filling `players[:, 0]`) and `resources` (+3 true
           opponent resource counts).
@@ -522,70 +601,29 @@ def split_multi_graph_state(
         dim=-1,
     )
 
-    # Derived Seat-0 features aligned to the exact same units as Seats 1..3.
-    my_hand = state[:, HAND]  # (B, 5), /10 clipped
-    my_total_cards = (my_hand.sum(dim=-1, keepdim=True) * 0.5).clamp(max=1.0)
-
-    # For each resource (5), 10 producing dice slots (2..12 except 7).
+    players = extract_player_features(state, privileged=privileged)
+    # Reuse the player rows for the resource view. Columns 0:5 hold the
+    # visible hand or estimates, 5 the total, and 6:11 expected production.
+    hands = players[..., :NUM_RESOURCES]
+    production = players[..., 6:11]
     my_roll_prod = state[:, MY_ROLL_PRODUCTION].view(b, NUM_RESOURCES, 10)
-    pips_scale = state.new_tensor(PIPS_10) / 9.0  # (cards/4) * (pips/9) = cards*pips/36
-    my_expected_prod = (my_roll_prod * pips_scale).sum(dim=-1)  # (B, 5)
-
-    my_dev_breakdown = (
-        state[:, MY_PLAYABLE_DEVS] + 0.4 * state[:, MY_BOUGHT_DEVS]
-    ).clamp(max=1.0)
-    my_dev_total = (
-        state[:, MY_PLAYABLE_DEVS].sum(dim=-1, keepdim=True)
-        + 0.4 * state[:, MY_BOUGHT_DEVS].sum(dim=-1, keepdim=True)
-    ).clamp(max=1.0)
-
-    # Opponent slices (seats 1..3).
-    opp_est = state[:, OPP_CARD_ESTIMATES].view(b, 3, NUM_RESOURCES)
-    opp_totals = state[:, OPP_TOTAL_CARDS]  # (B, 3)
-    opp_prod = state[:, OPP_EXPECTED_PROD].view(b, 3, NUM_RESOURCES)
-    opp_dev_counts = state[:, OPP_DEV_COUNTS]  # (B, 3)
-
-    # Players: (B, 4, 22) aligned across all 4 seats.
-    player_parts = [
-        torch.cat([my_hand.unsqueeze(1), opp_est], dim=1),  # 5
-        torch.cat([my_total_cards, opp_totals], dim=1).unsqueeze(-1),  # 1
-        torch.cat([my_expected_prod.unsqueeze(1), opp_prod], dim=1),  # 5
-        state[:, VPS].unsqueeze(-1),  # 1
-        state[:, KNIGHTS_PLAYED].unsqueeze(-1),  # 1
-        state[:, LARGEST_ARMY_HOLDER].unsqueeze(-1),  # 1
-        state[:, ROAD_LENGTHS].unsqueeze(-1),  # 1
-        state[:, LONGEST_ROAD_HOLDER].unsqueeze(-1),  # 1
-        state[:, PIECES_LEFT].view(b, NUM_PLAYERS, 3),  # 3
-        torch.cat([my_dev_total, opp_dev_counts], dim=1).unsqueeze(-1),  # 1
-        state[:, OFFERER].unsqueeze(-1),  # 1
-        state[:, ACCEPTED].unsqueeze(-1),  # 1
-    ]
-
-    priv = None
-    if privileged:
-        priv = state[:, PRIVILEGED_SLICE].view(b, 3, PRIVILEGED_PER_OPP)
-        seat0_priv = torch.cat(
-            [my_hand, my_dev_breakdown, state[:, VPS.start : VPS.start + 1]],
-            dim=-1,
-        )
-        player_parts.append(torch.cat([seat0_priv.unsqueeze(1), priv], dim=1))  # +11
-    players = torch.cat(player_parts, dim=-1)
 
     # Resources: (B, 5, 23) [or (B, 5, 26) when privileged].
     resource_parts = [
-        my_hand.unsqueeze(-1),  # 1
+        hands[:, 0].unsqueeze(-1),  # 1
         my_roll_prod,  # 10
-        my_expected_prod.unsqueeze(-1),  # 1
+        production[:, 0].unsqueeze(-1),  # 1
         state[:, MY_RESOURCE_PORTS].unsqueeze(-1),  # 1
         state[:, MY_GENERIC_PORT].unsqueeze(-1).expand(b, NUM_RESOURCES, 1),  # 1
         state[:, BANK].unsqueeze(-1),  # 1
-        opp_est.transpose(1, 2),  # 3
-        opp_prod.transpose(1, 2),  # 3
+        hands[:, 1:].transpose(1, 2),  # 3
+        production[:, 1:].transpose(1, 2),  # 3
         state[:, OFFER_GIVES].unsqueeze(-1),  # 1
         state[:, OFFER_WANTS].unsqueeze(-1),  # 1
     ]
-    if priv is not None:
-        resource_parts.append(priv[:, :, :NUM_RESOURCES].transpose(1, 2))  # +3
+    if privileged:
+        true_hands = players[:, 1:, PLAYER_RAW_DIM : PLAYER_RAW_DIM + NUM_RESOURCES]
+        resource_parts.append(true_hands.transpose(1, 2))  # +3
     resources = torch.cat(resource_parts, dim=-1)
 
     # Global: (B, 29) truly game-global scalars.
@@ -1355,8 +1393,8 @@ class MultiGraphBlock(nn.Module):
 class MultiGraphBackbone(nn.Module):
     """Encodes a flat Catan state into evolved entity embeddings `(N, E, T, P, R, G)`.
 
-    Replaces `GraphEncoder` in `network_graph.py`. Used with separate weights
-    by `MultiGraphActor` (`privileged=False`) and `MultiGraphCritic` (`privileged=True`).
+    MultiGraphActor uses the public view. MultiGraphCritic uses GraphEncoder
+    and calls extract_player_features directly.
     """
 
     def __init__(
@@ -1441,7 +1479,7 @@ class MultiGraphBackbone(nn.Module):
     ]:
         """
         Args:
-            state: (B, 2107) for actor, or (B, 2140) for privileged critic.
+            state: (B, 2107) for the actor, or (B, 2140) for the privileged view.
 
         Returns:
             `(N, E, T, P, R, G, raw_feats)` all in float32, where:
@@ -2020,7 +2058,7 @@ class MultiGraphActor(nn.Module):
             dim=-1,
         )
 
-    def forward_with_aux(
+    def forward_with_belief(
         self, state: torch.Tensor, offer_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(logits (B, 628), pred_privileged (B, 33))` for PPO training."""
@@ -2045,19 +2083,164 @@ class MultiGraphActor(nn.Module):
 
 
 # ===========================================================================
-# PART 9: HL-Gauss Distributional Value Loss & MultiGraphCritic
+# PART 9: MultiGraphCritic
 # ===========================================================================
-# Difference from `GraphCritic` in `network_graph.py`:
-#   1. `GraphCritic` predicts a single scalar trained with MSE, which gets
-#      noisy gradients from bimodal +1 / -1 game outcomes (`ev_mc` stuck at
-#      0.20-0.26). HL-Gauss replaces MSE with categorical cross-entropy over
-#      51 bins smoothed by a small Gaussian kernel (Farebrother et al., ICML 2024).
-#   2. `GraphCritic` ignores the other 3 players' outcomes on the same board.
-#      Here, a shared 4-player win-probability head scores all 4 Player Tokens
-#      `P[0..3]`, trained with 4-way cross-entropy against the game's actual
-#      winner (4x denser supervision per state!).
-#   3. Privileged opponent features (33 floats) go cleanly into `P[1..3]` and
-#      `R[0..4]` instead of being appended onto a flat global vector.
+
+
+class MultiGraphCritic(nn.Module):
+    """GraphCritic board summary plus a shared board-grounded player encoder,
+    4-seat self-attention, and a training-only 4-player winner auxiliary head.
+
+    Each seat combines its owned settlement/city node embeddings from
+    `GraphEncoder`, its aligned player features, and a relative seat-offset
+    one-hot through a shared 2-layer SiLU encoder. A residual 4-seat
+    self-attention + FFN block lets each seat compare directly against the
+    rest of the table before:
+      - `winner_head` scores all four seats with shared weights (4-way CE
+        against the eventual game winner during training), and
+      - `value_head` (SiLU) compares `P0` against `mean(P1..3)` and
+        `max(P1..3)` alongside the pooled board vector.
+    """
+
+    def __init__(
+        self,
+        road_endpoints: torch.Tensor,
+        *,
+        hidden_size: int = GRAPH_HIDDEN_SIZE,
+        privileged: bool = True,
+    ):
+        super().__init__()
+        if PLAYER_HIDDEN_SIZE % PLAYER_ATTN_HEADS:
+            raise ValueError(
+                f"PLAYER_HIDDEN_SIZE ({PLAYER_HIDDEN_SIZE}) must be divisible "
+                f"by PLAYER_ATTN_HEADS ({PLAYER_ATTN_HEADS})"
+            )
+        self.privileged = privileged
+        self.seat_heads = PLAYER_ATTN_HEADS
+        self.seat_head_dim = PLAYER_HIDDEN_SIZE // PLAYER_ATTN_HEADS
+        state_len = STATE_LEN + (PRIVILEGED_LEN if privileged else 0)
+        self.graph_encoder = GraphEncoder(
+            road_endpoints, state_len=state_len, hidden_size=hidden_size
+        )
+        self.register_buffer(
+            "seat_onehot",
+            torch.eye(NUM_PLAYERS, dtype=torch.float32).unsqueeze(0),
+            persistent=False,
+        )
+        player_raw_dim = PLAYER_PRIV_RAW_DIM if privileged else PLAYER_RAW_DIM
+        player_input_dim = 2 * hidden_size + player_raw_dim + NUM_PLAYERS
+        self.player_encoder = nn.Sequential(
+            nn.Linear(player_input_dim, PLAYER_HIDDEN_SIZE),
+            nn.SiLU(),
+            nn.Linear(PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE),
+            nn.SiLU(),
+        )
+
+        # Residual 4-seat self-attention + FFN so seats directly compare
+        # against the threatening leader before pooling or winner scoring.
+        self.seat_attn_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
+        self.seat_qkv = nn.Linear(
+            PLAYER_HIDDEN_SIZE, 3 * PLAYER_HIDDEN_SIZE, bias=False
+        )
+        self.seat_q_norm = make_rms_norm(self.seat_head_dim)
+        self.seat_k_norm = make_rms_norm(self.seat_head_dim)
+        self.seat_out = nn.Linear(PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE)
+        self.seat_ffn_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
+        self.seat_ffn = nn.Sequential(
+            nn.Linear(PLAYER_HIDDEN_SIZE, 2 * PLAYER_HIDDEN_SIZE),
+            nn.SiLU(),
+            nn.Linear(2 * PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE),
+        )
+        self.seat_out_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
+
+        # Training-only shared per-seat win logit head: (B, 4, 32) -> (B, 4).
+        # No bias: a shared scalar offset cancels identically in 4-way softmax.
+        self.winner_head = nn.Linear(PLAYER_HIDDEN_SIZE, 1, bias=False)
+
+        # Pooled player summary: [P0, mean(P1..3), max(P1..3)].
+        value_input_dim = (
+            pooled_dim(state_len, hidden_size) + 3 * PLAYER_HIDDEN_SIZE
+        )
+        self.value_head = nn.Sequential(
+            nn.Linear(value_input_dim, hidden_size),
+            nn.SiLU(),
+            nn.Linear(hidden_size, 1),
+        )
+
+    def _seat_attention(self, players: torch.Tensor) -> torch.Tensor:
+        b = players.shape[0]
+        x = self.seat_attn_norm(players)
+        q, k, v = (
+            self.seat_qkv(x)
+            .unflatten(dim=-1, sizes=(3 * self.seat_heads, self.seat_head_dim))
+            .transpose(1, 2)
+            .chunk(3, dim=1)
+        )
+        q = self.seat_q_norm(q)
+        k = self.seat_k_norm(k)
+        attn = F.scaled_dot_product_attention(q, k, v)
+        out = attn.transpose(1, 2).reshape(b, NUM_PLAYERS, PLAYER_HIDDEN_SIZE)
+        return self.seat_out(out)
+
+    def _encode(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b = state.shape[0]
+        h, _, globals_ = self.graph_encoder(state)
+        settle_owner = (
+            state[:, SETTLEMENTS].view(b, NUM_NODES, NUM_PLAYERS).to(dtype=h.dtype)
+        )
+        city_owner = (
+            state[:, CITIES].view(b, NUM_NODES, NUM_PLAYERS).to(dtype=h.dtype)
+        )
+        # Gather each player's board presence by summing the 54 intersection
+        # embeddings `h` (B, 54, H) over the nodes where that player owns a
+        # settlement or city.
+        #
+        # `settle_owner` / `city_owner` have shape (B, 54, 4) with 1.0 at
+        # `[b, n, p]` if relative seat `p` owns that building on node `n`, else
+        # 0.0. Contracting over `n` (`"bnp,bnh->bph"`) computes, for every game
+        # `b` and seat `p`:
+        #
+        #     p_settle[b, p] = sum_{n where seat p has a settlement} h[b, n] / 5.0
+        #     p_city[b, p]   = sum_{n where seat p has a city}       h[b, n] / 4.0
+        #
+        # We divide by Catan's per-player piece caps (5 settlements, 4 cities)
+        # instead of dividing by the player's current building count (a mean):
+        #   - Keeps the magnitude bounded (~unit scale, since `h` is LayerNormed)
+        #     and cleanly yields a zero vector when a seat has 0 cities.
+        #   - Preserves *how many* buildings a seat owns (under a plain mean,
+        #     1 strong settlement would look identical to 4 strong settlements).
+        p_settle = torch.einsum("bnp,bnh->bph", settle_owner, h) / 5.0
+        p_city = torch.einsum("bnp,bnh->bph", city_owner, h) / 4.0
+
+        raw_players = extract_player_features(state, privileged=self.privileged).to(
+            dtype=h.dtype
+        )
+        seat_onehot = self.seat_onehot.to(dtype=h.dtype).expand(b, -1, -1)
+        player_in = torch.cat([p_settle, p_city, raw_players, seat_onehot], dim=-1)
+        players = self.player_encoder(player_in)  # (B, 4, 32)
+        players = players + 0.1 * self._seat_attention(players)
+        players = players + self.seat_ffn(self.seat_ffn_norm(players))
+        players = self.seat_out_norm(players)
+
+        board = _pool(h, globals_)
+        p0 = players[:, 0]
+        p_opp = players[:, 1:]
+        combined = torch.cat(
+            [board, p0, p_opp.mean(dim=1), p_opp.amax(dim=1)], dim=-1
+        )
+        return combined, players
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        """Return (B, 1) state values from the acting player's perspective."""
+        combined, _ = self._encode(state)
+        return self.value_head(combined)
+
+    def forward_with_winner(
+        self, state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(value (B, 1), winner_logits (B, 4))` for PPO training."""
+        combined, players = self._encode(state)
+        return self.value_head(combined), self.winner_head(players).squeeze(-1)
 
 
 def hl_gauss_targets(
@@ -2083,11 +2266,12 @@ def hl_gauss_targets(
 
     Returns:
         probs: (B, K) float32 soft target distribution summing to 1 along dim=-1.
-
-    TODO (Part 9a):
-        Implement the exact vectorized `torch.erf` CDF calculation above.
     """
-    raise NotImplementedError("TODO (Part 9a): implement hl_gauss_targets")
+    edges = bin_edges.to(device=returns.device, dtype=torch.float32)
+    y = returns.to(dtype=torch.float32).clamp(edges[0], edges[-1]).unsqueeze(-1)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / (math.sqrt(2.0) * sigma)))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+    return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
 
 def hl_gauss_loss(
@@ -2099,84 +2283,18 @@ def hl_gauss_loss(
     """Cross-entropy loss between predicted bin logits and HL-Gauss targets.
 
     Args:
-        value_logits: (B, K) raw logits from `MultiGraphCritic`.
+        value_logits: (B, K) raw logits from a distributional value head.
         returns: (B,) scalar GAE return targets.
         bin_edges: (K + 1,) bin boundaries.
         sigma: Gaussian smoothing std.
 
     Returns:
         Scalar mean cross-entropy loss: `-(targets * log_softmax(logits)).sum(-1).mean()`.
-
-    TODO (Part 9b):
-        Compute targets under `torch.no_grad()` via `hl_gauss_targets`, then
-        return the mean cross-entropy against `F.log_softmax(value_logits, dim=-1)`.
     """
-    raise NotImplementedError("TODO (Part 9b): implement hl_gauss_loss")
-
-
-class MultiGraphCritic(nn.Module):
-    """Scalar value critic over `MultiGraphBackbone` (drop-in for `GraphCritic`).
-
-    Differences from `GraphCritic` in `network_graph.py`:
-      - Privileged opponent features (33 floats when `privileged=True`) are
-        routed directly into `P[:, 1:4]` and `R` instead of tacked onto a flat
-        global vector.
-      - Pools `[G, P_0, mean(P_1..3), max(P_1..3), mean(N), max(N)]` so the
-        value head compares the acting player directly against the strongest
-        opponent, then predicts a scalar value `(B, 1)` for standard MSE PPO.
-    """
-
-    def __init__(
-        self,
-        road_endpoints: torch.Tensor,
-        tile_nodes: torch.Tensor,
-        *,
-        num_layers: int = CRITIC_NUM_LAYERS,
-        dim: int = HIDDEN_SIZE,
-        road_dim: int = ROAD_HIDDEN_SIZE,
-        heads: int = NUM_HEADS,
-        privileged: bool = True,
-    ):
-        super().__init__()
-        self.backbone = MultiGraphBackbone(
-            road_endpoints,
-            tile_nodes,
-            num_layers=num_layers,
-            dim=dim,
-            road_dim=road_dim,
-            heads=heads,
-            privileged=privileged,
-            norm_cond=True,
-        )
-        readout = nn.Linear(dim, 1)
-        nn.init.orthogonal_(readout.weight, gain=1.0)
-        nn.init.zeros_(readout.bias)
-        self.value_head = nn.Sequential(
-            nn.Linear(8 * dim + road_dim, dim),
-            nn.SiLU(),
-            readout,
-        )
-
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """Return `(B, 1)` float32 state value from the acting player's perspective."""
-        nodes, roads, tiles, players, resources, global_, _ = self.backbone(state)
-        p0 = players[:, 0]
-        p_opp = players[:, 1:4]
-        pooled = torch.cat(
-            [
-                global_,
-                p0,
-                p_opp.mean(dim=1),
-                p_opp.amax(dim=1),
-                nodes.mean(dim=1),
-                nodes.amax(dim=1),
-                tiles.mean(dim=1),
-                resources.mean(dim=1),
-                roads.mean(dim=1),
-            ],
-            dim=-1,
-        )
-        return self.value_head(pooled)
+    with torch.no_grad():
+        targets = hl_gauss_targets(returns, bin_edges, sigma)
+    log_probs = F.log_softmax(value_logits.float(), dim=-1)
+    return -(targets * log_probs).sum(dim=-1).mean()
 
 
 # ===========================================================================
@@ -2224,8 +2342,9 @@ class MultiGraphCritic(nn.Module):
 #   5. End-to-End Actor, Critic, & PPO Compatibility (Parts 8-9):
 #      - `MultiGraphActor(states)` outputs `(B, 628)` finite logits; works with
 #        `fold_offers` and `DirectOfferActor`.
-#      - `hl_gauss_targets` sums to 1.0 and `(targets * bin_centers).sum(-1)`
-#        approximates `returns` accurately across `[-1.2, +1.9]`.
+#      - MultiGraphCritic returns (B, 1) for both public and privileged
+#        states, pools owned node embeddings per seat, and feeds
+#        `[P0, mean(P1..3), max(P1..3)]` alongside the board summary.
 #      - Full forward + backward pass under CUDA `bfloat16` autocast AND
 #        `torch.compile(..., dynamic=True)` produces finite, non-zero gradients
 #        for EVERY parameter (zero dead/unused parameters!).

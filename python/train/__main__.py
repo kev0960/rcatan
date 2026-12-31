@@ -10,6 +10,8 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
+from train.config import confirm_run, parse_experiment
+from train.mixed_play import MIX_METRICS, MixedTables, resolve_mix, table_counts
 from train.network_graph import (
     GLOBAL_DIM,
     HIDDEN_SIZE,
@@ -18,31 +20,42 @@ from train.network_graph import (
     TRAINING_STATE_LENS,
     global_dim,
 )
+from train.network_player_critic import (
+    PLAYER_CRITIC_HIDDEN_SIZE,
+    PLAYER_CRITIC_WEIGHT_DECAY,
+)
 from train.ppo import (
     ACTOR_HEADS,
     ACTOR_PASSES,
+    ACTOR_WEIGHT_DECAY,
     ADVANTAGES,
+    BELIEF_LOSS_COEF,
     CRITIC_LR_SCALE,
+    CRITIC_NETWORKS,
     CRITIC_PASSES,
     CRITIC_PRIVILEGED,
-    ACTOR_WEIGHT_DECAY,
     DEFAULT_ACTOR_HEAD,
-    DIRECT_OFFERS,
     DEFAULT_ADVANTAGE,
     DEFAULT_NETWORK,
+    DIRECT_OFFERS,
     DISCOUNT_FACTOR,
     ENTROPY_COEF,
+    EPSILON,
     GAE_LAMBDA,
     LEARNING_RATE,
+    LEGACY_ACTOR_HEAD,
     MAX_GRAD_NORM,
+    MULTI_GRAPH_CRITIC_WEIGHT_DECAY,
     MULTI_GRAPH_HEAD_DIM,
     MULTI_GRAPH_HIDDEN_SIZE,
     MULTI_GRAPH_NUM_LAYERS,
     NETWORKS,
     PPO,
-    ResumeCheckpoint,
     TRAINING_STATE,
+    WINNER_LOSS_COEF,
+    ResumeCheckpoint,
     find_resume_checkpoint,
+    read_resume_checkpoint,
     vp_reward_scale,
 )
 from train.trade_metrics import ROLLOUT_METRICS
@@ -87,7 +100,11 @@ def _open_csv(path: Path, header: list[str]):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="python -m train")
+    parser = argparse.ArgumentParser(prog="python -m train", allow_abbrev=False)
+    parser.add_argument("--config", type=Path, metavar="FILE.json",
+                        help="load training settings from JSON. Explicit flags override the file")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="start without prompting after printing the resolved training plan")
     parser.add_argument(
         "--network",
         choices=NETWORKS,
@@ -98,11 +115,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--critic-network",
-        choices=NETWORKS,
-        help="critic architecture: graph (298K road-only graph critic, default "
-        "width 128), multi_graph, or ff. Changing it on a resumed run keeps "
-        "the actor and starts the critic fresh (default: matches --network, "
-        "or the resumed run's)",
+        choices=CRITIC_NETWORKS,
+        help="critic architecture: graph (road graph, default width 128), "
+        "multi_graph (road graph plus board-grounded player embeddings), "
+        "player_hl (player-centric 51-bin HL-Gauss critic with per-seat "
+        f"threat attention, default width {PLAYER_CRITIC_HIDDEN_SIZE}), or ff. "
+        "Changing it on a resumed run keeps the actor and starts the critic "
+        "fresh (default: matches --network, or the resumed run's)",
     )
     parser.add_argument(
         "--hidden-size",
@@ -121,10 +140,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--critic-hidden-size",
         type=int,
-        help="width of the graph/multi_graph critic encoder and value head. "
-        f"Must be a positive multiple of {NUM_HEADS} (graph) or "
-        f"{MULTI_GRAPH_HEAD_DIM} (multi_graph) (default: {HIDDEN_SIZE} for graph, "
-        "--hidden-size for multi_graph, or the resumed run's)",
+        help="width of the graph/multi_graph/player_hl critic encoder and value head. "
+        f"Must be a positive multiple of {NUM_HEADS} (default: {HIDDEN_SIZE} for graph, "
+        f"--hidden-size for multi_graph, {PLAYER_CRITIC_HIDDEN_SIZE} for player_hl, "
+        "or the resumed run's)",
     )
     parser.add_argument(
         "--actor-layers",
@@ -203,6 +222,29 @@ def parse_args() -> argparse.Namespace:
         help="games played in parallel while collecting; each iteration "
         f"collects --batch-size x {NUM_STEPS} decisions (default: {BATCH_SIZE}, "
         "or the resumed run's)",
+    )
+    parser.add_argument(
+        "--mixed-play",
+        action=argparse.BooleanOptionalAction,
+        help="train with one random frozen seat in some games. Any --mix-* "
+        "option enables this. A resume keeps the saved settings by default.",
+    )
+    parser.add_argument(
+        "--mix-after", type=int, metavar="N",
+        help="start mixing after N completed iterations (default 1000)",
+    )
+    parser.add_argument(
+        "--mix-fraction", type=float, metavar="F",
+        help="target fraction of learner decisions from mixed games (default 0.30)",
+    )
+    parser.add_argument(
+        "--mix-interval", type=int, metavar="N",
+        help="draw an opponent every N iterations (default 25)",
+    )
+    parser.add_argument(
+        "--mix-opponent", action="append", metavar="ACTOR.pt",
+        help="external frozen actor to rotate alongside this run's history. "
+        "Repeat for multiple actors. Use numbered actor checkpoints.",
     )
     parser.add_argument(
         "--mini-batch-size",
@@ -331,7 +373,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compile",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="run the actor and critic through torch.compile for faster "
         "training; the first iterations are slower while it compiles "
         "(default: on)",
@@ -350,7 +391,7 @@ def parse_args() -> argparse.Namespace:
         "boundary and 1 keeps it through game end. Only used with "
         f"--advantage gae (default: {GAE_LAMBDA:g}, or the resumed run's)",
     )
-    args = parser.parse_args()
+    args = parse_experiment(parser)
     if args.actor_layers is not None and args.actor_layers < 1:
         parser.error("--actor-layers must be at least 1")
     if args.hidden_size is not None and (
@@ -464,17 +505,8 @@ def resolve_network_settings(
 
     if critic_network == "ff" and args.critic_hidden_size is not None:
         raise SystemExit(
-            "--critic-hidden-size only applies to --network graph or multi_graph "
-            "critics"
-        )
-    if (
-        critic_network == "multi_graph"
-        and args.critic_hidden_size is not None
-        and args.critic_hidden_size % MULTI_GRAPH_HEAD_DIM
-    ):
-        raise SystemExit(
-            "--critic-hidden-size for multi_graph must be a positive "
-            f"multiple of {MULTI_GRAPH_HEAD_DIM}"
+            "--critic-hidden-size only applies to graph, multi_graph, or "
+            "player_hl critics"
         )
 
     if resume:
@@ -511,6 +543,10 @@ def resolve_network_settings(
                     if args.hidden_size is not None
                     else MULTI_GRAPH_HIDDEN_SIZE
                 )
+            elif critic_network == "player_hl":
+                args.critic_hidden_size = (
+                    args.critic_hidden_size or PLAYER_CRITIC_HIDDEN_SIZE
+                )
             else:
                 args.critic_hidden_size = None
     else:
@@ -532,6 +568,10 @@ def resolve_network_settings(
                 if args.hidden_size is not None
                 else MULTI_GRAPH_HIDDEN_SIZE
             )
+        elif critic_network == "player_hl":
+            args.critic_hidden_size = (
+                args.critic_hidden_size or PLAYER_CRITIC_HIDDEN_SIZE
+            )
         else:
             args.critic_hidden_size = None
         if args.direct_offers is None:
@@ -547,6 +587,52 @@ def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -
     resumed run's config.json, so a resume trains the way the run did, else
     the defaults. Then check them."""
     prev = previous or {}
+    if args.compile is None:
+        args.compile = prev.get("compile", True)
+    defaults = {
+        "num_steps": NUM_STEPS,
+        "validate_every": VALIDATE_EVERY,
+        "validate_matches_random": VALIDATE_MATCHES_RANDOM,
+        "validate_matches_checkpoint": VALIDATE_MATCHES_CHECKPOINT,
+        "snapshot_every": SNAPSHOT_EVERY,
+        "discount_factor": DISCOUNT_FACTOR,
+        "clip_epsilon": EPSILON,
+        "entropy_coef": ENTROPY_COEF,
+        "belief_loss_coef": BELIEF_LOSS_COEF,
+        "winner_loss_coef": WINNER_LOSS_COEF,
+        "seed": None,
+    }
+    for key, default in defaults.items():
+        if not hasattr(args, key):
+            setattr(args, key, prev.get(key, default))
+    if not hasattr(args, "baseline_checkpoint"):
+        args.baseline_checkpoint = BASELINE_CHECKPOINT or prev.get("baseline_checkpoint")
+    if not hasattr(args, "critic_weight_decay"):
+        default_decay = (
+            PLAYER_CRITIC_WEIGHT_DECAY
+            if args.critic_network == "player_hl"
+            else (
+                MULTI_GRAPH_CRITIC_WEIGHT_DECAY
+                if args.critic_network == "multi_graph"
+                else 0.0
+            )
+        )
+        if prev.get("critic_network", prev.get("network")) == args.critic_network:
+            default_decay = prev.get("critic_weight_decay", default_decay)
+        args.critic_weight_decay = default_decay
+    for key in ("num_steps", "validate_every", "validate_matches_random",
+                "validate_matches_checkpoint", "snapshot_every"):
+        if getattr(args, key) < 1:
+            raise SystemExit(f"{key} must be positive")
+    if args.snapshot_every % args.validate_every:
+        raise SystemExit("snapshot_every must be a multiple of validate_every")
+    if args.seed is not None and not 0 <= args.seed < 2**63:
+        raise SystemExit("seed must be a nonnegative 63-bit integer")
+    if not 0 <= args.discount_factor <= 1 or not 0 < args.clip_epsilon <= 1:
+        raise SystemExit("expected 0 <= discount_factor <= 1 and 0 < clip_epsilon <= 1")
+    for key in ("entropy_coef", "belief_loss_coef", "winner_loss_coef", "critic_weight_decay"):
+        if getattr(args, key) < 0:
+            raise SystemExit(f"{key} must be nonnegative")
     if args.batch_size is None:
         args.batch_size = prev.get("batch_size", BATCH_SIZE)
     if args.mini_batch_size is None:
@@ -572,7 +658,7 @@ def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -
         args.gae_lambda = prev.get("gae_lambda", GAE_LAMBDA)
     if args.trade_proposal_entropy_coef is None:
         args.trade_proposal_entropy_coef = prev.get(
-            "trade_proposal_entropy_coef", ENTROPY_COEF
+            "trade_proposal_entropy_coef", args.entropy_coef
         )
 
     if args.batch_size < 1:
@@ -585,6 +671,8 @@ def resolve_training_settings(args: argparse.Namespace, previous: dict | None) -
         raise SystemExit("--max-grad-norm must be 0 (off) or positive")
     if args.actor_passes < 1:
         raise SystemExit("--actor-passes must be at least 1")
+    if args.critic_passes is None:
+        args.critic_passes = min(CRITIC_PASSES[args.critic_network], args.actor_passes)
     if args.critic_passes is not None and not (
         1 <= args.critic_passes <= args.actor_passes
     ):
@@ -728,6 +816,8 @@ def main():
     args = parse_args()
 
     resume = None
+    start_iter = 0
+    initial_lr = args.actor_lr or LEARNING_RATE
     previous_config = None
     if args.resume:
         # A run, or one of its snapshots: both also by name under checkpoints/.
@@ -735,7 +825,13 @@ def main():
         if not target.exists():
             target = CHECKPOINT_ROOT / args.resume
         checkpoint_dir = target.parent if target.is_file() else target
-        resume = find_resume_checkpoint(target)
+        resume, state = read_resume_checkpoint(target)
+        if "critic" in state:
+            start_iter = state["iteration"]
+            initial_lr = state["actor_optimizer"]["param_groups"][0]["lr"]
+        else:
+            start_iter = int(resume.path.stem.rsplit("_", 1)[1])
+        del state
         previous_config = read_config(checkpoint_dir) or resume.config
     else:
         checkpoint_dir = CHECKPOINT_ROOT / RUN_TIMESTAMP
@@ -747,9 +843,103 @@ def main():
         args.actor_layers = donor.get("num_layers", NUM_LAYERS)
     resolve_network_settings(args, resume)
     resolve_training_settings(args, previous_config)
+    mix = resolve_mix(args, previous_config)
     latest_checkpoint = checkpoint_dir / "actor_latest.pt"
     training_state = checkpoint_dir / TRAINING_STATE
 
+    resolve_lr_settings(args, previous_config, start_iter, stages)
+    if stages:
+        schedule = {"trade_stages": {k: asdict(v) for k, v in stages.items()}}
+    else:
+        schedule = lr_schedule(args, previous_config, start_iter, initial_lr)
+
+    # Logs are named after the run; its settings are in config.json. A resumed
+    # run's "-fromN" keeps each invocation's logs separate. Iteration numbers
+    # continue across them.
+    run_name = checkpoint_dir.name
+    if start_iter:
+        run_name += f"-from{start_iter}"
+    train_log = LOG_DIR / f"train-{run_name}.csv"
+    validation_log = LOG_DIR / f"validation-{run_name}.csv"
+
+    config = {
+        # Total iterations once this invocation finishes.
+        "iterations": start_iter + args.iterations,
+        "network": args.network,
+        "critic_network": args.critic_network,
+        "actor_layers": args.actor_layers,
+        "actor_head": args.actor_head if args.network == "graph" else LEGACY_ACTOR_HEAD,
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "advantage": args.advantage,
+        "gae_lambda": args.gae_lambda,
+        "discount_factor": args.discount_factor,
+        "clip_epsilon": args.clip_epsilon,
+        "entropy_coef": args.entropy_coef,
+        "seed": args.seed,
+        "discount_unit": "turn",
+        "batch_size": args.batch_size,
+        "num_steps": args.num_steps,
+        "mini_batch_size": args.mini_batch_size,
+        # Samples per forward/backward; below mini_batch_size means gradient
+        # accumulation. Runs from before 2026-11-05 had no accumulation.
+        "micro_batch_size": args.micro_batch_size,
+        "actor_passes": args.actor_passes,
+        "critic_passes": args.critic_passes,
+        # null: no gradient clipping, as in runs from before 2026-11-05.
+        "max_grad_norm": args.max_grad_norm or None,
+        "lr_decay": args.lr_decay,
+        "actor_lr_min": args.actor_lr_min,
+        # actor_lr_start, and for linear actor_lr_end and the 0-based
+        # iterations it decays over (lr_decay_from to lr_decay_to).
+        **schedule,
+        "critic_lr_scale": args.critic_lr_scale,
+        # Whether the critic also sees hidden information (see
+        # CRITIC_PRIVILEGED). Absent: a plain critic.
+        "critic_privileged": args.critic_privileged,
+        # Decoupled weight decay on the actor's weight matrices; absent: 0.
+        "actor_weight_decay": args.actor_weight_decay,
+        "trade_proposal_entropy_coef": args.trade_proposal_entropy_coef,
+        # A trade offer is one decision instead of two (see
+        # `train.ppo.DIRECT_OFFERS`). Absent: the two-step route.
+        "direct_offers": args.direct_offers,
+        # [start, end] of the VP reward fade-out (0-based iterations).
+        # [0, 0] is win/loss only. null keeps the full +0.1 per VP.
+        "vp_reward_fade": args.vp_reward_fade,
+        "compile": args.compile,
+        "baseline_checkpoint": args.baseline_checkpoint,
+        "validate_every": args.validate_every,
+        "validate_matches_random": args.validate_matches_random,
+        "validate_matches_checkpoint": args.validate_matches_checkpoint,
+        "snapshot_every": args.snapshot_every,
+        # The checkpoint the run's weights started from (see
+        # `PPO.init_from`), or null: a fresh start. A resume keeps it.
+        "init_from": str(init_from) if init_from else (previous_config or {}).get("init_from"),
+        "git": git_revision(),
+    }
+    if args.network == "graph":
+        config["global_features"] = args.global_features
+    elif args.network == "multi_graph":
+        config["hidden_size"] = args.hidden_size
+        config["belief_loss_coef"] = args.belief_loss_coef
+    if args.critic_network in ("graph", "multi_graph", "player_hl"):
+        config["critic_hidden_size"] = args.critic_hidden_size
+    if args.critic_network == "multi_graph":
+        config["winner_loss_coef"] = args.winner_loss_coef
+    if args.critic_weight_decay or args.critic_network in ("multi_graph", "player_hl"):
+        config["critic_weight_decay"] = args.critic_weight_decay
+    if mix:
+        config["mixed_play"] = {name: pool.settings() for name, pool in mix.items()}
+    elif (previous_config or {}).get("mixed_play"):
+        config["mixed_play"] = None
+
+    if args.baseline_checkpoint and not Path(args.baseline_checkpoint).is_file():
+        raise SystemExit(f"Unknown baseline checkpoint {args.baseline_checkpoint}")
+    counts = table_counts(mix, args.batch_size) if mix else {}
+    if not confirm_run(args, config, checkpoint_dir, start_iter, resume, train_log, counts):
+        print("Training cancelled.")
+        return
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     ppo = PPO(
         batch_size=args.batch_size,
         network=args.network,
@@ -768,10 +958,18 @@ def main():
         trade_proposal_entropy_coef=args.trade_proposal_entropy_coef,
         direct_offers=args.direct_offers,
         hidden_size=args.hidden_size,
+        critic_weight_decay=args.critic_weight_decay,
+        belief_loss_coef=args.belief_loss_coef,
+        winner_loss_coef=args.winner_loss_coef,
+        discount_factor=args.discount_factor,
+        clip_epsilon=args.clip_epsilon,
+        entropy_coef=args.entropy_coef,
+        seed=SEED if args.seed is None else args.seed,
     )
-    start_iter = 0
     if resume:
-        start_iter, critic_restored = ppo.load_checkpoint(resume.path)
+        restored_iter, critic_restored = ppo.load_checkpoint(resume.path)
+        if restored_iter != start_iter:
+            raise SystemExit("The checkpoint advanced during confirmation. Review the new run plan.")
         tqdm.write(
             f"resumed {resume.path} after iteration {start_iter}"
             + ("" if critic_restored else " (actor only; critic starts fresh)")
@@ -787,13 +985,13 @@ def main():
         )
     if args.actor_lr is not None:
         ppo.set_actor_lr(args.actor_lr)
-    resolve_lr_settings(args, previous_config, start_iter, stages)
+    if mix:
+        try:
+            ppo.mixed_play = MixedTables(mix, checkpoint_dir, args.batch_size, args.compile)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise SystemExit(f"--mixed-play: {error}") from error
     ppo.critic_lr_scale = args.critic_lr_scale
     ppo.actor_weight_decay = args.actor_weight_decay
-    if stages:
-        schedule = {"trade_stages": {k: asdict(v) for k, v in stages.items()}}
-    else:
-        schedule = lr_schedule(args, previous_config, start_iter, ppo.actor_lr)
 
     def set_rates(iteration: int) -> str | None:
         if stages:
@@ -805,71 +1003,6 @@ def main():
 
     set_rates(start_iter)
 
-    # Logs are named after the run; its settings are in config.json. A resumed
-    # run's "-fromN" keeps each invocation's logs separate. Iteration numbers
-    # continue across them.
-    run_name = checkpoint_dir.name
-    if start_iter:
-        run_name += f"-from{start_iter}"
-    train_log = LOG_DIR / f"train-{run_name}.csv"
-    validation_log = LOG_DIR / f"validation-{run_name}.csv"
-
-    config = {
-        # Total iterations once this invocation finishes.
-        "iterations": start_iter + args.iterations,
-        "network": args.network,
-        "critic_network": ppo.critic_network,
-        "actor_layers": args.actor_layers,
-        "actor_head": ppo.actor_head,
-        "float32_matmul_precision": torch.get_float32_matmul_precision(),
-        "advantage": args.advantage,
-        "gae_lambda": args.gae_lambda,
-        "discount_factor": DISCOUNT_FACTOR,
-        "discount_unit": "turn",
-        "batch_size": args.batch_size,
-        "num_steps": NUM_STEPS,
-        "mini_batch_size": args.mini_batch_size,
-        # Samples per forward/backward; below mini_batch_size means gradient
-        # accumulation. Runs from before 2026-11-05 had no accumulation.
-        "micro_batch_size": args.micro_batch_size,
-        "actor_passes": ppo.actor_passes,
-        "critic_passes": ppo.critic_passes,
-        # null: no gradient clipping, as in runs from before 2026-11-05.
-        "max_grad_norm": ppo.max_grad_norm,
-        "lr_decay": args.lr_decay,
-        "actor_lr_min": args.actor_lr_min,
-        # actor_lr_start, and for linear actor_lr_end and the 0-based
-        # iterations it decays over (lr_decay_from to lr_decay_to).
-        **schedule,
-        "critic_lr_scale": args.critic_lr_scale,
-        # Whether the critic also sees hidden information (see
-        # CRITIC_PRIVILEGED). Absent: a plain critic.
-        "critic_privileged": ppo.critic_privileged,
-        # Decoupled weight decay on the actor's weight matrices; absent: 0.
-        "actor_weight_decay": args.actor_weight_decay,
-        "trade_proposal_entropy_coef": ppo.trade_proposal_entropy_coef,
-        # A trade offer is one decision instead of two (see
-        # `train.ppo.DIRECT_OFFERS`). Absent: the two-step route.
-        "direct_offers": ppo.direct_offers,
-        # [start, end] of the VP reward fade-out (0-based iterations).
-        # [0, 0] is win/loss only. null keeps the full +0.1 per VP.
-        "vp_reward_fade": args.vp_reward_fade,
-        "compile": args.compile,
-        "baseline_checkpoint": BASELINE_CHECKPOINT,
-        # The checkpoint the run's weights started from (see
-        # `PPO.init_from`), or null: a fresh start. A resume keeps it.
-        "init_from": str(init_from) if init_from else (previous_config or {}).get("init_from"),
-        "git": git_revision(),
-    }
-    if args.network == "graph":
-        config["global_features"] = args.global_features
-    elif args.network == "multi_graph":
-        config["hidden_size"] = ppo.hidden_size
-        config["belief_loss_coef"] = ppo.belief_loss_coef
-    if ppo.critic_network in ("graph", "multi_graph"):
-        config["critic_hidden_size"] = ppo.critic_hidden_size
-    if ppo.critic_weight_decay:
-        config["critic_weight_decay"] = ppo.critic_weight_decay
     # Every checkpoint saved from here on carries the run's config.
     ppo.config = write_config(checkpoint_dir, config, start_iter)
     train_file, train_writer = _open_csv(
@@ -905,7 +1038,9 @@ def main():
             "actor_weight_norm",
             *ROLLOUT_METRICS,
             *(["belief_loss"] if ppo.belief_loss_coef > 0 else []),
+            *(["winner_loss"] if ppo.winner_loss_coef > 0 else []),
             *(["trade_stage", "trade_lr"] if stages else []),
+            *(MIX_METRICS if mix else ()),
         ],
     )
     val_file, val_writer = _open_csv(
@@ -932,53 +1067,6 @@ def main():
     )
 
     try:
-        critic_desc = (
-            f"critic: {ppo.critic_network}"
-            + (
-                f" width {ppo.critic_hidden_size}"
-                if ppo.critic_network in ("graph", "multi_graph")
-                else ""
-            )
-        )
-        tqdm.write(
-            f"network: {args.network}"
-            + (
-                f" (actor layers {args.actor_layers}, "
-                f"actor head: {ppo.actor_head}, globals: {args.global_features}, "
-                f"actor width: {HIDDEN_SIZE}, {critic_desc})"
-                if args.network == "graph"
-                else (
-                    f" (actor layers {args.actor_layers}, "
-                    f"actor width: {ppo.hidden_size}, {critic_desc})"
-                    if args.network == "multi_graph"
-                    else (f" ({critic_desc})" if ppo.critic_network != args.network else "")
-                )
-            )
-            + f", compile: {args.compile}, "
-            f"advantage: {args.advantage}"
-            + (f" (lambda {args.gae_lambda})" if args.advantage == "gae" else "")
-            + f", discount: {DISCOUNT_FACTOR:g} per turn"
-            + f", lr: actor {ppo.actor_lr:g}"
-            + (f" / trading {ppo.trade_lr:g}" if stages else "")
-            + f" / critic {ppo.critic_lr:g} ({args.lr_decay})"
-            + f", games: {args.batch_size} x {NUM_STEPS} steps"
-            + f", passes: actor {ppo.actor_passes} / critic {ppo.critic_passes}"
-            + f", proposal entropy coefficient: {ppo.trade_proposal_entropy_coef:g}"
-            + f", direct offers: {ppo.direct_offers}"
-            + (
-                f", actor weight decay: {args.actor_weight_decay:g}"
-                if args.actor_weight_decay else ""
-            )
-            + (
-                f", critic weight decay: {ppo.critic_weight_decay:g}"
-                if ppo.critic_weight_decay else ""
-            )
-            + (
-                ", vp reward fade: {}-{}".format(*args.vp_reward_fade)
-                if args.vp_reward_fade else ""
-            )
-            + f", baseline: {BASELINE_CHECKPOINT}"
-        )
         completed = start_iter
         pbar = tqdm(
             range(start_iter, start_iter + args.iterations),
@@ -991,7 +1079,10 @@ def main():
             if stage:
                 pbar.set_description(stage.replace("_", "-"), refresh=False)
             ppo.vp_reward_scale = vp_reward_scale(args.vp_reward_fade, i)
-            ppo.observe(NUM_STEPS)
+            if mix:
+                for name, path, count in ppo.mixed_play.begin(i, fresh_engine=i == start_iter):
+                    tqdm.write(f"[iter {i + 1}] {name}: {path} for {count} mixed tables")
+            ppo.observe(args.num_steps)
             metrics = ppo.train(
                 mini_batch_size=args.mini_batch_size,
                 micro_batch_size=args.micro_batch_size,
@@ -1007,6 +1098,7 @@ def main():
                 ev_mc=f"{metrics['explained_var_mc']:.2f}",
                 actor_lr=f"{ppo.actor_lr:.2g}",
                 **({"belief": f"{metrics['belief_loss']:.4f}"} if "belief_loss" in metrics else {}),
+                **({"winner": f"{metrics['winner_loss']:.4f}"} if "winner_loss" in metrics else {}),
                 **({"trade_lr": f"{ppo.trade_lr:.2g}"} if stage else {}),
                 kl=f"{metrics['approx_kl']:.4f}",
                 gnorm=f"{metrics['actor_grad_norm']:.2f}",
@@ -1043,20 +1135,33 @@ def main():
                         if ppo.belief_loss_coef > 0
                         else []
                     ),
+                    *(
+                        [f"{metrics['winner_loss']:.6f}"]
+                        if ppo.winner_loss_coef > 0
+                        else []
+                    ),
                     *([list(stages).index(stage) + 1, f"{ppo.trade_lr:.3g}"] if stage else []),
+                    *(
+                        [
+                            metrics.get("learner_steps", args.batch_size * args.num_steps),
+                            metrics.get("frozen_steps", 0),
+                            *(f"{metrics.get(k, 0):.6f}" for k in MIX_METRICS[2:]),
+                        ]
+                        if mix else []
+                    ),
                 ]
             )
             train_file.flush()
             completed = i + 1
 
-            if (i + 1) % VALIDATE_EVERY == 0:
+            if (i + 1) % args.validate_every == 0:
                 val_metrics = ppo.validate(
                     current_iter=i + 1,
-                    num_matches_random=VALIDATE_MATCHES_RANDOM,
-                    num_matches_checkpoint=VALIDATE_MATCHES_CHECKPOINT,
+                    num_matches_random=args.validate_matches_random,
+                    num_matches_checkpoint=args.validate_matches_checkpoint,
                     checkpoint_dir=checkpoint_dir,
-                    checkpoint_step=VALIDATE_EVERY,
-                    baseline_checkpoint=BASELINE_CHECKPOINT,
+                    checkpoint_step=args.validate_every,
+                    baseline_checkpoint=args.baseline_checkpoint,
                 )
                 tqdm.write(
                     f"[iter {i + 1}] "
@@ -1068,7 +1173,7 @@ def main():
                     f"vp {val_metrics['avg_vp_vs_75']:.2f}/{val_metrics['avg_opp_vp_vs_75']:.2f} | "
                     f"2 vs 2 baseline: win {val_metrics['win_rate_vs_baseline_2v2']:.2%} "
                     f"vp {val_metrics['avg_vp_vs_baseline_2v2']:.2f}/{val_metrics['avg_opp_vp_vs_baseline_2v2']:.2f} "
-                    f"(random: {VALIDATE_MATCHES_RANDOM}, ckpt: {VALIDATE_MATCHES_CHECKPOINT} matches)"
+                    f"(random: {args.validate_matches_random}, ckpt: {args.validate_matches_checkpoint} matches)"
                 )
                 val_writer.writerow(
                     [
@@ -1096,7 +1201,7 @@ def main():
                 ppo.save_actor(checkpoint_dir / f"actor_iter_{i + 1}.pt")
                 ppo.save_actor(latest_checkpoint)
                 ppo.save_training_state(training_state, completed)
-                if completed % SNAPSHOT_EVERY == 0:
+                if completed % args.snapshot_every == 0:
                     ppo.save_training_state(
                         checkpoint_dir / f"train_iter_{completed}.pt", completed
                     )

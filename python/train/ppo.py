@@ -39,10 +39,19 @@ from train.network_graph import (
     GraphActor,
     GraphCritic,
 )
-from train.network_multi_graph import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
 from train.network_multi_graph import (
+    MULTI_GRAPH_CRITIC_VERSION,
+    PLAYER_HIDDEN_SIZE,
     MultiGraphActor,
     MultiGraphCritic,
+    hl_gauss_loss,
+)
+from train.network_multi_graph import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
+from train.network_player_critic import (
+    PLAYER_CRITIC_HIDDEN_SIZE,
+    PLAYER_CRITIC_VERSION,
+    PLAYER_CRITIC_WEIGHT_DECAY,
+    PlayerHLGaussCritic,
 )
 from train.network_transformer import TransformerActor
 from train.trade_metrics import rollout_metrics
@@ -97,6 +106,15 @@ ENTROPY_COEF = 0.01
 # Auxiliary hidden-state belief loss weight for MultiGraphActor: trains its
 # belief_head to predict opponents' privileged cards/devs/VP from P[:, 1:4].
 BELIEF_LOSS_COEF = 0.1
+# Auxiliary 4-player winner cross-entropy loss weight for MultiGraphCritic:
+# trains its shared per-seat winner_head against the eventual game winner
+# (rotated to the acting player's seat order) on completed games in the rollout.
+# Kept small (0.02) with label smoothing (0.15) so repeated rollout boards
+# don't drive overconfident logits whose gradients overpower critic_loss.
+WINNER_LOSS_COEF = 0.02
+WINNER_LABEL_SMOOTHING = 0.15
+# Sentinel target for transitions in unfinished games at the rollout cutoff.
+IGNORE_WINNER = -100
 
 
 # Direct offers: a trade offer is one decision instead of two. On for new
@@ -207,6 +225,7 @@ def entropy_bonus(
     actions: torch.Tensor,
     trade_proposal_entropy_coef: float,
     *,
+    entropy_coef: float = ENTROPY_COEF,
     p_trade: torch.Tensor | None = None,
     among_offers: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -216,7 +235,7 @@ def entropy_bonus(
     Direct offers: one row holds both kinds, so pass `p_trade` and
     `among_offers` from `offer_entropy`. The row's entropy splits into
     `main_entropy = entropy - p_trade * among_offers` (weighted by
-    `ENTROPY_COEF`) plus `p_trade.detach() * among_offers` (weighted by
+    `entropy_coef`) plus `p_trade.detach() * among_offers` (weighted by
     `trade_proposal_entropy_coef`). Detaching `p_trade` in the proposal term
     blocks the extra gradient through `P(trade)` that would otherwise push
     `InitiateTrade` up whenever many offers are legal, matching the two-step
@@ -227,13 +246,13 @@ def entropy_bonus(
         assert among_offers is not None
         main_entropy = entropy - p_trade * among_offers
         return (
-            ENTROPY_COEF * main_entropy
+            entropy_coef * main_entropy
             + trade_proposal_entropy_coef * p_trade.detach() * among_offers
         ).mean()
-    if trade_proposal_entropy_coef == ENTROPY_COEF:
-        return ENTROPY_COEF * entropy.mean()
+    if trade_proposal_entropy_coef == entropy_coef:
+        return entropy_coef * entropy.mean()
     proposal = (actions >= TRADE_OFFERS.start) & (actions < TRADE_OFFERS.stop)
-    coef = torch.where(proposal, trade_proposal_entropy_coef, ENTROPY_COEF)
+    coef = torch.where(proposal, trade_proposal_entropy_coef, entropy_coef)
     return (coef * entropy).mean()
 
 
@@ -294,9 +313,7 @@ CRITIC_PRIVILEGED = True
 # optimizer state is the same with or without it and checkpoints load either
 # way. 0 = off, as in every run before 2026-12-06.
 ACTOR_WEIGHT_DECAY = 0.0
-# Decoupled weight decay on MultiGraphCritic's 2D+ weight matrices. Without
-# decay, SwiGLU weights in the 3rd critic block grew unboundedly and blew up
-# the global/node residual streams (20261223-024713, 20261227-223802).
+# Retain the multi_graph training default for the graph and player encoders.
 MULTI_GRAPH_CRITIC_WEIGHT_DECAY = 0.01
 # Actors trained on an older state read only the prefix they learned from.
 LOADABLE_STATE_LENS = (
@@ -313,8 +330,11 @@ ACTOR_OUTPUT_SIZE = NUM_ACTIONS
 # RollFirstActor).
 LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS, LEGACY_NUM_ACTIONS)
 
-# Network architectures for actor and critic: "graph", "multi_graph", or "ff".
+# Actor architectures: "graph", "multi_graph", or "ff".
 NETWORKS = ("graph", "multi_graph", "ff")
+# Critic architectures: actor networks plus the standalone player-centric
+# HL-Gauss critic ("player_hl", see `train/network_player_critic.py`).
+CRITIC_NETWORKS = ("graph", "multi_graph", "player_hl", "ff")
 DEFAULT_NETWORK = "graph"
 MULTI_GRAPH_HIDDEN_SIZE = 128
 MULTI_GRAPH_HEAD_DIM = 32
@@ -367,7 +387,7 @@ LEARNING_RATE = 1e-4
 # same schedule. 10x made the critic's predictions worse (explained_var_mc
 # about 0.04 lower) and the actor a few points weaker than 1x.
 CRITIC_LR_SCALE = 1.0
-CRITIC_PASSES = {"graph": 2, "multi_graph": 2, "ff": 4}
+CRITIC_PASSES = {"graph": 2, "multi_graph": 2, "player_hl": 1, "ff": 4}
 # Batch size for scoring the collected rollout with the fixed critic before GAE
 # and the PPO update (see `PPO._score_values`). Large enough to saturate the
 # GPU without holding a huge activation spike alongside the rollout buffer.
@@ -460,12 +480,21 @@ def build_critic(
             raise ValueError(
                 f"multi_graph requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
             )
-        dim = MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
         return MultiGraphCritic(
             torch.from_numpy(Engine.road_endpoints()),
-            torch.from_numpy(Engine.tile_nodes()),
-            dim=dim,
-            heads=_multi_graph_heads(dim),
+            hidden_size=MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size,
+            privileged=privileged,
+        )
+    if network == "player_hl":
+        if state_len != ACTOR_INPUT_SIZE:
+            raise ValueError(
+                f"player_hl requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
+            )
+        return PlayerHLGaussCritic(
+            torch.from_numpy(Engine.road_endpoints()),
+            hidden_size=(
+                PLAYER_CRITIC_HIDDEN_SIZE if hidden_size is None else hidden_size
+            ),
             privileged=privileged,
         )
     if network == "graph":
@@ -476,10 +505,12 @@ def build_critic(
         )
     if network == "ff":
         if hidden_size is not None:
-            raise ValueError("critic_hidden_size only applies to graph networks")
+            raise ValueError(
+                "critic_hidden_size only applies to graph, multi_graph, or player_hl critics"
+            )
         return FeedForwardNN(input_size=input_size, output_size=1)
     raise ValueError(
-        f"unknown network: {network!r} (expected {NETWORKS})"
+        f"unknown critic_network: {network!r} (expected {CRITIC_NETWORKS})"
     )
 
 
@@ -873,6 +904,10 @@ class ResumeCheckpoint(NamedTuple):
 
 
 def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
+    return read_resume_checkpoint(run)[0]
+
+
+def read_resume_checkpoint(run: str | Path) -> tuple[ResumeCheckpoint, dict]:
     """Read the architecture of the checkpoint a resume starts from. For a
     run directory that is its full training state or, for older runs, the
     newest `actor_iter_N.pt` (actor only). A file is used as given: one of
@@ -903,9 +938,13 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
     default_critic_width = (
         (hidden_size if hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE)
         if critic_network == "multi_graph"
-        else (HIDDEN_SIZE if critic_network == "graph" else None)
+        else (
+            PLAYER_CRITIC_HIDDEN_SIZE
+            if critic_network == "player_hl"
+            else (HIDDEN_SIZE if critic_network == "graph" else None)
+        )
     )
-    return ResumeCheckpoint(
+    resume = ResumeCheckpoint(
         path=path,
         network=network,
         actor_layers=checkpoint.get("num_layers", default_layers),
@@ -920,6 +959,7 @@ def find_resume_checkpoint(run: str | Path) -> ResumeCheckpoint:
         hidden_size=hidden_size,
         critic_network=critic_network,
     )
+    return resume, checkpoint
 
 
 def _reject_global_fusion(checkpoint: dict, path: str | Path) -> None:
@@ -962,9 +1002,9 @@ class _DecisionIntervals(NamedTuple):
     discounts: np.ndarray  # gamma ** turns
 
 
-class _ActorWithAux(nn.Module):
+class _ActorWithBelief(nn.Module):
     """Thin module wrapper so `torch.compile(..., dynamic=True)` compiles
-    `MultiGraphActor.forward_with_aux` while sharing `self.actor`'s weights."""
+    `MultiGraphActor.forward_with_belief` while sharing `self.actor`'s weights."""
 
     def __init__(self, actor: MultiGraphActor):
         super().__init__()
@@ -973,7 +1013,31 @@ class _ActorWithAux(nn.Module):
     def forward(
         self, state: torch.Tensor, offer_mask: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.actor.forward_with_aux(state, offer_mask)
+        return self.actor.forward_with_belief(state, offer_mask)
+
+
+class _CriticWithWinner(nn.Module):
+    """Thin module wrapper so `torch.compile(..., dynamic=True)` compiles
+    `MultiGraphCritic.forward_with_winner` while sharing `self.critic`'s weights."""
+
+    def __init__(self, critic: MultiGraphCritic):
+        super().__init__()
+        self.critic = critic
+
+    def forward(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.critic.forward_with_winner(state)
+
+
+class _CriticLogits(nn.Module):
+    """Thin module wrapper so `torch.compile(..., dynamic=True)` compiles
+    `PlayerHLGaussCritic.logits` while sharing `self.critic`'s weights."""
+
+    def __init__(self, critic: PlayerHLGaussCritic):
+        super().__init__()
+        self.critic = critic
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        return self.critic.logits(state)
 
 
 def _atomic_save(checkpoint: dict, path: str | Path) -> None:
@@ -991,6 +1055,8 @@ def _atomic_save(checkpoint: dict, path: str | Path) -> None:
 
 
 class PPO:
+    discount_factor = DISCOUNT_FACTOR
+
     def __init__(
         self,
         batch_size: int,
@@ -1014,6 +1080,11 @@ class PPO:
         direct_offers: bool = DIRECT_OFFERS,
         hidden_size: int | None = None,
         belief_loss_coef: float = BELIEF_LOSS_COEF,
+        winner_loss_coef: float = WINNER_LOSS_COEF,
+        discount_factor: float = DISCOUNT_FACTOR,
+        clip_epsilon: float = EPSILON,
+        entropy_coef: float = ENTROPY_COEF,
+        seed: int = SEED,
     ):
         if state_len not in TRAINING_STATE_LENS.values():
             raise ValueError(
@@ -1023,9 +1094,9 @@ class PPO:
             raise ValueError("a shorter public state only applies to graph networks")
         if critic_network is None:
             critic_network = network
-        if critic_network not in NETWORKS:
+        if critic_network not in CRITIC_NETWORKS:
             raise ValueError(
-                f"unknown critic_network: {critic_network!r} (expected {NETWORKS})"
+                f"unknown critic_network: {critic_network!r} (expected {CRITIC_NETWORKS})"
             )
         if actor_layers is None:
             actor_layers = (
@@ -1041,6 +1112,8 @@ class PPO:
             critic_hidden_size = (
                 hidden_size if hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE
             )
+        if critic_network == "player_hl" and critic_hidden_size is None:
+            critic_hidden_size = PLAYER_CRITIC_HIDDEN_SIZE
         if critic_network == "graph" and critic_hidden_size is None:
             critic_hidden_size = HIDDEN_SIZE
         if advantage not in ADVANTAGES:
@@ -1063,9 +1136,13 @@ class PPO:
             )
         if critic_weight_decay is None:
             critic_weight_decay = (
-                MULTI_GRAPH_CRITIC_WEIGHT_DECAY
-                if critic_network == "multi_graph"
-                else 0.0
+                PLAYER_CRITIC_WEIGHT_DECAY
+                if critic_network == "player_hl"
+                else (
+                    MULTI_GRAPH_CRITIC_WEIGHT_DECAY
+                    if critic_network == "multi_graph"
+                    else 0.0
+                )
             )
         if critic_weight_decay < 0:
             raise ValueError(
@@ -1081,9 +1158,17 @@ class PPO:
             )
         if not 0 <= belief_loss_coef < float("inf"):
             raise ValueError("belief_loss_coef must be finite and nonnegative")
+        if not 0 <= winner_loss_coef < float("inf"):
+            raise ValueError("winner_loss_coef must be finite and nonnegative")
         self.trade_proposal_entropy_coef = trade_proposal_entropy_coef
+        self.entropy_coef = entropy_coef
+        self.discount_factor = discount_factor
+        self.clip_epsilon = clip_epsilon
         self.belief_loss_coef = (
             belief_loss_coef if network == "multi_graph" else 0.0
+        )
+        self.winner_loss_coef = (
+            winner_loss_coef if critic_network == "multi_graph" else 0.0
         )
         self.direct_offers = direct_offers
         self.actor_passes = actor_passes
@@ -1141,18 +1226,32 @@ class PPO:
             else self.actor
         )
         if network == "multi_graph" and self.belief_loss_coef > 0:
-            aux_actor = _ActorWithAux(self.actor)
-            self._actor_aux = (
-                torch.compile(aux_actor, dynamic=True) if compile else aux_actor
+            belief_actor = _ActorWithBelief(self.actor)
+            self._actor_with_belief = (
+                torch.compile(belief_actor, dynamic=True) if compile else belief_actor
             )
         else:
-            self._actor_aux = None
+            self._actor_with_belief = None
+        if critic_network == "multi_graph" and self.winner_loss_coef > 0:
+            winner_critic = _CriticWithWinner(self.critic)
+            self._critic_with_winner = (
+                torch.compile(winner_critic, dynamic=True) if compile else winner_critic
+            )
+        else:
+            self._critic_with_winner = None
+        if critic_network == "player_hl":
+            logits_critic = _CriticLogits(self.critic)
+            self._critic_logits = (
+                torch.compile(logits_critic, dynamic=True) if compile else logits_critic
+            )
+        else:
+            self._critic_logits = None
         # Collect privileged opponent features whenever either the critic or
         # the actor's training-only belief head needs them.
         self._collect_privileged = self.critic_privileged or (
-            self._actor_aux is not None
+            self._actor_with_belief is not None
         )
-        self.engine = Engine(batch_size=batch_size, seed=SEED)
+        self.engine = Engine(batch_size=batch_size, seed=seed)
         # Per game slot, the turns completed so far in the game in progress.
         # Kept between rollouts, as the games are (see `rollout_metrics`).
         self.game_turns = torch.zeros(batch_size, dtype=torch.int64, device=DEVICE)
@@ -1184,6 +1283,9 @@ class PPO:
         # `vp_reward_scale`); the win / loss reward is never scaled.
         self.vp_reward_scale = 1.0
 
+        # Optional mixed-play controller, configured by the training CLI.
+        self.mixed_play = None
+        self.buf_roles = []
         self.buf_states = []
         self.buf_players = []
         self.buf_actions = []
@@ -1216,12 +1318,18 @@ class PPO:
             "direct_offers": self.direct_offers,
             "config": self.config,
         }
-        if self.critic_network in ("graph", "multi_graph"):
+        if self.critic_network in ("graph", "multi_graph", "player_hl"):
             metadata["critic_hidden_size"] = self.critic_hidden_size
         if self.network == "multi_graph":
             metadata["hidden_size"] = self.hidden_size
         if self.critic_network == "multi_graph":
-            metadata["critic_adaln_norm"] = True
+            metadata["critic_player_hidden_size"] = PLAYER_HIDDEN_SIZE
+            metadata["critic_version"] = MULTI_GRAPH_CRITIC_VERSION
+        elif self.critic_network == "player_hl":
+            assert isinstance(self.critic, PlayerHLGaussCritic)
+            metadata["critic_version"] = PLAYER_CRITIC_VERSION
+            metadata["critic_hl_bins"] = self.critic.num_bins
+            metadata["critic_hl_bounds"] = [self.critic.v_min, self.critic.v_max]
         return metadata
 
     def save_actor(self, path: str | Path) -> None:
@@ -1329,12 +1437,16 @@ class PPO:
         default_saved_critic_width = (
             (self.hidden_size if self.hidden_size is not None else MULTI_GRAPH_HIDDEN_SIZE)
             if saved_critic_network == "multi_graph"
-            else HIDDEN_SIZE
+            else (
+                PLAYER_CRITIC_HIDDEN_SIZE
+                if saved_critic_network == "player_hl"
+                else HIDDEN_SIZE
+            )
         )
         saved_width = checkpoint.get("critic_hidden_size", default_saved_critic_width)
         if (
             saved_critic_network == self.critic_network
-            and self.critic_network in ("graph", "multi_graph")
+            and self.critic_network in ("graph", "multi_graph", "player_hl")
             and "critic" in checkpoint
             and saved_width != self.critic_hidden_size
         ):
@@ -1369,12 +1481,22 @@ class PPO:
             ):
                 # The critic architecture or input changed. Start it fresh.
                 return checkpoint["iteration"], False
-            if self.critic_network == "multi_graph" and not checkpoint.get(
-                "critic_adaln_norm", False
+            if (
+                self.critic_network == "multi_graph"
+                and (
+                    checkpoint.get("critic_player_hidden_size") != PLAYER_HIDDEN_SIZE
+                    or checkpoint.get("critic_version") != MULTI_GRAPH_CRITIC_VERSION
+                )
             ):
-                # Old MultiGraphCritic checkpoints predated AdaLN cond
-                # normalization (whose block-2 activations exploded). Keep the
-                # actor and start the fixed critic fresh.
+                # Older multi_graph critics used an incompatible architecture.
+                # Restore the actor but leave the new critic and its optimizer fresh.
+                return checkpoint["iteration"], False
+            if self.critic_network == "player_hl" and (
+                checkpoint.get("critic_version") != PLAYER_CRITIC_VERSION
+                or checkpoint.get("critic_hl_bins") != self.critic.num_bins
+                or checkpoint.get("critic_hl_bounds")
+                != [self.critic.v_min, self.critic.v_max]
+            ):
                 return checkpoint["iteration"], False
             self.critic.load_state_dict(checkpoint["critic"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
@@ -1480,11 +1602,32 @@ class PPO:
         donor_critic_network = checkpoint.get(
             "critic_network", checkpoint.get("network", "ff")
         )
+        default_donor_critic_width = (
+            PLAYER_CRITIC_HIDDEN_SIZE
+            if donor_critic_network == "player_hl"
+            else HIDDEN_SIZE
+        )
         if (
             "critic" not in checkpoint
             or donor_critic_network != self.critic_network
             or donor_privileged != self.critic_privileged
-            or checkpoint.get("critic_hidden_size", HIDDEN_SIZE)
+            or (
+                self.critic_network == "multi_graph"
+                and (
+                    checkpoint.get("critic_player_hidden_size") != PLAYER_HIDDEN_SIZE
+                    or checkpoint.get("critic_version") != MULTI_GRAPH_CRITIC_VERSION
+                )
+            )
+            or (
+                self.critic_network == "player_hl"
+                and (
+                    checkpoint.get("critic_version") != PLAYER_CRITIC_VERSION
+                    or checkpoint.get("critic_hl_bins") != self.critic.num_bins
+                    or checkpoint.get("critic_hl_bounds")
+                    != [self.critic.v_min, self.critic.v_max]
+                )
+            )
+            or checkpoint.get("critic_hidden_size", default_donor_critic_width)
             != self.critic_hidden_size
         ):
             return False
@@ -1514,8 +1657,11 @@ class PPO:
                 entropy,
                 privileged,
                 offer_entropies,
+                roles,
             ) = self._step(offer_mask)
 
+            if roles is not None:
+                self.buf_roles.append(roles)
             self.buf_states.append(states)
             if privileged is not None:
                 self.buf_privileged.append(privileged)
@@ -1649,9 +1795,32 @@ class PPO:
             returns = mc_returns
             advantages = returns - values
 
+        flat_winners = (
+            torch.from_numpy(self.compute_winners()).to(DEVICE).flatten()
+            if self._critic_with_winner is not None
+            else None
+        )
+
         self.buf_players.clear()
         self.buf_rewards.clear()
         self.buf_game_ended_mask.clear()
+
+        # All moves count for timing, reward attribution and per-seat GAE.
+        # Only learner decisions enter the statistics and optimizer passes.
+        # Keep the large buffers in place and shuffle learner indices below.
+        flat_returns = returns.flatten()
+        learner_idx = None
+        stats_advantages = advantages
+        if self.buf_roles:
+            from train.mixed_play import learner_indices
+
+            learner_idx, counts = learner_indices(self.buf_roles, DEVICE)
+            self.buf_roles.clear()
+            diagnostics.update(counts)
+            values = values.flatten()[learner_idx]
+            returns = flat_returns[learner_idx]
+            mc_returns = mc_returns.flatten()[learner_idx]
+            stats_advantages = advantages.flatten()[learner_idx]
 
         # How much of the target variance the critic explained, using the
         # values predicted before training on this batch.
@@ -1664,13 +1833,14 @@ class PPO:
         # in Monte Carlo mode.
         explained_var_mc = 1 - (mc_returns - values).var() / (mc_returns.var() + 1e-8)
 
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - stats_advantages.mean()) / (
+            stats_advantages.std() + 1e-8
+        )
 
         flat_actions = actions.flatten(0, 1)
-        flat_returns = returns.flatten(0, 1)
         flat_advantages = advantages.flatten(0, 1)
 
-        N = flat_states.shape[0]
+        N = returns.numel()
 
         # Summed on the GPU and read once at the end: calling .item() per
         # minibatch makes the CPU wait for the GPU before it can queue the
@@ -1679,6 +1849,8 @@ class PPO:
         sum_actor_loss = zero.clone()
         sum_belief_loss = zero.clone()
         sum_critic_loss = zero.clone()
+        sum_winner_loss = zero.clone()
+        sum_winner_valid = zero.clone()
         sum_entropy = zero.clone()
         sum_loss = zero.clone()
         sum_approx_kl = zero.clone()
@@ -1701,6 +1873,8 @@ class PPO:
             train_critic = pass_ < self.critic_passes
             # On the GPU, so indexing doesn't copy the indices over each time.
             perm = torch.randperm(N, device=DEVICE)
+            if learner_idx is not None:
+                perm = learner_idx[perm]
             for start in range(0, N, mini_batch_size):
                 idx = perm[start : start + mini_batch_size]
                 # A Python int (slicing is resolved on the CPU), so no GPU sync.
@@ -1708,6 +1882,12 @@ class PPO:
 
                 self.actor_optimizer.zero_grad()
                 self.critic_optimizer.zero_grad()
+
+                mb_valid_winners = (
+                    (flat_winners[idx] != IGNORE_WINNER).sum().clamp_min(1)
+                    if train_critic and flat_winners is not None
+                    else None
+                )
 
                 # Gradient accumulation: forward/backward one micro-batch at a
                 # time; .backward() adds into .grad, and the optimizers step
@@ -1743,8 +1923,8 @@ class PPO:
                         flat_offer_mask[micro_idx] if flat_offer_mask is not None else None
                     )
                     actor_inputs = self._actor_inputs(mb_states, mb_mask, mb_offers)
-                    if self._actor_aux is not None:
-                        logits, pred_priv = self._actor_aux(*actor_inputs)
+                    if self._actor_with_belief is not None:
+                        logits, pred_priv = self._actor_with_belief(*actor_inputs)
                         belief_loss = F.smooth_l1_loss(pred_priv, mb_privileged)
                     else:
                         logits = self._actor(*actor_inputs)
@@ -1761,7 +1941,8 @@ class PPO:
 
                     unclipped = ratio * mb_advantages
                     clipped = (
-                        torch.clamp(ratio, 1 - EPSILON, 1 + EPSILON) * mb_advantages
+                        torch.clamp(ratio, 1 - self.clip_epsilon, 1 + self.clip_epsilon)
+                        * mb_advantages
                     )
 
                     # Minimize the PPO-Clip objective.
@@ -1774,6 +1955,7 @@ class PPO:
                             entropy,
                             mb_actions,
                             self.trade_proposal_entropy_coef,
+                            entropy_coef=self.entropy_coef,
                             p_trade=p_trade,
                             among_offers=among_offers,
                         )
@@ -1782,20 +1964,60 @@ class PPO:
                             entropy,
                             mb_actions,
                             self.trade_proposal_entropy_coef,
+                            entropy_coef=self.entropy_coef,
                         )
                     loss = actor_loss - bonus
                     if belief_loss is not None:
                         loss = loss + self.belief_loss_coef * belief_loss
                         sum_belief_loss += belief_loss.detach() * weight
+                    winner_term = None
                     if train_critic:
-                        # Value function fitting.
-                        critic_loss = (
-                            (self._critic(mb_critic_states).squeeze(-1) - mb_returns)
-                            ** 2
-                        ).mean()
-                        loss = loss + 0.5 * critic_loss
+                        # Value function fitting: HL-Gauss cross-entropy for
+                        # `player_hl`, or scalar MSE (+ optional 4-player
+                        # winner aux head on `multi_graph` critics).
+                        if self._critic_logits is not None:
+                            assert isinstance(self.critic, PlayerHLGaussCritic)
+                            bin_logits = self._critic_logits(mb_critic_states)
+                            critic_loss = hl_gauss_loss(
+                                bin_logits,
+                                mb_returns,
+                                self.critic.bin_edges,
+                                self.critic.sigma,
+                            )
+                            loss = loss + critic_loss
+                        elif self._critic_with_winner is not None:
+                            pred_values, winner_logits = self._critic_with_winner(
+                                mb_critic_states
+                            )
+                            assert flat_winners is not None and mb_valid_winners is not None
+                            mb_winners = flat_winners[micro_idx]
+                            winner_per_sample = F.cross_entropy(
+                                winner_logits,
+                                mb_winners,
+                                ignore_index=IGNORE_WINNER,
+                                reduction="none",
+                                label_smoothing=WINNER_LABEL_SMOOTHING,
+                            )
+                            winner_term = winner_per_sample.sum() / mb_valid_winners
+                            sum_winner_loss += winner_per_sample.sum().detach()
+                            sum_winner_valid += (
+                                mb_winners != IGNORE_WINNER
+                            ).sum().detach()
+                            critic_loss = (
+                                (pred_values.squeeze(-1) - mb_returns) ** 2
+                            ).mean()
+                            loss = loss + 0.5 * critic_loss
+                        else:
+                            pred_values = self._critic(mb_critic_states)
+                            critic_loss = (
+                                (pred_values.squeeze(-1) - mb_returns) ** 2
+                            ).mean()
+                            loss = loss + 0.5 * critic_loss
 
-                    (loss * weight).backward()
+                    step_loss = loss * weight
+                    if winner_term is not None:
+                        step_loss = step_loss + self.winner_loss_coef * winner_term
+                    step_loss.backward()
 
                     # Metrics: weighted the same way, so each update adds its
                     # minibatch mean, and the logged value is the average over
@@ -1804,7 +2026,7 @@ class PPO:
                         sum_critic_loss += critic_loss.detach() * weight
                     sum_actor_loss += actor_loss.detach() * weight
                     sum_entropy += entropy.detach().mean() * weight
-                    sum_loss += loss.detach() * weight
+                    sum_loss += step_loss.detach()
 
                     # How far this update moved the policy: KL(old || new)
                     # estimated as E[(r - 1) - log r], and the share of
@@ -1813,7 +2035,7 @@ class PPO:
                         log_ratio = logp_new - mb_log_probs_old
                         sum_approx_kl += ((ratio - 1) - log_ratio).mean() * weight
                         sum_clip_frac += (
-                            (ratio - 1).abs() > EPSILON
+                            (ratio - 1).abs() > self.clip_epsilon
                         ).float().mean() * weight
 
                 # The gradient of the whole minibatch is complete here (all
@@ -1848,8 +2070,8 @@ class PPO:
             "actor_loss": sum_actor_loss.item() / n_updates,
             "critic_loss": sum_critic_loss.item() / n_critic_updates,
             "entropy": sum_entropy.item() / n_updates,
-            "return_mean": flat_returns.mean().item(),
-            "return_std": flat_returns.std().item(),
+            "return_mean": returns.mean().item(),
+            "return_std": returns.std().item(),
             "value_mean": values.mean().item(),
             "value_std": values.std().item(),
             "explained_var": explained_var.item(),
@@ -1864,7 +2086,16 @@ class PPO:
             "actor_weight_norm": self.actor_weight_norm(),
             **(
                 {"belief_loss": sum_belief_loss.item() / n_updates}
-                if self._actor_aux is not None
+                if self._actor_with_belief is not None
+                else {}
+            ),
+            **(
+                {
+                    "winner_loss": (
+                        sum_winner_loss / sum_winner_valid.clamp_min(1)
+                    ).item()
+                }
+                if self._critic_with_winner is not None
                 else {}
             ),
             **diagnostics,
@@ -1917,7 +2148,7 @@ class PPO:
             actions = torch.stack(self.buf_actions)
         end_turn = (actions == END_TURN).cpu().numpy()
         T, B = players.shape
-        gamma = (DISCOUNT_FACTOR ** np.arange(T + 1)).astype(np.float32)
+        gamma = (self.discount_factor ** np.arange(T + 1)).astype(np.float32)
         rewards = np.empty((T, B), dtype=np.float32)
         turns = np.empty((T, B), dtype=np.int32)
 
@@ -1980,6 +2211,30 @@ class PPO:
             future[batch, p] = returns[i]
 
         return returns
+
+    def compute_winners(self) -> np.ndarray:
+        """For each buffered decision `(t, b)`, return the eventual winner of
+        that game rotated to the acting player's perspective (`0` = acting
+        player, `1..3` = next seats in turn order), or `IGNORE_WINNER` if the
+        game did not finish before the rollout cutoff."""
+        players = np.asarray(self.buf_players, dtype=np.int64)
+        ended = np.asarray(self.buf_game_ended_mask, dtype=bool)
+        rewards = np.asarray(self.buf_rewards, dtype=np.float32)
+        T, B = players.shape
+        winners = np.full((T, B), IGNORE_WINNER, dtype=np.int64)
+        current = np.full(B, IGNORE_WINNER, dtype=np.int64)
+
+        for i in reversed(range(T)):
+            if ended[i].any():
+                step_end = ended[i]
+                has_win = step_end & (rewards[i].max(axis=1) > 0)
+                current = np.where(step_end, IGNORE_WINNER, current)
+                current = np.where(has_win, rewards[i].argmax(axis=1), current)
+            known = current >= 0
+            if known.any():
+                winners[i, known] = (current[known] - players[i, known]) % 4
+
+        return winners
 
     def compute_gae(
         self,
@@ -2155,7 +2410,7 @@ class PPO:
         return states, offers
 
     def step(self):
-        return self._step(self._two_step_offers())
+        return self._step(self._two_step_offers())[:-1]
 
     def _step(self, two_step_offers: torch.Tensor | None):
         if self._collect_privileged:
@@ -2180,6 +2435,9 @@ class PPO:
         logits = self._rollout_actor(
             *self._actor_inputs(state_tensor, masks, two_step_offers)
         )
+        roles = None
+        if self.mixed_play is not None and self.mixed_play.active is not None:
+            logits, roles = self.mixed_play.route(logits, state_tensor, masks, players)
 
         # Set invalid actions to -inf.
         if self.direct_offers:
@@ -2205,6 +2463,8 @@ class PPO:
             privileged = None
 
         rewards, game_ended_mask, _ = self.engine.step(actions.cpu().numpy())
+        if roles is not None:
+            self.mixed_play.advance(game_ended_mask)
         rewards = scale_vp_rewards(rewards, game_ended_mask, self.vp_reward_scale)
 
         return (
@@ -2218,4 +2478,5 @@ class PPO:
             entropy,
             privileged,
             offer_entropies,
+            roles,
         )

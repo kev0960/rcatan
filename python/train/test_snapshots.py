@@ -23,7 +23,7 @@ def test_a_run_keeps_snapshots_and_resumes_from_one(tmp_path, monkeypatch):
         for opponent in ("random", "50", "75", "baseline_2v2")
     }
     monkeypatch.setattr(PPO, "validate", lambda self, *args, **kwargs: metrics)
-    flags = ["--no-compile", "--batch-size", "2", "--actor-passes", "1"]
+    flags = ["--yes", "--no-compile", "--batch-size", "2", "--actor-passes", "1"]
     monkeypatch.setattr(sys, "argv", ["train", *flags, "--iterations", "5"])
     cli.main()
 

@@ -157,7 +157,7 @@ def test_cli_resumes_in_frozen_stage_and_finishes_plan(tmp_path, monkeypatch):
         "state_dict": donor.state_dict(),
     }, "donor.pt")
     monkeypatch.setattr(sys, "argv", [
-        "train", "--init-from", "donor.pt", "--no-compile", "--batch-size", "2",
+        "train", "--init-from", "donor.pt", "--yes", "--no-compile", "--batch-size", "2",
         "--actor-passes", "1", "--iterations", "1", "--critic-lr-scale", "2",
         "--learn-trading", "2", "--joint", "2",
     ])
@@ -172,7 +172,7 @@ def test_cli_resumes_in_frozen_stage_and_finishes_plan(tmp_path, monkeypatch):
     before = ppo.actor.encoder.input.weight.detach().clone()
     # The full training state carries the schedule even without config.json.
     (run / cli.RUN_CONFIG).unlink()
-    monkeypatch.setattr(sys, "argv", ["train", "--resume", str(run), "--no-compile"])
+    monkeypatch.setattr(sys, "argv", ["train", "--resume", str(run), "--yes", "--no-compile"])
     cli.main()
     assert ppo.load_checkpoint(run / TRAINING_STATE) == (4, True)
     assert ppo.actor.encoder.input.weight.requires_grad

@@ -3,3 +3,6 @@
 profile.json.gz
 # JS workspace root (pnpm-workspace.yaml)
 /node_modules
+# Local critic benchmark caches and temporary game data
+*.npz
+.critic-*/

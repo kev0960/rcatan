@@ -1,10 +1,61 @@
 # PPO
 
-## Commands
+## Start training from JSON
 
-All commands should run the current directory (python)
+Run these commands from `python/`. Edit [configs/multi_graph.json](configs/multi_graph.json)
+to set up a run. The example uses two external opponents and a validation
+baseline. Point the three paths at your own checkpoints if needed.
 
-Running the train.
+```sh
+uv run --no-sync python -m train --config configs/multi_graph.json
+```
+
+Review the resolved plan, including the output directory, iteration range
+and opponent schedules. Enter `y` or `yes` to start. Pressing Enter or
+answering `n` cancels before model allocation or writes to the run. Closed
+stdin stops the launch. For an unattended run, explicitly pass `--yes` on
+the command line. A JSON file cannot approve its own launch.
+
+Missing settings inherit the resumed run's values where applicable, then
+trainer defaults. Command-line overrides take precedence over the file.
+For instance, to test 50 iterations without opponents or compilation, run
+
+```sh
+uv run --no-sync python -m train --config configs/multi_graph.json --iterations 50 --no-mixed-play --no-compile
+```
+
+Use the sections below or put individual settings at the top level.
+All paths are relative to the working directory. Unknown and duplicate keys
+are errors. Use JSON booleans and numbers. Each launch saves its effective
+settings in `checkpoints/<run>/config.json` and the checkpoints. That record
+also contains run metadata. Keep the smaller experiment file for editing.
+A resume can use the saved settings without the original experiment file.
+
+| Section | Settings |
+|---|---|
+| `run` | `iterations`, `resume`, `init_from`, `compile`, `seed` |
+| `model` | `network`, `actor_layers`, `hidden_size`, `actor_head`, `global_features`, `critic_network`, `critic_hidden_size`, `critic_privileged`, `direct_offers` |
+| `ppo` | `batch_size`, `num_steps`, `mini_batch_size`, `micro_batch_size`, `actor_passes`, `critic_passes`, `advantage`, `gae_lambda`, `discount_factor`, `clip_epsilon`, `max_grad_norm`, `entropy_coef`, `trade_proposal_entropy_coef`, `belief_loss_coef`, `winner_loss_coef`, `vp_reward_fade` |
+| `optimizer` | `actor_lr`, `actor_lr_min`, `lr_decay`, `lr_decay_to`, `critic_lr_scale`, `actor_weight_decay`, `critic_weight_decay` |
+| `trading` | `staged_trading`, `learn_trading`, `joint` |
+| `validation` | `validate_every`, `validate_matches_random`, `validate_matches_checkpoint`, `snapshot_every`, `baseline_checkpoint` |
+| `mixed_play` | Independent [history and external pools](#mixed-player-self-play) or `false` |
+
+- On resume, `iterations` means **additional** iterations. Omit it to finish
+  the saved schedule. The initial `actor_lr` in a file only applies to a new
+  run. An explicit `--resume` takes precedence over the file's `init_from`.
+- `vp_reward_fade` accepts an array like `[450, 1500]`, the string
+  `"450:1500"` or `"off"`. Staged trading uses arrays of the same arguments
+  as the flags, for example `"learn_trading": [500, "1e-4:6e-5"]`.
+- `snapshot_every` must be a multiple of `validate_every`. Use
+  `"baseline_checkpoint": null` to disable the baseline even if
+  `CATAN_BASELINE_CHECKPOINT` is set.
+- An explicit `seed` seeds PyTorch, the training engine and the opponent
+  schedules. Validation keeps its own fixed boards.
+
+## Command-line options
+
+You can still run with the defaults using
 
 ```sh
 uv run python -m train
@@ -196,6 +247,54 @@ perfectly, 0 = no better than always predicting the average, below 0 = worse):
 - `explained_var_mc`: against the Monte Carlo returns, which the critic can't
   influence. Use this one to compare runs. In `mc` mode the two are equal.
 
+### Mixed-player self-play
+
+The [example experiment](configs/multi_graph.json) keeps the live actor's
+batch at 128. Each opponent pool gets a fixed set of tables and a separate
+frozen forward pass. These are the planned assignments after each transition.
+
+| Iterations | Pure tables | History tables | External tables |
+|---|---:|---:|---:|
+| 1–500 | 128 | 0 | 0 |
+| 501–1,000 | 112 | 16 | 0 |
+| 1,001 onward | 81 | 16 | 31 |
+
+Each pool independently sets `after` (completed iterations), `interval`
+(iterations between draws) and `fraction` (target share of all **learner
+decisions**). Fractions must add up to less than one. Omit either pool to
+use just the other. Use `"mixed_play": false` or `--no-mixed-play` to turn
+both off. Providing a new `mixed_play` object replaces the saved pool plan.
+
+- **History** samples this run's numbered actors. Every `refresh_every`
+  iterations the reference point advances. A draw picks a fraction of that
+  point from `progress`, then uses the closest earlier saved actor. For
+  example, at iteration 1,000, `[0.5, 0.7, 0.9]` targets 500, 700 and 900.
+  Supply matching relative `weights` to favor particular ages. Without any
+  eligible snapshots these tables stay pure until a later draw.
+- **External** uses the `opponents` array of actor checkpoint paths, including
+  models from different architectures. By default each shuffled cycle visits
+  every checkpoint once. Optional `weights` switch to weighted random draws
+  with replacement. The learner needs direct offers. Opponents can use direct
+  offers or predate trading.
+
+At each mixed table a random seat belongs to the frozen actor for the whole
+game. When a pool rotates, its outgoing games finish with the old policy.
+Tables that finish early play pure games while waiting. The other pool
+continues independently. The trainer accounts for all moves in the returns
+and uses only live decisions for advantage normalization and optimization.
+
+Check `mixed_learner_fraction`, `history_learner_fraction`,
+`external_learner_fraction`, `learner_steps` and `frozen_steps` in the training
+CSV. Trading patterns, rounding and game boundaries affect actual shares.
+Trade and game diagnostics cover all seats.
+
+The older `--mixed-play` and `--mix-*` flags still select a single combined
+pool, alternating between history and external checkpoints. Its overall
+share appears in `mixed_learner_fraction`. Use the JSON sections for
+independent schedules.
+
+### Resuming training
+
 Continue an earlier run with `--resume`, giving a run name under
 `checkpoints/` or a run directory. `--iterations` sets how many more
 iterations to train. Without it, a resume finishes what the run had planned
@@ -205,7 +304,7 @@ iterations to train. Without it, a resume finishes what the run had planned
 uv run python -m train --resume 20261101-125508 --iterations 100
 ```
 
-Every 500th iteration also keeps the full training state as
+By default, every 500th iteration also keeps the full training state as
 `train_iter_N.pt` (about 9 MB), since `train_latest.pt` only holds the newest
 one. Give a snapshot to `--resume` to go back to that iteration:
 
@@ -399,7 +498,7 @@ the run's value. The training log's `actor_weight_norm` column tracks the
 weights.
 
 Each iteration collects `--batch-size` games in parallel (default 64) for
-3000 steps, then trains the actor for `--actor-passes` passes over that data
+3,000 steps by default, then trains the actor for `--actor-passes` passes over that data
 (default 4) and the critic for `--critic-passes` (default 2 for graph, 4 for
 ff, at most `--actor-passes`). Collecting more games with fewer passes keeps
 the number of updates per iteration the same but uses each sample fewer

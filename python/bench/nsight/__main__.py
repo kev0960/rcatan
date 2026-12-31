@@ -91,9 +91,11 @@ def main():
     # Wrap the compiled callables from outside their graphs. Changes exist only
     # in this process. Both observe() and train() use the real PPO implementation.
     ppo._actor = trace_network("actor", ppo._actor)
-    if ppo._actor_aux is not None:
-        ppo._actor_aux = trace_network("actor", ppo._actor_aux)
+    if ppo._actor_with_belief is not None:
+        ppo._actor_with_belief = trace_network("actor", ppo._actor_with_belief)
     ppo._critic = trace_network("critic", ppo._critic)
+    if ppo._critic_with_winner is not None:
+        ppo._critic_with_winner = trace_network("critic", ppo._critic_with_winner)
     ppo.engine = TracedEngine(ppo.engine)
     ppo._step = nvtx("rollout.step")(ppo._step)
     ppo._score_values = nvtx("rollout.score_values")(ppo._score_values)
