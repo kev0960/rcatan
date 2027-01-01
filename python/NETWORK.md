@@ -5,7 +5,7 @@ what it tested, what changed from the run before, and how it came out.
 
 ## Transformer based
 
-Actor head `--actor-head transformer` (`train/network_transformer.py`): the
+Actor head `--actor-head transformer` (`train/actor/action_token_transformer_actor.py`): the
 graph encoder turns the state into node, road and global tokens, a board
 transformer mixes them, and 300 learned action tokens (one per action) read
 the board through cross-attention. Each action's logit comes from its own
@@ -153,10 +153,11 @@ available. The 2v2 checks below used opponents that could trade.
 
 This run used `--network graph --global-conditioning adaln --actor-layers 3`
 with the shared trade head. Both actor and critic projected local node features
-and global features separately. The [AdaLN encoder](train/network_graph.py)
-used the global embedding to shift, scale and gate each message-passing block
-and added a SwiGLU feed-forward block at each node. The December 21 graph
-concatenated globals onto each node at input and had four actor layers.
+and global features separately. The AdaLN encoder (since removed, see
+`git show 8ec2abe:python/train/network_graph.py`) used the global embedding to
+shift, scale and gate each message-passing block and added a SwiGLU
+feed-forward block at each node. The December 21 graph concatenated globals
+onto each node at input and had four actor layers.
 
 The gap persisted at both equal iteration count and similar elapsed time.
 Each win rate below averages the ten 200-game checks ending at the indicated
@@ -262,7 +263,7 @@ was mostly an initialization effect rather than `GraphEncoder`'s real limit:
   the downward trend in `concat`).
 
 **Next test.** Keep `GraphEncoder` on its concat encoder—AdaLN was removed
-from `network_graph.py` on 2026-12-27 (and `20261224-223904` removed from the
+from `network_graph.py` (now `train/shared/road_graph_encoder.py`) on 2026-12-27 (and `20261224-223904` removed from the
 Elo pool), so those checkpoints no longer load. To close the gap with
 `multi_graph` without paying its full compute cost, test smaller `multi_graph`
 configs (`--actor-layers 3 --hidden-size 96` below) or port its structural
@@ -271,7 +272,7 @@ board-context attention—rather than AdaLN + SwiGLU over flat globals.
 
 ### 20261223-024713 — Multi-graph, stopped at iteration 1,286
 
-The [multi-graph actor](train/network_multi_graph.py) used four layers of
+The [multi-graph actor](train/actor/entity_graph_actor.py) used four layers of
 width 128. It updated road embeddings, modeled tiles, players and resources
 as separate entities, scored exchanges with a bilateral trade head and
 learned to predict hidden opponent cards and scores during training.
@@ -820,7 +821,7 @@ Slightly better than previous runs
 
 ## Feed forward network
 
-`--network ff` (`train/network_ff.py`): an MLP over the flat 2016-float
+`--network ff` (`train/shared/flat_mlp.py`): an MLP over the flat 2016-float
 state.
 
 ### 20261204-221724: FF with the entity head label, 600 iterations

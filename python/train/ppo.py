@@ -10,19 +10,42 @@ from torch import nn
 from torch.distributions import Categorical
 from tqdm import tqdm
 
-from train.network_ff import FeedForwardNN
-from train.network_graph import (
+from train.actor.build import (
+    DEFAULT_ACTOR_HEAD,
+    DEFAULT_NETWORK,
+    LEGACY_ACTOR_HEAD,
+    build_actor,
+)
+from train.actor.entity_graph_actor import MultiGraphActor
+from train.actor.entity_graph_encoder import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
+from train.critic.build import CRITIC_NETWORKS, build_critic
+from train.critic.hl_gauss import hl_gauss_loss
+from train.critic.player_hl_gauss_critic import (
+    PLAYER_CRITIC_HIDDEN_SIZE,
+    PLAYER_CRITIC_VERSION,
+    PLAYER_CRITIC_WEIGHT_DECAY,
+    PlayerHLGaussCritic,
+)
+from train.critic.road_graph_player_critic import (
+    MULTI_GRAPH_CRITIC_VERSION,
+    PLAYER_HIDDEN_SIZE,
+    MultiGraphCritic,
+)
+from train.shared.road_graph_encoder import (
+    HIDDEN_SIZE,
+    MULTI_GRAPH_HIDDEN_SIZE,
+    NUM_LAYERS,
+)
+from train.shared.state_action_layout import (
     BEFORE_ROLL_STATE_LEN,
     CARD_ESTIMATE_STATE_LEN,
     END_TURN,
-    HIDDEN_SIZE,
     INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
     LEGACY_STATE_LEN,
     MAX_TRADE_OFFERS_PER_TURN,
     NORMAL_TURN_PHASE,
     NUM_ACTIONS,
-    NUM_LAYERS,
     NUM_TILES,
     OFFERS_LEFT,
     OTHER_ACTIONS_START,
@@ -36,24 +59,7 @@ from train.network_graph import (
     STATE_LEN,
     TRADE_OFFERS,
     TRAINING_STATE_LENS,
-    GraphActor,
-    GraphCritic,
 )
-from train.network_multi_graph import (
-    MULTI_GRAPH_CRITIC_VERSION,
-    PLAYER_HIDDEN_SIZE,
-    MultiGraphActor,
-    MultiGraphCritic,
-    hl_gauss_loss,
-)
-from train.network_multi_graph import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
-from train.network_player_critic import (
-    PLAYER_CRITIC_HIDDEN_SIZE,
-    PLAYER_CRITIC_VERSION,
-    PLAYER_CRITIC_WEIGHT_DECAY,
-    PlayerHLGaussCritic,
-)
-from train.network_transformer import TransformerActor
 from train.trade_metrics import rollout_metrics
 
 SEED = 42
@@ -330,53 +336,6 @@ ACTOR_OUTPUT_SIZE = NUM_ACTIONS
 # RollFirstActor).
 LOADABLE_NUM_ACTIONS = (NUM_ACTIONS, PRE_TRADE_NUM_ACTIONS, LEGACY_NUM_ACTIONS)
 
-# Actor architectures: "graph", "multi_graph", or "ff".
-NETWORKS = ("graph", "multi_graph", "ff")
-# Critic architectures: actor networks plus the standalone player-centric
-# HL-Gauss critic ("player_hl", see `train/network_player_critic.py`).
-CRITIC_NETWORKS = ("graph", "multi_graph", "player_hl", "ff")
-DEFAULT_NETWORK = "graph"
-MULTI_GRAPH_HIDDEN_SIZE = 128
-MULTI_GRAPH_HEAD_DIM = 32
-
-
-def _multi_graph_heads(hidden_size: int) -> int:
-    if hidden_size <= 0 or hidden_size % MULTI_GRAPH_HEAD_DIM:
-        raise ValueError(
-            "multi_graph hidden_size must be a positive multiple of "
-            f"{MULTI_GRAPH_HEAD_DIM}, got {hidden_size}"
-        )
-    return hidden_size // MULTI_GRAPH_HEAD_DIM
-
-# How the graph actor turns the encoder's output into the 628 logits:
-# - "entity-trade-shared": proposals and responses share a trade evaluator
-#   fed by the pooled hidden layer.
-# - "entity-trade-split": a separate projection and readouts for all trades
-#   so the rest of the actor can be frozen.
-# - "entity-trade": entity-robber with a separate proposal-only scorer.
-# - "entity-robber" (GraphActor with tile_nodes): per-road, per-node and
-#   per-tile (robber) heads, plus a pooled head for the rest. Added 2026-11-06.
-# - "entity" (GraphActor): the same, but the robber moves come from the
-#   pooled head. Every graph run up to 2026-11-06 (230211, 115058, ...).
-# - "transformer" (TransformerActor: learned action tokens attend over the
-#   board).
-# - "transformer-wired" (TransformerActor with tile_nodes): the same, but each
-#   action token starts from the board tokens it acts on. Added 2026-11-07.
-ACTOR_HEADS = (
-    "entity-trade-shared",
-    "entity-trade-split",
-    "entity-trade",
-    "entity-robber",
-    "entity",
-    "transformer",
-    "transformer-wired",
-)
-DEFAULT_ACTOR_HEAD = "entity-trade-shared"
-# The head of a checkpoint that doesn't record one: they all predate the
-# actor_head setting, so they are "entity". Feed-forward runs record it too,
-# though their single head ignores it.
-LEGACY_ACTOR_HEAD = "entity"
-
 # Passes over each collected buffer per `train` call. The critic does fewer on
 # the graph network: more passes let it memorize the buffer's games instead of
 # learning values that carry over to new ones.
@@ -392,126 +351,6 @@ CRITIC_PASSES = {"graph": 2, "multi_graph": 2, "player_hl": 1, "ff": 4}
 # and the PPO update (see `PPO._score_values`). Large enough to saturate the
 # GPU without holding a huge activation spike alongside the rollout buffer.
 VALUE_BATCH_SIZE = 2048
-
-
-def build_actor(
-    network: str,
-    num_layers: int = NUM_LAYERS,
-    actor_head: str = DEFAULT_ACTOR_HEAD,
-    state_len: int = ACTOR_INPUT_SIZE,
-    num_actions: int = ACTOR_OUTPUT_SIZE,
-    hidden_size: int | None = None,
-) -> nn.Module:
-    """Build the actor; layer count applies to graph/multi_graph, actor_head
-    applies to graph, and hidden_size applies to multi_graph. `state_len` is
-    the state the actor was trained on (see LOADABLE_STATE_LENS); it always
-    runs on the current state. `num_actions` is the action space it outputs
-    logits for (see LOADABLE_NUM_ACTIONS)."""
-    if network == "multi_graph":
-        if state_len != ACTOR_INPUT_SIZE:
-            raise ValueError(
-                f"multi_graph requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
-            )
-        if num_actions != ACTOR_OUTPUT_SIZE:
-            raise ValueError(
-                f"multi_graph requires num_actions={ACTOR_OUTPUT_SIZE}, got {num_actions}"
-            )
-        dim = MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size
-        return MultiGraphActor(
-            torch.from_numpy(Engine.road_endpoints()),
-            torch.from_numpy(Engine.tile_nodes()),
-            torch.from_numpy(Engine.trade_offers()),
-            num_layers=num_layers,
-            dim=dim,
-            heads=_multi_graph_heads(dim),
-        )
-    if hidden_size is not None:
-        raise ValueError("hidden_size only applies to multi_graph networks")
-    if network == "graph":
-        if actor_head not in ACTOR_HEADS:
-            raise ValueError(
-                f"unknown actor head: {actor_head!r} (expected {ACTOR_HEADS})"
-            )
-        road_endpoints = torch.from_numpy(Engine.road_endpoints())
-        uses_trade_head = actor_head.startswith("entity-trade")
-        tile_nodes = (
-            torch.from_numpy(Engine.tile_nodes())
-            if uses_trade_head or actor_head in ("entity-robber", "transformer-wired")
-            else None
-        )
-        if actor_head.startswith("transformer"):
-            return TransformerActor(
-                road_endpoints, num_layers, state_len, tile_nodes, num_actions
-            )
-        return GraphActor(
-            road_endpoints,
-            num_layers,
-            tile_nodes,
-            state_len,
-            num_actions,
-            trade_offers=(
-                torch.from_numpy(Engine.trade_offers()) if uses_trade_head else None
-            ),
-            proposal_only=actor_head == "entity-trade",
-            split_trade=actor_head == "entity-trade-split",
-        )
-    if network == "ff":
-        return FeedForwardNN(input_size=state_len, output_size=num_actions)
-    raise ValueError(
-        f"unknown network: {network!r} (expected {NETWORKS})"
-    )
-
-
-def critic_input_size(privileged: bool, state_len: int = ACTOR_INPUT_SIZE) -> int:
-    return state_len + (PRIVILEGED_LEN if privileged else 0)
-
-
-def build_critic(
-    network: str,
-    privileged: bool = False,
-    state_len: int = ACTOR_INPUT_SIZE,
-    hidden_size: int | None = None,
-) -> nn.Module:
-    """A critic over the state, plus the privileged features if
-    `privileged` (see CRITIC_PRIVILEGED)."""
-    input_size = critic_input_size(privileged, state_len)
-    if network == "multi_graph":
-        if state_len != ACTOR_INPUT_SIZE:
-            raise ValueError(
-                f"multi_graph requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
-            )
-        return MultiGraphCritic(
-            torch.from_numpy(Engine.road_endpoints()),
-            hidden_size=MULTI_GRAPH_HIDDEN_SIZE if hidden_size is None else hidden_size,
-            privileged=privileged,
-        )
-    if network == "player_hl":
-        if state_len != ACTOR_INPUT_SIZE:
-            raise ValueError(
-                f"player_hl requires full state_len={ACTOR_INPUT_SIZE}, got {state_len}"
-            )
-        return PlayerHLGaussCritic(
-            torch.from_numpy(Engine.road_endpoints()),
-            hidden_size=(
-                PLAYER_CRITIC_HIDDEN_SIZE if hidden_size is None else hidden_size
-            ),
-            privileged=privileged,
-        )
-    if network == "graph":
-        return GraphCritic(
-            torch.from_numpy(Engine.road_endpoints()),
-            state_len=input_size,
-            hidden_size=HIDDEN_SIZE if hidden_size is None else hidden_size,
-        )
-    if network == "ff":
-        if hidden_size is not None:
-            raise ValueError(
-                "critic_hidden_size only applies to graph, multi_graph, or player_hl critics"
-            )
-        return FeedForwardNN(input_size=input_size, output_size=1)
-    raise ValueError(
-        f"unknown critic_network: {network!r} (expected {CRITIC_NETWORKS})"
-    )
 
 
 class RollFirstActor(nn.Module):

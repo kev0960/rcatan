@@ -3,7 +3,12 @@ import random
 import numpy as np
 from catan_engine import Engine
 
-from train.network_graph import END_TURN, INITIATE_TRADE, REJECT_TRADE, TRADE_OFFERS
+from train.shared.state_action_layout import (
+    END_TURN,
+    INITIATE_TRADE,
+    REJECT_TRADE,
+    TRADE_OFFERS,
+)
 
 
 def test_offer_allowance_and_failed_terms_in_observations():

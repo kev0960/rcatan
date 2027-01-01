@@ -6,7 +6,16 @@ import torch
 from catan_engine import Engine
 from torch.distributions import Categorical
 
-from train.network_graph import (
+from train.actor.build import build_actor
+from train.ppo import (
+    ENTROPY_COEF,
+    PPO,
+    DirectOfferActor,
+    entropy_bonus,
+    fold_offers,
+    offer_entropy,
+)
+from train.shared.state_action_layout import (
     ACCEPT_TRADE,
     END_TURN,
     INITIATE_TRADE,
@@ -16,15 +25,6 @@ from train.network_graph import (
     SELECT_NO_TRADE_PARTNER,
     STATE_LEN,
     TRADE_OFFERS,
-)
-from train.ppo import (
-    ENTROPY_COEF,
-    PPO,
-    DirectOfferActor,
-    build_actor,
-    entropy_bonus,
-    fold_offers,
-    offer_entropy,
 )
 from train.trade_metrics import rollout_metrics
 

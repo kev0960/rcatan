@@ -53,6 +53,29 @@ A resume can use the saved settings without the original experiment file.
 - An explicit `seed` seeds PyTorch, the training engine and the opponent
   schedules. Validation keeps its own fixed boards.
 
+## Network code
+
+Actors and critics live in separate packages. Neither imports the other.
+Code both sides build on is in `shared`, and each network still has its own
+weights.
+
+| File in `train/` | Selected by | Architecture |
+| --- | --- | --- |
+| `actor/road_graph_actor.py` | `network: graph` | Graph attention along roads, one head per kind of action |
+| `actor/action_token_transformer_actor.py` | `network: graph` with a `transformer` head | Learned action tokens attend over the board |
+| `actor/entity_graph_actor.py` | `network: multi_graph` | Nodes, roads, tiles, players and resources exchange messages (`actor/entity_graph_encoder.py`), then one head per kind of action |
+| `critic/road_graph_critic.py` | `critic_network: graph` | Road graph encoder, pooled to one value |
+| `critic/road_graph_player_critic.py` | `critic_network: multi_graph` | Road graph encoder plus attention across the four seats |
+| `critic/player_hl_gauss_critic.py` | `critic_network: player_hl` | Per-seat features, a board summary for each seat and table-wide features, with no graph encoder. Value as a distribution (`critic/hl_gauss.py`) |
+| `shared/flat_mlp.py` | `network` or `critic_network: ff` | Feed-forward over the flat state |
+
+The rest of `shared/` holds the state and action indices
+(`state_action_layout.py`), the per-seat features (`player_features.py`), the
+road graph encoder and its convolution (`road_graph_encoder.py`,
+`road_graph_conv.py`) and `rms_norm.py`. `build_actor` in `actor/build.py` and
+`build_critic` in `critic/build.py` pick the network, and each file lists the
+options a run can choose.
+
 ## Command-line options
 
 You can still run with the defaults using
@@ -66,8 +89,8 @@ To prevent building the rust library every time, use the `--no-sync` flag.
 Pick the actor and critic network with `--network` (default `graph`):
 
 - `graph`: graph attention over the board's 54 intersections and 72 roads
-  (`train/network_graph.py`)
-- `ff`: feed-forward over the flat state vector (`train/network_ff.py`)
+  (`train/actor/road_graph_actor.py`, `train/critic/road_graph_critic.py`)
+- `ff`: feed-forward over the flat state vector (`train/shared/flat_mlp.py`)
 
 ```sh
 uv run python -m train --network ff
@@ -171,7 +194,7 @@ uv run python -m train --actor-head entity-trade-shared --critic-hidden-size 192
   global token attend to each other. Then 628 learned action tokens go
   through 2 cross-attention layers: they read the board tokens but not each
   other. Each logit is read from its action token, so each action learns
-  where on the board to look (`train/network_transformer.py`). On the GPU
+  where on the board to look (`train/actor/action_token_transformer_actor.py`). On the GPU
   the transformers run in bfloat16. It's several times slower to train than
   `entity`. Checkpoints from before 2026-11-05 (with action self-attention)
   no longer load.

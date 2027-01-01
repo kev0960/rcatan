@@ -23,9 +23,12 @@ from bench.critic import (
     hl_gauss_targets,
     select_midgame_states,
 )
-from train.network_graph import END_TURN
-from train.network_multi_graph import MY_GENERIC_PORT, MY_RESOURCE_PORTS
 from train.ppo import IGNORE_WINNER, PPO
+from train.shared.state_action_layout import (
+    END_TURN,
+    MY_GENERIC_PORT,
+    MY_RESOURCE_PORTS,
+)
 
 
 def test_compute_game_targets_matches_ppo_returns_and_winners():

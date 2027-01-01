@@ -1,6 +1,6 @@
-"""Graph policy and value networks for PPO.
+"""Graph policy network for PPO (`network = "graph"`).
 
-Default actor (`entity-trade-shared` in train/ppo.py). Shapes below are
+Default actor (`entity-trade-shared` in train/actor/build.py). Shapes below are
 per game. The engine rotates players so seat 0 is the player acting now.
 
     Observation (2107)
@@ -30,11 +30,6 @@ the legal action mask before sampling. Of the 320 proposal slots, 120
 encode enabled ratios (1:1, 1:2, 2:1). The mask also excludes unaffordable
 terms and failed offers until a trade succeeds or a non-trade action occurs.
 
-GraphCritic has its own GraphEncoder and weights. By default PPO appends
-33 private opponent features to the critic's observation during training.
-The critic pools its node embeddings and globals, then predicts one value
-for the acting player. The actor never sees those private features.
-
 See `state_to_vec` and `action_to_index` in crates/engine/src/encoding.rs
 for the input and output layouts.
 """
@@ -42,187 +37,28 @@ for the input and output layouts.
 import torch
 from torch import nn
 
-from train.dense_conv import DenseTransformerConv
-
-NUM_NODES = 54
-NUM_ROADS = 72
-STATE_LEN = 2107
-# The last public float is the turn owner's remaining offer allowance.
-PRE_TRADE_ALLOWANCE_STATE_LEN = 2106
-# The state before trades between players were appended (2026-12-15): the
-# trade phase, the offer, the offerer and who accepted. Checkpoints trained on
-# it still load and read only the first 2085 floats; they never trade (see
-# `train.ppo.NoTradeActor`).
-PRE_TRADE_STATE_LEN = 2085
-# The state before the opponents' income, bank, dev deck, pieces left and
-# robber tile were appended. Checkpoints trained on it (215919,
-# 222940, ...) still load: their networks read only the first 2033 floats.
-BEFORE_ROLL_STATE_LEN = 2033
-# The state before the before-roll phase and flag were appended (2026-12-04).
-# Checkpoints trained on it (155220, 091805, ...) still load: their networks
-# read only the first 2031 floats.
-CARD_ESTIMATE_STATE_LEN = 2031
-# The state before the card estimates were appended (2026-11-07). Checkpoints
-# trained on it (230211, 115058, 221927, ...) still load: their networks read
-# only the first 2016 floats.
-LEGACY_STATE_LEN = 2016
-
-ROADS = slice(0, 288)  # 72 * owner one-hot[4]
-SETTLEMENTS = slice(288, 504)  # 54 * owner one-hot[4]
-CITIES = slice(504, 720)  # 54 * owner one-hot[4]
-HAND = slice(720, 725)  # current player's resources / 10, clipped at 1
-OFFER_GIVES = slice(2088, 2093)  # proposer gives / 3
-OFFER_WANTS = slice(2093, 2098)  # proposer wants / 3
-NODE_FEATURES = slice(732, 1920)  # 54 * [22]: production, robber, port
-# Per-game values: 12, then everything from 1920 to the end of the state
-# (96, plus 15 card estimates, 2 before-roll features, 15 expected production
-# values for opponents, 37 for the bank, dev deck, pieces and robber, and 21
-# for the trade in progress, plus the remaining offer allowance).
-GLOBALS_HEAD = slice(720, 732)
-GLOBALS_TAIL_START = 1920
-
-# What tells a ProposeTrade state from the main-phase state before it (see
-# `state_to_vec` and `train.ppo.DirectOfferActor`): the phase flags and the
-# offer InitiateTrade already used up.
-NORMAL_TURN_PHASE = 1981  # phase one-hot [1976, 1982), slot 5
-PROPOSE_TRADE_PHASE = 2085  # trade phase one-hot [2085, 2088), slot 0
-OFFERS_LEFT = 2106  # remaining offers this turn / MAX_TRADE_OFFERS_PER_TURN
-MAX_TRADE_OFFERS_PER_TURN = 3
-
-ROAD_DIM = 4
-NODE_DIM = 4 + 4 + 22
-
-
-def global_dim(state_len: int = STATE_LEN) -> int:
-    """199 global features per game, including the remaining trade allowance."""
-    return GLOBALS_HEAD.stop - GLOBALS_HEAD.start + state_len - GLOBALS_TAIL_START
-
-
-GLOBAL_DIM = global_dim()
-# Train on the full state, including the remaining trade allowance.
-TRAINING_STATE_LENS = {global_dim(STATE_LEN): STATE_LEN}
-
-# Action space layout (see `action_to_index` in crates/engine/src/encoding.rs).
-NUM_ACTIONS = 628
-END_TURN = 283
-# The action space before trades between players (2026-12-15): [301, 628)
-# are InitiateTrade, the 320 offers, AcceptTrade, RejectTrade and the 4
-# SelectTradePartner choices. Actors trained on it still load; see
-# `train.ppo.NoTradeActor`.
-PRE_TRADE_NUM_ACTIONS = 301
-INITIATE_TRADE = 301
-TRADE_OFFERS = slice(302, 622)  # BroadcastTradeOffer, in Engine.trade_offers() order
-NUM_TRADE_OFFERS = TRADE_OFFERS.stop - TRADE_OFFERS.start
-ACCEPT_TRADE = 622
-REJECT_TRADE = 623
-SELECT_NO_TRADE_PARTNER = 624
-# The action space before RollDice (300) was added on 2026-12-04. Actors
-# trained on it still load; see `train.ppo.RollFirstActor`.
-LEGACY_NUM_ACTIONS = 300
-# Roads, then settlements and cities: everything else starts here.
-OTHER_ACTIONS_START = 180
-NUM_OTHER_ACTIONS = NUM_ACTIONS - OTHER_ACTIONS_START  # [180, 628)
-# Inside those: [180, 185) discard, then [185, 204) move the robber to tile
-# 0-18, then [204, 628) the rest (steal, maritime trades, end turn, dev
-# cards, roll, trades between players).
-ROLL_DICE = 300
-NUM_TILES = 19
-NUM_DISCARD_ACTIONS = 5
-
-HIDDEN_SIZE = 128
-NUM_LAYERS = 3
-NUM_HEADS = 4
-
-
-def split_state(state: torch.Tensor):
-    """Split a (B, STATE_LEN) state into node (B, 54, 30), road (B, 72, 4) and
-    global (B, GLOBAL_DIM) features. A legacy (B, 2016) state gives 108
-    globals."""
-    b = state.shape[0]
-    roads = state[:, ROADS].view(b, NUM_ROADS, ROAD_DIM)
-    nodes = torch.cat(
-        [
-            state[:, SETTLEMENTS].view(b, NUM_NODES, 4),
-            state[:, CITIES].view(b, NUM_NODES, 4),
-            state[:, NODE_FEATURES].view(b, NUM_NODES, 22),
-        ],
-        dim=-1,
-    )
-    globals_ = torch.cat(
-        [state[:, GLOBALS_HEAD], state[:, GLOBALS_TAIL_START:]], dim=-1
-    )
-    return nodes, roads, globals_
-
-
-class GraphEncoder(nn.Module):
-    """Embeds every node of every board in the batch.
-
-    Every board has the same graph, so each layer looks up neighbors in a
-    fixed (54, 3) table and the batch stays a plain (B, 54, H) tensor.
-    """
-
-    def __init__(
-        self,
-        road_endpoints: torch.Tensor,
-        num_layers: int = NUM_LAYERS,
-        state_len: int = STATE_LEN,
-        hidden_size: int = HIDDEN_SIZE,
-    ):
-        super().__init__()
-        if hidden_size <= 0 or hidden_size % NUM_HEADS:
-            raise ValueError(f"hidden_size must be a positive multiple of {NUM_HEADS}")
-        # The encoder reads only the first `state_len` floats, so a network
-        # built for the legacy state still runs on the current one.
-        self.state_len = state_len
-        self.global_dim = global_dim(state_len)
-
-        endpoints = torch.as_tensor(road_endpoints, dtype=torch.long)
-        assert endpoints.shape == (NUM_ROADS, 2)
-        # Not persistent: it is board data, not a learned weight.
-        self.register_buffer("road_endpoints", endpoints, persistent=False)
-
-        # Each node also sees the global features, so the player's hand,
-        # score and phase shape the attention at every layer.
-        self.input = nn.Linear(NODE_DIM + self.global_dim, hidden_size)
-        self.convs = nn.ModuleList(
-            DenseTransformerConv(
-                hidden_size,
-                hidden_size // NUM_HEADS,
-                heads=NUM_HEADS,
-                edge_dim=ROAD_DIM,
-                road_endpoints=endpoints,
-            )
-            for _ in range(num_layers)
-        )
-        self.norms = nn.ModuleList(nn.LayerNorm(hidden_size) for _ in range(num_layers))
-        self.out_norm = nn.LayerNorm(hidden_size)
-
-    def forward(self, state: torch.Tensor):
-        """Returns node embeddings (B, 54, H), road features (B, 72, 4) and
-        global features (B, global_dim)."""
-        nodes, roads, globals_ = split_state(state[:, : self.state_len])
-        b = state.shape[0]
-
-        x = torch.cat(
-            [nodes, globals_[:, None, :].expand(b, NUM_NODES, self.global_dim)],
-            dim=-1,
-        )
-        h = self.input(x)
-
-        # Pre-norm residual blocks: each layer passes messages one road further.
-        for conv, norm in zip(self.convs, self.norms):
-            h = h + torch.relu(conv(norm(h), roads))
-
-        return self.out_norm(h), roads, globals_
-
-
-def _pool(h: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
-    """Summarize the board as mean + max over nodes, plus the globals."""
-    return torch.cat([h.mean(dim=1), h.amax(dim=1), globals_], dim=-1)
-
-
-def pooled_dim(state_len: int = STATE_LEN, hidden_size: int = HIDDEN_SIZE) -> int:
-    return 2 * hidden_size + global_dim(state_len)
+from train.shared.road_graph_encoder import (
+    HIDDEN_SIZE,
+    NUM_LAYERS,
+    GraphEncoder,
+    _pool,
+    pooled_dim,
+)
+from train.shared.state_action_layout import (
+    HAND,
+    NUM_ACTIONS,
+    NUM_DISCARD_ACTIONS,
+    NUM_TILES,
+    NUM_TRADE_OFFERS,
+    OFFER_GIVES,
+    OFFER_WANTS,
+    OTHER_ACTIONS_START,
+    PRE_TRADE_NUM_ACTIONS,
+    ROAD_DIM,
+    SELECT_NO_TRADE_PARTNER,
+    STATE_LEN,
+    TRADE_OFFERS,
+)
 
 
 class TradeHead(nn.Module):
@@ -450,30 +286,3 @@ class GraphActor(nn.Module):
             [road_logits, node_logits[..., 0], node_logits[..., 1], other_logits],
             dim=-1,
         )
-
-
-class GraphCritic(nn.Module):
-    """State value from the current player's perspective. Has its own encoder,
-    separate from the actor's."""
-
-    def __init__(
-        self,
-        road_endpoints: torch.Tensor,
-        state_len: int = STATE_LEN,
-        hidden_size: int = HIDDEN_SIZE,
-    ):
-        super().__init__()
-        self.encoder = GraphEncoder(
-            road_endpoints,
-            state_len=state_len,
-            hidden_size=hidden_size,
-        )
-        self.value_head = nn.Sequential(
-            nn.Linear(pooled_dim(state_len, hidden_size), hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, 1),
-        )
-
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
-        h, _, globals_ = self.encoder(state)
-        return self.value_head(_pool(h, globals_))

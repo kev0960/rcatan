@@ -20,8 +20,8 @@ from time import perf_counter_ns
 import numpy as np
 import torch
 
-from train.network_graph import NUM_ACTIONS
 from train.ppo import DEVICE, PPO, SEED
+from train.shared.state_action_layout import NUM_ACTIONS
 
 # In the order `PPO._step` goes through them.
 STATE = "engine.state"

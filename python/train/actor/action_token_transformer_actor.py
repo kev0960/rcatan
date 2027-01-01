@@ -57,18 +57,20 @@ Train with `python -m train --actor-head transformer` (or
 import torch
 from torch import nn
 
-from train.network_graph import (
+from train.shared.road_graph_encoder import (
     HIDDEN_SIZE,
     NUM_HEADS,
     NUM_LAYERS,
-    NUM_NODES,
+    GraphEncoder,
+)
+from train.shared.state_action_layout import (
     NUM_ACTIONS,
-    OTHER_ACTIONS_START,
+    NUM_NODES,
     NUM_ROADS,
     NUM_TILES,
+    OTHER_ACTIONS_START,
     ROAD_DIM,
     STATE_LEN,
-    GraphEncoder,
 )
 
 # 127: one token per node, one per road, and one for the globals.

@@ -12,18 +12,13 @@ from train.__main__ import (
     resolve_network_settings,
     resolve_training_settings,
 )
-from train.network_graph import STATE_LEN
-from train.network_multi_graph import (
+from train.critic.hl_gauss import (
     HL_GAUSS_NUM_BINS,
-    HL_GAUSS_SIGMA_RATIO,
     HL_GAUSS_V_MAX,
     HL_GAUSS_V_MIN,
-    MY_GENERIC_PORT,
-    MY_RESOURCE_PORTS,
     hl_gauss_loss,
-    hl_gauss_targets,
 )
-from train.network_player_critic import (
+from train.critic.player_hl_gauss_critic import (
     CRITIC_GLOBAL_DIM,
     PLAYER_BOARD_SUMMARY_DIM,
     PLAYER_CRITIC_HIDDEN_SIZE,
@@ -33,6 +28,12 @@ from train.network_player_critic import (
     extract_player_board_summary,
 )
 from train.ppo import DEVICE, PPO, read_resume_checkpoint
+from train.shared.testing import assert_resume_restores_only_the_actor
+from train.shared.state_action_layout import (
+    MY_GENERIC_PORT,
+    MY_RESOURCE_PORTS,
+    STATE_LEN,
+)
 
 
 def _sample_engine_states(batch_size: int = 8, steps: int = 40, seed: int = 31) -> torch.Tensor:
@@ -46,28 +47,6 @@ def _sample_engine_states(batch_size: int = 8, steps: int = 40, seed: int = 31) 
     return torch.from_numpy(
         np.concatenate([states[:, :STATE_LEN], privileged], axis=-1)
     ).float()
-
-
-def test_hl_gauss_targets_and_loss_properties():
-    edges = torch.linspace(HL_GAUSS_V_MIN, HL_GAUSS_V_MAX, HL_GAUSS_NUM_BINS + 1)
-    centers = 0.5 * (edges[:-1] + edges[1:])
-    sigma = HL_GAUSS_SIGMA_RATIO * float((HL_GAUSS_V_MAX - HL_GAUSS_V_MIN) / HL_GAUSS_NUM_BINS)
-
-    # Interior values recover expected value closely; extreme values clamp cleanly.
-    y = torch.tensor([-1.0, -0.35, 0.0, 0.65, 1.5, -10.0, 10.0])
-    probs = hl_gauss_targets(y, edges, sigma)
-    assert probs.shape == (7, HL_GAUSS_NUM_BINS)
-    assert torch.isfinite(probs).all()
-    torch.testing.assert_close(probs.sum(dim=-1), torch.ones(7), atol=1e-5, rtol=0)
-    expected = (probs[:5] * centers).sum(dim=-1)
-    torch.testing.assert_close(expected, y[:5], atol=0.02, rtol=0)
-
-    logits = torch.randn(7, HL_GAUSS_NUM_BINS, requires_grad=True)
-    loss = hl_gauss_loss(logits, y, edges, sigma)
-    assert loss.ndim == 0 and torch.isfinite(loss) and loss.item() > 0
-    loss.backward()
-    assert logits.grad is not None and torch.isfinite(logits.grad).all()
-    assert logits.grad.abs().sum().item() > 0
 
 
 def test_player_board_summary_shapes_and_exact_port_parity():
@@ -148,19 +127,24 @@ def test_compiled_player_hl_critic_trains_on_cuda():
 
 
 def test_player_hl_checkpoint_resume_and_critic_switch(tmp_path: Path):
+    def make_ppo(critic_network: str = "player_hl") -> PPO:
+        return PPO(
+            batch_size=2,
+            network="multi_graph",
+            critic_network=critic_network,
+            actor_layers=1,
+            hidden_size=64,
+            critic_hidden_size=64,
+            actor_passes=1,
+            critic_passes=1,
+            critic_privileged=True,
+            compile=False,
+        )
+
     ckpt = tmp_path / "train_state.pt"
-    ppo = PPO(
-        batch_size=2,
-        network="multi_graph",
-        critic_network="player_hl",
-        actor_layers=1,
-        hidden_size=64,
-        critic_hidden_size=64,
-        actor_passes=1,
-        critic_passes=1,
-        critic_privileged=True,
-        compile=False,
-    )
+    ppo = make_ppo()
+    ppo.observe(steps=4)
+    ppo.train(mini_batch_size=8)
     ppo.save_training_state(ckpt, iteration=5)
 
     res, saved = read_resume_checkpoint(ckpt)
@@ -170,45 +154,24 @@ def test_player_hl_checkpoint_resume_and_critic_switch(tmp_path: Path):
     assert saved["critic_hl_bounds"] == [HL_GAUSS_V_MIN, HL_GAUSS_V_MAX]
 
     # Same architecture restores both actor and critic.
-    ppo2 = PPO(
-        batch_size=2,
-        network="multi_graph",
-        critic_network="player_hl",
-        actor_layers=1,
-        hidden_size=64,
-        critic_hidden_size=64,
-        actor_passes=1,
-        critic_passes=1,
-        critic_privileged=True,
-        compile=False,
-    )
-    it, critic_restored = ppo2.load_checkpoint(ckpt)
-    assert (it, critic_restored) == (5, True)
+    resumed = make_ppo()
+    assert resumed.load_checkpoint(ckpt) == (5, True)
+    torch.testing.assert_close(resumed.actor.state_dict(), ppo.actor.state_dict())
+    torch.testing.assert_close(resumed.critic.state_dict(), ppo.critic.state_dict())
 
     # Incompatible bin count restores actor and starts critic fresh.
     bad_bins = tmp_path / "bad_bins.pt"
     saved_bad = dict(saved, critic_hl_bins=21)
     torch.save(saved_bad, bad_bins)
-    it2, critic_restored2 = ppo2.load_checkpoint(bad_bins)
-    assert (it2, critic_restored2) == (5, False)
+    assert_resume_restores_only_the_actor(ppo, make_ppo(), bad_bins, iteration=5)
 
     # Resuming a multi_graph critic checkpoint into player_hl keeps actor and resets critic.
     mg_ckpt = tmp_path / "mg_state.pt"
-    ppo_mg = PPO(
-        batch_size=2,
-        network="multi_graph",
-        critic_network="multi_graph",
-        actor_layers=1,
-        hidden_size=64,
-        critic_hidden_size=64,
-        actor_passes=1,
-        critic_passes=1,
-        critic_privileged=True,
-        compile=False,
-    )
+    ppo_mg = make_ppo("multi_graph")
+    ppo_mg.observe(steps=4)
+    ppo_mg.train(mini_batch_size=8)
     ppo_mg.save_training_state(mg_ckpt, iteration=10)
-    it3, critic_restored3 = ppo2.load_checkpoint(mg_ckpt)
-    assert (it3, critic_restored3) == (10, False)
+    assert_resume_restores_only_the_actor(ppo_mg, make_ppo(), mg_ckpt, iteration=10)
 
 
 def test_player_hl_grad_accumulation_matches_single_batch():
@@ -239,7 +202,7 @@ def test_player_hl_grad_accumulation_matches_single_batch():
 
 
 def test_multi_graph_config_resolves_player_hl(monkeypatch):
-    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "multi_graph.json"
+    cfg_path = Path(__file__).resolve().parents[2] / "configs" / "multi_graph.json"
     monkeypatch.setattr("sys.argv", ["train", "--config", str(cfg_path)])
     args = parse_args()
     resolve_network_settings(args, None)

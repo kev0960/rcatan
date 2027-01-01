@@ -1,3 +1,5 @@
+"""Feed-forward network over the flat state vector (`ff`), as actor or critic."""
+
 import torch
 from torch import nn
 

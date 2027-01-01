@@ -2,7 +2,7 @@
 
 import torch
 
-from train.network_graph import (
+from train.shared.state_action_layout import (
     ACCEPT_TRADE,
     END_TURN,
     INITIATE_TRADE,

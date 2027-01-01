@@ -1,18 +1,18 @@
-"""Multi-graph actor and graph critic with board-grounded player embeddings for PPO.
+"""Entity graph encoder: nodes, roads, tiles, players and resources exchange messages.
 
-The actor and critic share the player feature layout and learn separate weights.
-The actor runs a heterogeneous graph. The critic uses the board encoder from
-`network_graph.py` and a small network shared across the four seats.
+The encoder half of the `multi_graph` actor. `MultiGraphBackbone` turns the
+flat state into one embedding per entity, and the action heads in
+`entity_graph_actor.py` read them.
 
 Why "multi-graph"?
 ------------------
-In `network_graph.py`, Catan is modeled as a SINGLE homogeneous graph:
+In `road_graph_encoder.py`, Catan is modeled as a SINGLE homogeneous graph:
   - 54 intersection nodes connected by 72 static 4-dim road edges.
   - Everything else (tiles, players, resources, bank, dev cards, phase,
     trade state) is flattened into a 199-float global vector and stamped
     identically onto all 54 nodes at layer 0 (`Linear(30 + 199, 128)`).
 
-The multi-graph actor uses the following entity types:
+This encoder uses the following entity types:
   - Nodes (54):     intersections (local buildings, pips, dice, ports)
   - Roads (72):     evolving edge embeddings on an opponent-blocked
                     LINE GRAPH (road <-> adjacent road, for Longest Road)
@@ -22,10 +22,10 @@ The multi-graph actor uses the following entity types:
                     production, opponent holdings, trade valuation)
   - Global (1):     truly game-global state (phase, dev deck, offers left)
 
-Architecture at a glance (per game; seat 0 is always the acting player):
-------------------------------------------------------------------------
+Architecture (per game; seat 0 is always the acting player):
+------------------------------------------------------------
 
-    MultiGraphActor (2107 public inputs)
+    2107 public inputs
       -> split_multi_graph_state (Part 2):
            N (54, 30), E (72, 4), T (19, 27), P (4, 22), R (5, 23), G (29)
       -> Separate input projections (PPO default D=128, road width De=64)
@@ -42,92 +42,67 @@ Architecture at a glance (per game; seat 0 is always the acting player):
            4.  Top-down broadcast:
                  Updated Tiles + Owning Player -> Nodes (54)
                  + AdaLN-Zero SwiGLU FFN on Nodes
-      -> Typed Entity Action Heads (Parts 7-8, orthogonal init gain=0.01):
-           |-- road_head:      [E_r, N_u + N_v, |N_u - N_v|, G] -> 72
-           |-- node_head:      [N_n, G, P_0]                    -> 54 settle + 54 city
-           |-- robber_head:    [T_k, G]                         -> 19
-           |-- steal_head:     shared over P[0..3]              -> 4 (seat 0 masked)
-           |-- resource_head:  shared over R[0..4]              -> 5 discard + 5 YoP + 5 mono
-           |-- exchange_head:  contextual (give @ R, recv @ R) + build unlocks
-           |                     |-- maritime trades            -> 75
-           |                     |-- domestic proposals (120/320) -> 320
-           |                     +-- bilateral Accept/Reject    -> 2 (sees P_offerer!)
-           |-- partner_head:   shared over P[1..3] + None       -> 4
-           +-- scalar_head:    [G, P_0, mean/max P_1..3, N]     -> 9 remaining actions
-      -> Training-only Actor Aux Head:
-           +-- belief_head:    P[1..3] -> (3, 11) true opponent hands/devs/VP
+      -> RMSNorm per entity: N (54, D), E (72, De), T (19, D), P (4, D),
+         R (5, D), G (D)
 
-    MultiGraphCritic (Part 9, shown at graph width 128)
-      State (2107 public inputs + optional 33 hidden opponent features)
-        |-- GraphEncoder (3 layers, 4 heads) -> 54 intersection embeddings h
-        |     -> node mean + node max + globals (199 public or 232 privileged)
-        |     -> board vector (455 or 488)
-        +-- per-seat [p_settle (128), p_city (128), player_features (22 or 33), seat_onehot (4)]
-              -> shared 2-layer SiLU MLP (282|293 -> 32 -> 32)
-              -> residual 4-seat self-attention (QK-Norm, 2 heads) + SiLU FFN + LayerNorm -> P (4, 32)
-              |-- training-only winner_head: shared Linear(32, 1) -> (4,) win logits (4-way CE)
-              +-- pool [P0, mean(P1..3), max(P1..3)] (96)
-      Concatenate board and pooled players (551 or 584)
-        -> Linear(551 or 584, 128) -> SiLU -> Linear(128, 1)
-        -> acting player's scalar value, trained with PPO's mean squared error
-
-See `state_to_vec` and `action_to_index` in `crates/engine/src/encoding.rs`
-and `privileged_to_vec` in `crates/engine_py/src/lib.rs` for exact layouts.
+See `state_to_vec` in `crates/engine/src/encoding.rs` and `privileged_to_vec`
+in `crates/engine_py/src/lib.rs` for exact layouts.
 """
 
 from __future__ import annotations
 
-import math
 from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from train.dense_conv import build_neighbor_table
-from train.network_graph import HIDDEN_SIZE as GRAPH_HIDDEN_SIZE
-from train.network_graph import (
-    ACCEPT_TRADE,
+from train.shared.player_features import (
+    PLAYER_PRIV_RAW_DIM,
+    PLAYER_RAW_DIM,
+    extract_player_features,
+)
+from train.shared.rms_norm import make_rms_norm
+from train.shared.road_graph_conv import build_neighbor_table
+from train.shared.state_action_layout import (
+    AWAITING_ROLL,
+    BANK,
+    BEFORE_ROLL_PHASE,
     CITIES,
-    END_TURN,
-    HAND,
-    INITIATE_TRADE,
-    NORMAL_TURN_PHASE,
+    DEV_DECK_LEFT,
+    MY_BOUGHT_DEVS,
+    MY_GENERIC_PORT,
+    MY_PLAYABLE_DEVS,
+    MY_RESOURCE_PORTS,
+    MY_ROLL_PRODUCTION,
     NODE_DIM,
     NODE_FEATURES,
-    NUM_ACTIONS,
-    NUM_DISCARD_ACTIONS,
     NUM_NODES,
+    NUM_PLAYERS,
+    NUM_RESOURCES,
     NUM_ROADS,
     NUM_TILES,
-    NUM_TRADE_OFFERS,
-    OFFERS_LEFT,
     OFFER_GIVES,
     OFFER_WANTS,
-    PROPOSE_TRADE_PHASE,
-    REJECT_TRADE,
+    OFFERS_LEFT_SLICE,
+    PENDING_DEV,
+    PHASE,
     ROAD_DIM,
     ROADS,
-    ROLL_DICE,
-    SELECT_NO_TRADE_PARTNER,
+    ROBBER_TILE,
     SETTLEMENTS,
-    STATE_LEN,
-    TRADE_OFFERS,
-    GraphEncoder,
-    _pool,
-    pooled_dim,
+    TO_DISCARD,
+    TRADE_PHASE,
+    USED_DEV_THIS_TURN,
 )
 
 # ---------------------------------------------------------------------------
 # Model Hyperparameters (defaults tuned for RTX 4090 + bf16 autocast)
 # ---------------------------------------------------------------------------
 # MultiGraphActor constructor defaults. PPO supplies its configured width
-# and uses 32 features per attention head. The critic uses GraphEncoder.
+# and uses 32 features per attention head.
 HIDDEN_SIZE = 192
 ROAD_HIDDEN_SIZE = 64
-PLAYER_HIDDEN_SIZE = 32
-PLAYER_ATTN_HEADS = 2
-MULTI_GRAPH_CRITIC_VERSION = 2
 NUM_HEADS = 6
 NUM_LAYERS = 4
 FFN_MULT = 2  # SwiGLU hidden width = FFN_MULT * HIDDEN_SIZE
@@ -136,93 +111,26 @@ AUTOCAST_DTYPE = torch.bfloat16
 # ---------------------------------------------------------------------------
 # Entity Counts & Board Constants
 # ---------------------------------------------------------------------------
-NUM_PLAYERS = 4
-NUM_RESOURCES = 5
 MAX_TILES_PER_NODE = 3
 MAX_ADJ_ROADS = 4
 NUM_GLOBAL_TOKENS = 1
 NUM_ENTITY_TOKENS = NUM_TILES + NUM_PLAYERS + NUM_RESOURCES + NUM_GLOBAL_TOKENS  # 29
 MAX_TILE_HEX_DIST = 4  # Longest shortest-path between any two hexes on a 19-tile board
 
-# Maritime trades: [208, 283) -> 5 give_r * 3 ratios (2,3,4) * 5 want_r = 75.
-MARITIME_START = 208
-NUM_MARITIME_ACTIONS = 75
-NUM_ACTIVE_TRADE_OFFERS = 120  # Enabled 1:1 (20), 1:2 (50), 2:1 (50) out of 320
-NUM_DEV_TYPES = 5
-PRIVILEGED_PER_OPP = 11  # true hand (5) + true dev breakdown (5) + true VP (1)
-PRIVILEGED_LEN = 3 * PRIVILEGED_PER_OPP  # 33
-
-# Exact state slices from `crates/engine/src/encoding.rs` (2,107 public floats).
-# Keeping all offsets here lets you focus on architecture rather than indexing.
-OPP_TOTAL_CARDS = slice(725, 728)  # 3: seats 1..3 total cards / 20, clipped
-LONGEST_ROAD_HOLDER = slice(728, 732)  # 4: rotated one-hot
-MY_ROLL_PRODUCTION = slice(
-    1920, 1970
-)  # 5 * 10: (resource, dice_slot) cards / 4, clipped
-MY_RESOURCE_PORTS = slice(1970, 1975)  # 5: 2:1 ports owned by seat 0
-MY_GENERIC_PORT = slice(1975, 1976)  # 1: 3:1 port owned by seat 0
-PHASE = slice(1976, 1982)  # 6: initial settle/road, discard, robber, steal, main
-PENDING_DEV = slice(1982, 1985)  # 3: road building, year of plenty, monopoly
-TO_DISCARD = slice(1985, 1986)  # 1: cards seat 0 still must discard / 10
-MY_PLAYABLE_DEVS = slice(1986, 1991)  # 5: playable dev cards / 5, clipped
-MY_BOUGHT_DEVS = slice(1991, 1996)  # 5: bought this turn / 2, clipped
-USED_DEV_THIS_TURN = slice(1996, 1997)  # 1: binary flag
-VPS = slice(1997, 2001)  # 4: VP / 10 (seat 0 full, seats 1..3 public)
-KNIGHTS_PLAYED = slice(2001, 2005)  # 4: knights / 7, clipped
-LARGEST_ARMY_HOLDER = slice(2005, 2009)  # 4: rotated one-hot
-ROAD_LENGTHS = slice(2009, 2013)  # 4: longest road length / 15
-OPP_DEV_COUNTS = slice(2013, 2016)  # 3: seats 1..3 (held + bought) / 5, clipped
-OPP_CARD_ESTIMATES = slice(2016, 2031)  # 3 * 5: Bayesian estimates / 10, clipped
-BEFORE_ROLL_PHASE = slice(2031, 2032)  # 1: BeforeRoll phase flag
-AWAITING_ROLL = slice(2032, 2033)  # 1: dice not yet rolled this turn
-OPP_EXPECTED_PROD = slice(2033, 2048)  # 3 * 5: sum(cards * pips) / 36
-BANK = slice(2048, 2053)  # 5: bank cards / 19
-DEV_DECK_LEFT = slice(2053, 2054)  # 1: dev cards left / 25
-PIECES_LEFT = slice(2054, 2066)  # 4 * 3: [roads/15, settlements/5, cities/4]
-ROBBER_TILE = slice(2066, 2085)  # 19: one-hot tile id
-TRADE_PHASE = slice(2085, 2088)  # 3: propose, respond, select_partner
-OFFERER = slice(2098, 2102)  # 4: rotated one-hot
-ACCEPTED = slice(2102, 2106)  # 4: rotated multi-hot
-OFFERS_LEFT_SLICE = slice(2106, 2107)  # 1: remaining offers / 3
-PRIVILEGED_SLICE = slice(STATE_LEN, STATE_LEN + PRIVILEGED_LEN)
-
 # Raw feature widths produced by `split_multi_graph_state` (Part 2).
 # Tiles use `tile_decoder` (exact pseudoinverse of `tile_node_inc`) to recover
 # exact per-tile resource pips (5), resource one-hot (5), and dice one-hot (10)
 # with zero neighbor bleed, plus exact robber flag (1) and corner ports (6).
 TILE_RAW_DIM = 5 + 5 + 10 + 1 + 6  # 27
-PLAYER_RAW_DIM = 22  # aligned public features per seat (all 4 seats)
-PLAYER_PRIV_RAW_DIM = PLAYER_RAW_DIM + PRIVILEGED_PER_OPP  # 33 for critic
 RESOURCE_RAW_DIM = 23  # per-resource features (actor)
 RESOURCE_PRIV_RAW_DIM = RESOURCE_RAW_DIM + 3  # +3 true counts in the privileged view
 GLOBAL_RAW_DIM = 29  # truly game-global scalars
-
-# Dice pips in `encoding.rs` dice_slot order: [2, 3, 4, 5, 6, 8, 9, 10, 11, 12].
-PIPS_10 = (1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 4.0, 3.0, 2.0, 1.0)
-
-# Build recipes in `Resource::ALL` order: [Brick, Lumber, Ore, Grain, Wool].
-# Rows: [Road, Settlement, City, DevCard].
-BUILD_COSTS = (
-    (1.0, 1.0, 0.0, 0.0, 0.0),  # Road
-    (1.0, 1.0, 0.0, 1.0, 1.0),  # Settlement
-    (0.0, 0.0, 3.0, 2.0, 0.0),  # City
-    (0.0, 0.0, 1.0, 1.0, 1.0),  # Dev Card
-)
-
-# Proposed HL-Gauss experiment, unused by the scalar critic.
-# Why [-1.3, +2.1]? With VP reward shaping (+0.1/VP up to ~8 VP) plus terminal
-# win/loss (+1 / -1) and possible Longest Road loss (-0.2), discounted returns
-# span roughly [-1.2, +1.8]. Leaving margin on both ends prevents boundary bias.
-HL_GAUSS_NUM_BINS = 51
-HL_GAUSS_V_MIN = -1.3
-HL_GAUSS_V_MAX = 2.1
-HL_GAUSS_SIGMA_RATIO = 0.75  # sigma = 0.75 * bin_width (Farebrother et al., ICML 2024)
 
 
 class MultiGraphFeatures(NamedTuple):
     """Typed entity views extracted from a flat (B, 2107[+33]) state vector.
 
-    Unlike `split_state` in `network_graph.py` — which returns only
+    Unlike `split_state` in `road_graph_encoder.py` — which returns only
     `(nodes, roads, globals_)` and forces 199 heterogeneous floats into one
     flat vector — every tensor here is aligned to its natural entity axis.
     """
@@ -241,10 +149,10 @@ class MultiGraphFeatures(NamedTuple):
 
 
 # ===========================================================================
-# PART 1: Static Board & Exchange Tables
+# PART 1: Static Board Tables
 # ===========================================================================
-# Difference from `network_graph.py`:
-#   `network_graph.py` only stores `road_endpoints (72, 2)` inside the encoder
+# Difference from `road_graph_actor.py`:
+#   `road_graph_actor.py` only stores `road_endpoints (72, 2)` inside the encoder
 #   and `tile_nodes (19, 6)` inside `robber_head` (so tiles never participate
 #   in message passing, and roads never talk to adjacent roads).
 #   Here we precompute all fixed Catan incidence tables once at __init__ so
@@ -340,10 +248,10 @@ def build_line_graph_tables(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the Line Graph of the 72 roads: road -> adjacent roads & shared node.
 
-    Why this matters for Catan (and how it differs from `network_graph.py`):
+    Why this matters for Catan (and how it differs from `road_graph_encoder.py`):
         In Catan, Longest Road is an EDGE-PATH property, AND an opponent's
         settlement/city at a shared intersection BREAKS road connectivity!
-        In `network_graph.py`, roads never exchange messages directly and stay
+        In `road_graph_encoder.py`, roads never exchange messages directly and stay
         static 4-dim one-hots. With this table, `LineGraphRoadUpdate` (Part 4b)
         passes messages from road r' to road r while explicitly checking whether
         an opponent's building sits on `road_adj_shared_node[r, k]`.
@@ -392,138 +300,9 @@ def build_line_graph_tables(
     return road_adj_roads, road_adj_shared_node, road_adj_valid
 
 
-def build_maritime_offers() -> torch.Tensor:
-    """Build the fixed (75, 2, 5) exchange catalog for MaritimeTrade [208, 283).
-
-    Difference from `network_graph.py`:
-        `network_graph.py` dumps all 75 maritime trades into 75 independent,
-        unshared output rows of `pooled_head`. By representing them as explicit
-        `(give_counts, want_counts)` tensors — matching `encoding.rs` L69-L73:
-            offset = give_r * 15 + amt_idx * 5 + want_r
-            give_amt = amt_idx + 2   (2, 3, or 4)
-        — `BilateralExchangeHead` can score maritime trades with shared weights,
-        contextual resource tokens `R[0..4]`, and exact build-unlock features.
-
-    Returns:
-        terms: (75, 2, 5) float32 tensor where terms[i, 0] is the cards given to
-            the bank (e.g., [0, 3, 0, 0, 0]) and terms[i, 1] is the 1 card
-            received (e.g., [0, 0, 1, 0, 0]).
-            Note: slots where `give_r == want_r` are never legal in the engine,
-            so leaving them with both slots set (or zero) is harmless; the action
-            mask always excludes them.
-    """
-
-    terms = torch.zeros((75, 2, 5), dtype=torch.float32)
-
-    for i in range(75):
-        give_r = i // 15
-        amt_idx = (i % 15) // 5
-        want_r = (i % 15) - amt_idx * 5
-
-        terms[i, 0, give_r] = amt_idx + 2
-        terms[i, 1, want_r] = 1
-
-    return terms
-
-
-def build_active_trade_offers(
-    offers: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract the 120 enabled domestic trade offers from the 320-offer catalog.
-
-    Difference from `network_graph.py`:
-        `TradeHead` in `network_graph.py` evaluates all 320 offers on every
-        forward pass even though 200 of them (1:3 and 3:1 ratios) are permanently
-        disabled in `crates/engine/src/trade_offer.rs`. Filtering to the 120
-        active offers (`give.sum() <= 2` and `want.sum() <= 2`) cuts ExchangeHead
-        compute by 2.67x, letting us afford a deeper bilateral ResMLP.
-
-    Args:
-        offers: (320, 2, 5) int/float tensor from `Engine.trade_offers()`.
-
-    Returns:
-        active_indices: (120,) long indices into [0, 320).
-        active_offers: (120, 2, 5) float32 integer card counts (0, 1, or 2).
-
-    """
-    offers = torch.as_tensor(offers, dtype=torch.float32)
-
-    active_indices = torch.where((offers.sum(dim=-1) <= 2).all(dim=1))[0]
-    active_offers = offers[active_indices, :, :]
-    assert active_offers.shape[0] == NUM_ACTIVE_TRADE_OFFERS
-
-    return active_indices, active_offers
-
-
 # ===========================================================================
 # PART 2: Lossless Entity State Splitter
 # ===========================================================================
-
-
-def extract_player_features(
-    state: torch.Tensor, *, privileged: bool = False
-) -> torch.Tensor:
-    """Group the flat state by relative seat, starting with the acting player.
-
-    The public rows (B, 4, 22) include estimated opponent hands and visible
-    victory points. Privileged rows (B, 4, 33) append each seat's
-    hand, development card breakdown and full VP. Seat 0 uses its own visible
-    information, while seats 1..3 use the engine's extra 33 inputs.
-    """
-    b = state.shape[0]
-    required = STATE_LEN + (PRIVILEGED_LEN if privileged else 0)
-    if state.shape[-1] < required:
-        raise ValueError(
-            f"Expected at least {required} state features, got {state.shape[-1]}"
-        )
-
-    # Derived Seat-0 features aligned to the exact same units as Seats 1..3.
-    my_hand = state[:, HAND]  # (B, 5), /10 clipped
-    my_total_cards = (my_hand.sum(dim=-1, keepdim=True) * 0.5).clamp(max=1.0)
-
-    # For each resource (5), 10 producing dice slots (2..12 except 7).
-    my_roll_prod = state[:, MY_ROLL_PRODUCTION].view(b, NUM_RESOURCES, 10)
-    pips_scale = state.new_tensor(PIPS_10) / 9.0  # (cards/4) * (pips/9) = cards*pips/36
-    my_expected_prod = (my_roll_prod * pips_scale).sum(dim=-1)  # (B, 5)
-
-    my_dev_total = (
-        state[:, MY_PLAYABLE_DEVS].sum(dim=-1, keepdim=True)
-        + 0.4 * state[:, MY_BOUGHT_DEVS].sum(dim=-1, keepdim=True)
-    ).clamp(max=1.0)
-
-    # Opponent slices (seats 1..3).
-    opp_est = state[:, OPP_CARD_ESTIMATES].view(b, 3, NUM_RESOURCES)
-    opp_totals = state[:, OPP_TOTAL_CARDS]  # (B, 3)
-    opp_prod = state[:, OPP_EXPECTED_PROD].view(b, 3, NUM_RESOURCES)
-    opp_dev_counts = state[:, OPP_DEV_COUNTS]  # (B, 3)
-
-    # Players: (B, 4, 22) aligned across all 4 seats.
-    player_parts = [
-        torch.cat([my_hand.unsqueeze(1), opp_est], dim=1),  # 5
-        torch.cat([my_total_cards, opp_totals], dim=1).unsqueeze(-1),  # 1
-        torch.cat([my_expected_prod.unsqueeze(1), opp_prod], dim=1),  # 5
-        state[:, VPS].unsqueeze(-1),  # 1
-        state[:, KNIGHTS_PLAYED].unsqueeze(-1),  # 1
-        state[:, LARGEST_ARMY_HOLDER].unsqueeze(-1),  # 1
-        state[:, ROAD_LENGTHS].unsqueeze(-1),  # 1
-        state[:, LONGEST_ROAD_HOLDER].unsqueeze(-1),  # 1
-        state[:, PIECES_LEFT].view(b, NUM_PLAYERS, 3),  # 3
-        torch.cat([my_dev_total, opp_dev_counts], dim=1).unsqueeze(-1),  # 1
-        state[:, OFFERER].unsqueeze(-1),  # 1
-        state[:, ACCEPTED].unsqueeze(-1),  # 1
-    ]
-
-    if privileged:
-        priv = state[:, PRIVILEGED_SLICE].view(b, 3, PRIVILEGED_PER_OPP)
-        my_dev_breakdown = (
-            state[:, MY_PLAYABLE_DEVS] + 0.4 * state[:, MY_BOUGHT_DEVS]
-        ).clamp(max=1.0)
-        seat0_priv = torch.cat(
-            [my_hand, my_dev_breakdown, state[:, VPS.start : VPS.start + 1]],
-            dim=-1,
-        )
-        player_parts.append(torch.cat([seat0_priv.unsqueeze(1), priv], dim=1))  # +11
-    return torch.cat(player_parts, dim=-1)
 
 
 def split_multi_graph_state(
@@ -535,8 +314,8 @@ def split_multi_graph_state(
 ) -> MultiGraphFeatures:
     """Decompose flat (B, STATE_LEN[+PRIVILEGED_LEN]) state into typed entities.
 
-    Difference from `split_state` in `network_graph.py`:
-        - `network_graph.py` concatenates 199 raw globals onto every node,
+    Difference from `split_state` in `road_graph_encoder.py`:
+        - `road_graph_encoder.py` concatenates 199 raw globals onto every node,
           diluting the 30 local node floats (87% of every node's input is
           identical across all 54 nodes!) and scattering each opponent's stats
           across ~10 unrelated slices.
@@ -662,64 +441,18 @@ def split_multi_graph_state(
 # ===========================================================================
 # PART 3: Modern Stabilized Building Blocks
 # ===========================================================================
-# Difference from `network_graph.py`:
-#   In `network_graph.py`, `GraphEncoder` uses plain LayerNorm, no per-node FFN,
+# Difference from `road_graph_encoder.py`:
+#   In `road_graph_encoder.py`, `GraphEncoder` uses plain LayerNorm, no per-node FFN,
 #   and `h = h + torch.relu(conv(norm(h), roads))` (strictly non-negative updates).
 #   In `NETWORK.md`, LayerNorm's scale invariance also caused gradient norms to
 #   creep up under weight decay (25% of steps clipped in `20261221-202008`).
-#   Here we use RMSNorm, SwiGLU FFNs, AdaLN-Zero global conditioning, and
-#   small-gain orthogonal init on policy readouts.
-
-
-class RMSNorm(nn.Module):
-    """RMSNorm implemented with basic ops in float32 under bf16 autocast.
-
-    Avoids both PyTorch 2.9's unfused bf16/float32 `F.rms_norm` warning and
-    ONNX opset-17 export failure (since `aten::rms_norm` isn't supported).
-    """
-
-    def __init__(self, dim: int, eps: float = 1e-6):
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        orig_dtype = x.dtype
-        x = x.float()
-        return (
-            x
-            * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-            * self.weight
-        ).to(orig_dtype)
-
-
-def make_rms_norm(dim: int, eps: float = 1e-6) -> nn.Module:
-    """Return an RMSNorm layer over the last dimension."""
-    return RMSNorm(dim, eps=eps)
-
-
-def init_policy_readout(linear: nn.Linear, gain: float = 0.01) -> nn.Linear:
-    """CleanRL-style small orthogonal init for policy logit heads.
-
-    Difference from `network_graph.py`:
-        `GraphActor` leaves all heads at default PyTorch init even though
-        `node_head` (1-layer) and `road_head`/`robber_head`/`TradeHead`
-        (2-layer MLPs) have different output variances, biasing early exploration.
-        Initializing every final policy readout to small orthogonal weights +
-        zero bias starts all 628 actions near uniform entropy with matched scale.
-    """
-    nn.init.orthogonal_(linear.weight, gain=gain)
-
-    if linear.bias is not None:
-        nn.init.zeros_(linear.bias)
-
-    return linear
+#   Here we use RMSNorm, SwiGLU FFNs and AdaLN-Zero global conditioning.
 
 
 class SwiGLU(nn.Module):
     """Pre-norm feed-forward block: `W_down(SiLU(W_gate(x)) * W_up(x))`.
 
-    Difference from `network_graph.py`:
+    Difference from `road_graph_encoder.py`:
         `GraphEncoder` has NO per-node FFN at all — only graph attention + ReLU.
         A SwiGLU FFN lets every node/entity compute local nonlinear checks
         (distance rule, port synergy, build readiness) with signed residual output.
@@ -810,7 +543,7 @@ class AdaLNZero(nn.Module):
 class DenseRoadConv(nn.Module):
     """Upgraded `DenseTransformerConv` with QK-Norm and evolving road features.
 
-    Differences from `train/dense_conv.py::DenseTransformerConv`:
+    Differences from `train/shared/road_graph_conv.py::DenseTransformerConv`:
         1. `edge_dim` is now `ROAD_HIDDEN_SIZE` (64) — consuming the rich,
            evolving road embeddings `E` from the Line-Graph track instead of
            static 4-dim road owner one-hots.
@@ -879,7 +612,7 @@ class DenseRoadConv(nn.Module):
 class LineGraphRoadUpdate(nn.Module):
     """Updates the 72 road embeddings from endpoints AND adjacent roads.
 
-    Why this exists (completely absent from `network_graph.py`):
+    Why this exists (completely absent from `road_graph_encoder.py`):
         Two roads owned by a player meeting at node `w` extend that player's
         road chain ONLY IF no opponent has a settlement or city at `w` — and an
         empty road `r` is buildable by seat `p` if `p` has either an unblocked
@@ -1013,10 +746,10 @@ class EntityGlobalAttention(nn.Module):
         [23..28)   5 Resources (`R`: Brick, Lumber, Ore, Grain, Wool)
         [28]       1 Global token (`G`)
 
-    Difference from `network_graph.py` AND `network_transformer.py`:
-        - `network_graph.py` has NO global interaction between distant tiles,
+    Difference from `road_graph_encoder.py` AND `action_token_transformer_actor.py`:
+        - `road_graph_encoder.py` has NO global interaction between distant tiles,
           players, or resources until final `_pool`.
-        - `network_transformer.py` runs attention over 127 board tokens AND
+        - `action_token_transformer_actor.py` runs attention over 127 board tokens AND
           628 action tokens (2.5x slower) with NO structural bias.
         - Here, attention is ONLY 29 x 29 = 841 pairs (tiny on RTX 4090!), yet
           carries explicit Catan structural biases:
@@ -1536,769 +1269,7 @@ class MultiGraphBackbone(nn.Module):
 
 
 # ===========================================================================
-# PART 7: Build-Unlock Features & Bilateral Compositional ExchangeHead
-# ===========================================================================
-
-
-def compute_build_features(
-    hand_counts: torch.Tensor,
-    after_counts: torch.Tensor,
-    costs: torch.Tensor,
-) -> torch.Tensor:
-    """Compute exact Catan build-affordability & robber-7 features for exchanges.
-
-    Args:
-        hand_counts: (B, 5) current hand in card counts (i.e. `state[:, HAND] * 10.0`).
-        after_counts: (B, K, 5) post-exchange hand in card counts, clamped >= 0.
-        costs: (4, 5) float32 BUILD_COSTS buffer `[Road, Settlement, City, Dev]`.
-
-    Returns:
-        (B, K, 17) float32 tensor concatenating:
-          - `prog_delta` (4): change in fractional completion toward each recipe.
-          - `can_build_after` (4): 1.0 if `after_counts >= cost - 1e-4` for all 5 resources.
-          - `newly_unlocked` (4): `can_build_after * (1.0 - can_build_before)`.
-          - `lost_build` (4): `can_build_before * (1.0 - can_build_after)`.
-          - `over_7_after` (1): 1.0 if `after_counts.sum(-1) > 7.5` (robber discard risk!).
-    """
-    hand_f = hand_counts.float()
-    after_f = after_counts.float()
-    costs_f = costs.to(device=hand_f.device, dtype=torch.float32)  # (4, 5)
-    cost_totals = costs_f.sum(dim=-1)  # (4,) = [2, 4, 5, 3]
-
-    # Completion fraction in [0, 1] toward each of the 4 build recipes.
-    prog_before = (
-        torch.minimum(hand_f.unsqueeze(1), costs_f.unsqueeze(0)).sum(dim=-1)
-        / cost_totals
-    )  # (B, 4)
-    prog_after = (
-        torch.minimum(after_f.unsqueeze(2), costs_f.view(1, 1, 4, 5)).sum(dim=-1)
-        / cost_totals
-    )  # (B, K, 4)
-    prog_delta = prog_after - prog_before.unsqueeze(1)  # (B, K, 4)
-
-    # Exact affordability thresholds with 1e-4 tolerance for `0.3 * 10.0` float noise.
-    can_before = (
-        (hand_f.unsqueeze(1) >= costs_f.unsqueeze(0) - 1e-4).all(dim=-1).float()
-    )  # (B, 4)
-    can_after = (
-        (after_f.unsqueeze(2) >= costs_f.view(1, 1, 4, 5) - 1e-4).all(dim=-1).float()
-    )  # (B, K, 4)
-    can_before_k = can_before.unsqueeze(1)
-    newly_unlocked = can_after * (1.0 - can_before_k)
-    lost_build = can_before_k * (1.0 - can_after)
-
-    # Holding >7 cards risks discarding half on a 7.
-    over_7_after = (after_f.sum(dim=-1, keepdim=True) > 7.5).float()  # (B, K, 1)
-
-    return torch.cat(
-        [prog_delta, can_after, newly_unlocked, lost_build, over_7_after], dim=-1
-    )
-
-
-class BilateralExchangeHead(nn.Module):
-    """Unified compositional head for Domestic Trades (320 + 2) & Maritime (75)."""
-
-    def __init__(self, dim: int, trade_offers: torch.Tensor):
-        super().__init__()
-        active_indices, active_offers = build_active_trade_offers(trade_offers)
-        self.register_buffer("active_indices", active_indices, persistent=False)
-        self.register_buffer("active_offers", active_offers, persistent=False)
-        self.register_buffer(
-            "maritime_offers", build_maritime_offers(), persistent=False
-        )
-        self.register_buffer(
-            "build_costs", torch.tensor(BUILD_COSTS, dtype=torch.float32), persistent=False
-        )
-
-        # Factorized inputs into width `dim`:
-        self.ctx_proj = nn.Linear(2 * dim + NUM_RESOURCES, dim)  # [G, P_0, hand/10]
-        self.feat_proj = nn.Linear(15 + 17, dim, bias=False)  # give, recv, after, build
-        self.sem_proj = nn.Linear(2 * dim, dim, bias=False)  # [give_sem, recv_sem]
-        # Counterparty context: [P_opp (D), opp_can_build (4), opp_unlocked (4),
-        # cover_max (1), cover_sum (1)].
-        self.opp_proj = nn.Linear(dim + 10, dim, bias=False)
-        # Bank remaining fraction of the requested resource (maritime trades).
-        self.bank_proj = nn.Linear(1, dim, bias=False)
-
-        # Shared 2-layer pre-RMSNorm residual MLP over exchanges.
-        self.res_norm = make_rms_norm(dim)
-        self.res_mlp = SwiGLU(dim)
-
-        # Balanced small-gain readouts.
-        self.proposal_readout = init_policy_readout(nn.Linear(dim, 1))
-        self.response_readout = init_policy_readout(nn.Linear(dim, 2))
-        self.maritime_readout = init_policy_readout(nn.Linear(dim, 1))
-
-    def forward(
-        self,
-        state: torch.Tensor,
-        global_: torch.Tensor,
-        players: torch.Tensor,
-        resources: torch.Tensor,
-        offer_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            state: (B, 2107) raw state (exact hand, estimates, bank, incoming offer).
-            global_: (B, D) evolved Global token.
-            players: (B, 4, D) evolved Player tokens.
-            resources: (B, 5, D) evolved Resource tokens.
-            offer_mask: (B, 320) legal proposals from the direct-offer mask,
-                including during the main phase of two-step play.
-
-        Returns:
-            maritime_logits: (B, 75) logits for [208, 283)
-            proposal_logits: (B, 320) logits for [302, 622) (disabled 200 slots = 0.0)
-            response_logits: (B, 2) logits for [622, 624) ([Accept, Reject])
-            offer_summary: (B, 2 * D) `[mean, max]` over legal proposal
-                embeddings (zeros when no offer is legal), fed into
-                `scalar_head` so `InitiateTrade` and `EndTurn` see offer quality.
-        """
-        b = state.shape[0]
-        hand_norm = state[:, HAND]  # (B, 5) in [0, 1] (/10)
-        hand = hand_norm * 10.0  # (B, 5) exact card counts
-        opp_est = state[:, OPP_CARD_ESTIMATES].view(b, 3, NUM_RESOURCES) * 10.0
-
-        # Shared per-game context projected once and broadcast across exchanges.
-        ctx = self.ctx_proj(
-            torch.cat([global_, players[:, 0], hand_norm], dim=-1)
-        ).unsqueeze(1)  # (B, 1, D)
-
-        # ------------------------------------------------------------------
-        # 1. Domestic path: K = 120 active proposals + 1 incoming response
-        # ------------------------------------------------------------------
-        give_prop = self.active_offers[:, 0].unsqueeze(0).expand(b, -1, -1)  # (B, 120, 5)
-        recv_prop = self.active_offers[:, 1].unsqueeze(0).expand(b, -1, -1)  # (B, 120, 5)
-        # Responder pays what the offerer wants and receives what the offerer gives.
-        inc_give = (state[:, OFFER_WANTS] * 3.0).unsqueeze(1)  # (B, 1, 5)
-        inc_recv = (state[:, OFFER_GIVES] * 3.0).unsqueeze(1)  # (B, 1, 5)
-
-        give_dom = torch.cat([give_prop, inc_give], dim=1)  # (B, 121, 5)
-        recv_dom = torch.cat([recv_prop, inc_recv], dim=1)  # (B, 121, 5)
-        with torch.no_grad():
-            after_dom = (hand.unsqueeze(1) + recv_dom - give_dom).clamp(min=0.0)
-            build_dom = compute_build_features(hand, after_dom, self.build_costs)  # (B, 121, 17)
-
-        # Same /4.0 card scale as maritime trades so `feat_proj` sees consistent units.
-        ex_feats_dom = torch.cat(
-            [give_dom / 4.0, recv_dom / 4.0, (after_dom / 10.0).clamp(max=1.0), build_dom],
-            dim=-1,
-        )  # (B, 121, 32)
-
-        # Contextual valuation through evolved Resource Tokens R[0..4].
-        give_sem_dom = torch.einsum("bkr,brd->bkd", give_dom, resources)
-        recv_sem_dom = torch.einsum("bkr,brd->bkd", recv_dom, resources)
-        sem_dom = torch.cat([give_sem_dom, recv_sem_dom], dim=-1)  # (B, 121, 2*D)
-
-        # Bilateral counterparty context:
-        # (a) Proposals (0..119): smooth cover likelihood + cover-weighted
-        #     partner embedding and opponent build-unlock gain!
-        with torch.no_grad():
-            req = self.active_offers[:, 1].view(
-                1, NUM_ACTIVE_TRADE_OFFERS, 1, NUM_RESOURCES
-            )
-            req_pos = req > 0
-            safe_req = torch.where(req_pos, req, torch.ones_like(req))
-            ratio = (opp_est.unsqueeze(1) / safe_req).clamp(0.0, 1.0)
-            cover = torch.where(req_pos, ratio, torch.ones_like(ratio)).prod(
-                dim=-1
-            )  # (B, 120, 3)
-            cover_denom = cover.sum(dim=-1, keepdim=True).clamp_min(1.0)  # (B, 120, 1)
-            cover_max = cover.amax(dim=-1, keepdim=True)  # (B, 120, 1)
-            cover_sum = cover.sum(dim=-1, keepdim=True) / 3.0  # (B, 120, 1)
-
-            # If opponent j accepts proposal k, j receives `give_prop` and pays `recv_prop`.
-            opp_after_prop = (
-                opp_est.unsqueeze(2)
-                + self.active_offers[:, 0].view(
-                    1, 1, NUM_ACTIVE_TRADE_OFFERS, NUM_RESOURCES
-                )
-                - self.active_offers[:, 1].view(
-                    1, 1, NUM_ACTIVE_TRADE_OFFERS, NUM_RESOURCES
-                )
-            ).clamp(min=0.0)  # (B, 3, 120, 5)
-            opp_build_all = compute_build_features(
-                opp_est.reshape(b * 3, NUM_RESOURCES),
-                opp_after_prop.reshape(b * 3, NUM_ACTIVE_TRADE_OFFERS, NUM_RESOURCES),
-                self.build_costs,
-            ).view(b, 3, NUM_ACTIVE_TRADE_OFFERS, 17)[..., 4:12]  # (B, 3, 120, 8)
-            opp_build_prop = (
-                torch.einsum("bkj,bjkf->bkf", cover, opp_build_all) / cover_denom
-            )  # (B, 120, 8)
-
-        p_partner = (
-            torch.einsum("bkj,bjd->bkd", cover, players[:, 1:4]) / cover_denom
-        )  # (B, 120, D)
-        opp_ctx_prop = torch.cat(
-            [p_partner, opp_build_prop, cover_max, cover_sum], dim=-1
-        )  # (B, 120, D + 10)
-
-        # (b) Incoming offer (row 120): explicit P_offerer + offerer build unlocks!
-        offerer = state[:, OFFERER]  # (B, 4)
-        p_offerer = torch.einsum("bp,bpd->bd", offerer, players).unsqueeze(1)  # (B, 1, D)
-        with torch.no_grad():
-            est_offerer = torch.einsum("bj,bjr->br", offerer[:, 1:], opp_est)  # (B, 5)
-            # If responder accepts, offerer gains `inc_give` and pays `inc_recv`.
-            est_offerer_after = (est_offerer.unsqueeze(1) + inc_give - inc_recv).clamp(
-                min=0.0
-            )
-            offerer_build = compute_build_features(
-                est_offerer, est_offerer_after, self.build_costs
-            )  # (B, 1, 17): [prog(4), can_after(4), newly_unlocked(4), lost(4), over7(1)]
-            opp_build_8 = offerer_build[..., 4:12]  # (B, 1, 8): can_after + newly_unlocked
-        ones_cover = p_offerer.new_ones(b, 1, 2)
-        opp_ctx_inc = torch.cat([p_offerer, opp_build_8, ones_cover], dim=-1)  # (B, 1, D + 10)
-
-        opp_ctx = torch.cat([opp_ctx_prop, opp_ctx_inc], dim=1)  # (B, 121, D + 10)
-
-        h_dom = F.silu(
-            ctx
-            + self.feat_proj(ex_feats_dom)
-            + self.sem_proj(sem_dom)
-            + self.opp_proj(opp_ctx)
-        )
-        h_dom = h_dom + self.res_mlp(self.res_norm(h_dom))
-
-        h_prop = h_dom[:, :NUM_ACTIVE_TRADE_OFFERS]  # (B, 120, D)
-        active_scores = self.proposal_readout(h_prop).squeeze(-1)  # (B, 120)
-        idx = self.active_indices.unsqueeze(0).expand(b, -1)
-        proposal_logits = active_scores.new_zeros(b, NUM_TRADE_OFFERS).scatter(
-            1, idx, active_scores
-        )
-        response_logits = self.response_readout(h_dom[:, NUM_ACTIVE_TRADE_OFFERS])  # (B, 2)
-
-        # Only the engine knows which proposals have failed. State-only callers
-        # can still exclude unavailable phases and exhausted turns. The last
-        # offer may have already consumed the allowance in ProposeTrade.
-        if offer_mask is None:
-            can_offer = (state[:, PROPOSE_TRADE_PHASE] > 0) | (
-                (state[:, NORMAL_TURN_PHASE] > 0) & (state[:, OFFERS_LEFT] > 0)
-            )
-            affordable = (hand.unsqueeze(1) >= give_prop - 1e-4).all(dim=-1)
-            legal = can_offer[:, None] & affordable
-        else:
-            legal = offer_mask.index_select(1, self.active_indices)
-        valid = legal.unsqueeze(-1)
-        count = valid.sum(dim=1)
-        offer_mean = h_prop.masked_fill(~valid, 0.0).sum(dim=1) / count.clamp_min(1)
-        offer_max = h_prop.masked_fill(~valid, -torch.inf).amax(dim=1)
-        offer_max = offer_max.masked_fill(count == 0, 0.0)
-        offer_summary = torch.cat([offer_mean, offer_max], dim=-1)  # (B, 2 * D)
-
-        # ------------------------------------------------------------------
-        # 2. Maritime path: K = 75 bank exchanges (2:1, 3:1, 4:1)
-        # ------------------------------------------------------------------
-        give_m = self.maritime_offers[:, 0].unsqueeze(0).expand(b, -1, -1)  # (B, 75, 5)
-        recv_m = self.maritime_offers[:, 1].unsqueeze(0).expand(b, -1, -1)  # (B, 75, 5)
-        with torch.no_grad():
-            after_m = (hand.unsqueeze(1) + recv_m - give_m).clamp(min=0.0)
-            build_m = compute_build_features(hand, after_m, self.build_costs)  # (B, 75, 17)
-
-        # Unified /4.0 scale matching domestic trades above!
-        ex_feats_m = torch.cat(
-            [give_m / 4.0, recv_m / 4.0, (after_m / 10.0).clamp(max=1.0), build_m],
-            dim=-1,
-        )  # (B, 75, 32)
-        give_sem_m = torch.einsum("bkr,brd->bkd", give_m, resources)
-        recv_sem_m = torch.einsum("bkr,brd->bkd", recv_m, resources)
-        sem_m = torch.cat([give_sem_m, recv_sem_m], dim=-1)  # (B, 75, 2*D)
-        bank_avail = torch.einsum(
-            "kr,br->bk", self.maritime_offers[:, 1], state[:, BANK]
-        ).unsqueeze(-1)  # (B, 75, 1)
-
-        h_m = F.silu(
-            ctx
-            + self.feat_proj(ex_feats_m)
-            + self.sem_proj(sem_m)
-            + self.bank_proj(bank_avail)
-        )
-        h_m = h_m + self.res_mlp(self.res_norm(h_m))
-        maritime_logits = self.maritime_readout(h_m).squeeze(-1)  # (B, 75)
-
-        return maritime_logits, proposal_logits, response_logits, offer_summary
-
-
-# ===========================================================================
-# PART 8: MultiGraphActor (Full 628-Action Policy + Training-Only Belief Head)
-# ===========================================================================
-
-
-class MultiGraphActor(nn.Module):
-    """Entity-grounded policy over all 628 actions, with training-only Belief Head.
-
-    Action assembly in exact engine order (`crates/engine/src/encoding.rs`):
-      - [  0,  72) Roads           <- road_head(E, N_u, N_v, G)
-      - [ 72, 126) Settlements     <- node_head(N, G, P_0)[..., 0]
-      - [126, 180) Cities          <- node_head(N, G, P_0)[..., 1]
-      - [180, 185) Discard         <- resource_head(R, G, P_0)[..., 0]
-      - [185, 204) MoveRobber      <- robber_head(T, G)
-      - [204, 208) StealCard       <- steal_head(P, G)
-      - [208, 283) MaritimeTrade   <- exchange_head (bank mode)
-      - [283, 290) EndTurn, BuyDev, UseDev(5) <- scalar_head[:7]
-      - [290, 295) YearOfPlenty    <- resource_head(R, G, P_0)[..., 1]
-      - [295, 300) Monopoly        <- resource_head(R, G, P_0)[..., 2]
-      -  300       RollDice        <- scalar_head[7]
-      -  301       InitiateTrade   <- scalar_head[8]
-      - [302, 622) Proposals (320) <- exchange_head (domestic proposals)
-      - [622, 624) Accept/Reject   <- exchange_head (bilateral response)
-      - [624, 628) SelectPartner   <- partner_head (None + P[1..3] w/ partner gain)
-    """
-
-    def __init__(
-        self,
-        road_endpoints: torch.Tensor,
-        tile_nodes: torch.Tensor,
-        trade_offers: torch.Tensor,
-        *,
-        num_layers: int = NUM_LAYERS,
-        dim: int = HIDDEN_SIZE,
-        road_dim: int = ROAD_HIDDEN_SIZE,
-        heads: int = NUM_HEADS,
-    ):
-        super().__init__()
-        self.backbone = MultiGraphBackbone(
-            road_endpoints,
-            tile_nodes,
-            num_layers=num_layers,
-            dim=dim,
-            road_dim=road_dim,
-            heads=heads,
-            privileged=False,
-        )
-        self.register_buffer(
-            "build_costs", torch.tensor(BUILD_COSTS, dtype=torch.float32), persistent=False
-        )
-
-        # Board entity heads (factored global projections + small-gain readouts).
-        self.road_proj = nn.Linear(road_dim + 2 * dim, dim)
-        self.road_ctx = nn.Linear(dim, dim, bias=False)
-        self.road_readout = init_policy_readout(nn.Linear(dim, 1))
-
-        self.node_proj = nn.Linear(dim, dim)
-        self.node_ctx = nn.Linear(2 * dim, dim, bias=False)
-        self.node_readout = init_policy_readout(nn.Linear(dim, 2))
-
-        self.robber_proj = nn.Linear(dim, dim)
-        self.robber_ctx = nn.Linear(dim, dim, bias=False)
-        self.robber_readout = init_policy_readout(nn.Linear(dim, 1))
-
-        # Player & Resource entity heads.
-        self.steal_proj = nn.Linear(dim, dim)
-        self.steal_ctx = nn.Linear(dim, dim, bias=False)
-        self.steal_readout = init_policy_readout(nn.Linear(dim, 1))
-
-        self.resource_proj = nn.Linear(dim, dim)
-        self.resource_ctx = nn.Linear(2 * dim, dim, bias=False)
-        self.resource_readout = init_policy_readout(nn.Linear(dim, 3))
-
-        # SelectTradePartner: in this phase seat 0 is the offerer, so partner `p`
-        # receives `OFFER_GIVES` and pays `OFFER_WANTS`! Score each candidate
-        # partner `p in {1..3}` with `P[p]`, partner's build-unlocks, and offer context.
-        self.partner_opp_proj = nn.Linear(dim + 8, dim)
-        self.partner_opp_ctx = nn.Linear(3 * dim, dim, bias=False)  # [G, give_sem, want_sem]
-        self.partner_opp_readout = init_policy_readout(nn.Linear(dim, 1))
-
-        self.partner_none_head = nn.Sequential(
-            nn.Linear(5 * dim, dim),  # [G, P_0, accepted_pool, give_sem, want_sem]
-            nn.SiLU(),
-            init_policy_readout(nn.Linear(dim, 1)),
-        )
-
-        # Domestic (320 + 2) & Maritime (75) bilateral exchange head.
-        self.exchange_head = BilateralExchangeHead(dim, trade_offers)
-
-        # Remaining 9 scalar actions:
-        # [EndTurn, BuyDevCard, UseDevCard*5, RollDice, InitiateTrade].
-        # Includes `offer_summary` ([mean, max] over legal proposals) so
-        # InitiateTrade & EndTurn can directly see whether good offers exist.
-        self.scalar_head = nn.Sequential(
-            nn.Linear(8 * dim, dim),
-            nn.SiLU(),
-            init_policy_readout(nn.Linear(dim, 9)),
-        )
-
-        # Training-only Auxiliary Belief Head: predicts opponents' 11 privileged
-        # floats (true hand 5, true devs 5, true VP 1) from actor's P[:, 1:4].
-        self.belief_head = nn.Sequential(
-            nn.Linear(dim, dim),
-            nn.SiLU(),
-            nn.Linear(dim, PRIVILEGED_PER_OPP),
-        )
-
-    def _compute_logits(
-        self,
-        state: torch.Tensor,
-        nodes: torch.Tensor,
-        roads: torch.Tensor,
-        tiles: torch.Tensor,
-        players: torch.Tensor,
-        resources: torch.Tensor,
-        global_: torch.Tensor,
-        offer_mask: torch.Tensor | None,
-    ) -> torch.Tensor:
-        b = state.shape[0]
-        p0 = players[:, 0]
-        p_opp = players[:, 1:4]  # (B, 3, D)
-        g_p0 = torch.cat([global_, p0], dim=-1)  # (B, 2*D)
-
-        # [0, 72) Roads (symmetric in endpoints u, v).
-        ep = self.backbone.road_endpoints
-        n_u, n_v = nodes[:, ep[:, 0]], nodes[:, ep[:, 1]]
-        road_h = F.silu(
-            self.road_proj(torch.cat([roads, n_u + n_v, (n_u - n_v).abs()], dim=-1))
-            + self.road_ctx(global_).unsqueeze(1)
-        )
-        road_logits = self.road_readout(road_h).squeeze(-1)  # (B, 72)
-
-        # [72, 126) Settlements, [126, 180) Cities.
-        node_h = F.silu(self.node_proj(nodes) + self.node_ctx(g_p0).unsqueeze(1))
-        node_logits = self.node_readout(node_h)  # (B, 54, 2)
-
-        # [185, 204) MoveRobber.
-        robber_h = F.silu(
-            self.robber_proj(tiles) + self.robber_ctx(global_).unsqueeze(1)
-        )
-        robber_logits = self.robber_readout(robber_h).squeeze(-1)  # (B, 19)
-
-        # [204, 208) StealCard (seat 0 masked by engine).
-        steal_h = F.silu(
-            self.steal_proj(players) + self.steal_ctx(global_).unsqueeze(1)
-        )
-        steal_logits = self.steal_readout(steal_h).squeeze(-1)  # (B, 4)
-
-        # [180, 185) Discard, [290, 295) YearOfPlenty, [295, 300) Monopoly.
-        res_h = F.silu(
-            self.resource_proj(resources) + self.resource_ctx(g_p0).unsqueeze(1)
-        )
-        res_logits = self.resource_readout(res_h)  # (B, 5, 3)
-
-        # [208, 283) Maritime, [302, 622) Proposals, [622, 624) Accept/Reject,
-        # plus legal-offer summary (B, 2*D) for scalar_head / InitiateTrade.
-        # In bf16 like the backbone, as it scores 196 trades per state. This
-        # adds a little rounding noise to the logits. The other heads are
-        # cheap, so they stay in float32.
-        with torch.autocast(
-            device_type=state.device.type,
-            dtype=AUTOCAST_DTYPE,
-            enabled=state.device.type == "cuda",
-        ):
-            exchange = self.exchange_head(state, global_, players, resources, offer_mask)
-        maritime_logits, proposal_logits, response_logits, offer_summary = (
-            x.float() for x in exchange
-        )
-
-        # [624, 628) SelectTradePartner: seat 0 is offerer -> partner p gets
-        # OFFER_GIVES and pays OFFER_WANTS.
-        offer_gives = state[:, OFFER_GIVES] * 3.0  # (B, 5)
-        offer_wants = state[:, OFFER_WANTS] * 3.0  # (B, 5)
-        give_sem = torch.einsum("br,brd->bd", offer_gives, resources)  # (B, D)
-        want_sem = torch.einsum("br,brd->bd", offer_wants, resources)  # (B, D)
-
-        opp_est = state[:, OPP_CARD_ESTIMATES].view(b, 3, NUM_RESOURCES) * 10.0
-        opp_after = (
-            opp_est + offer_gives.unsqueeze(1) - offer_wants.unsqueeze(1)
-        ).clamp(min=0.0)
-        # Evaluate each opponent's post-trade build unlocks (flattened over B*3).
-        opp_build = compute_build_features(
-            opp_est.reshape(b * 3, NUM_RESOURCES),
-            opp_after.reshape(b * 3, 1, NUM_RESOURCES),
-            self.build_costs,
-        ).view(b, 3, 17)[..., 4:12]  # (B, 3, 8): can_after + newly_unlocked
-
-        partner_ctx = self.partner_opp_ctx(
-            torch.cat([global_, give_sem, want_sem], dim=-1)
-        ).unsqueeze(1)
-        partner_opp_h = F.silu(
-            self.partner_opp_proj(torch.cat([p_opp, opp_build], dim=-1)) + partner_ctx
-        )
-        partner_opp_logits = self.partner_opp_readout(partner_opp_h).squeeze(-1)  # (B, 3)
-
-        acc_mask = state[:, ACCEPTED][:, 1:4]  # (B, 3)
-        acc_count = acc_mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        accepted_pool = torch.einsum("bj,bjd->bd", acc_mask, p_opp) / acc_count
-        partner_none_logit = self.partner_none_head(
-            torch.cat([global_, p0, accepted_pool, give_sem, want_sem], dim=-1)
-        )  # (B, 1)
-
-        # Remaining 9 scalar actions:
-        # [EndTurn(283), BuyDev(284), UseDev(285..289), RollDice(300), InitiateTrade(301)].
-        scalar_in = torch.cat(
-            [
-                global_,
-                p0,
-                p_opp.mean(dim=1),
-                p_opp.amax(dim=1),
-                nodes.mean(dim=1),
-                nodes.amax(dim=1),
-                offer_summary,
-            ],
-            dim=-1,
-        )
-        scalar_logits = self.scalar_head(scalar_in)  # (B, 9)
-
-        # Assemble all 628 logits in exact engine action-index order:
-        return torch.cat(
-            [
-                road_logits,  # [  0,  72)
-                node_logits[..., 0],  # [ 72, 126) settlements
-                node_logits[..., 1],  # [126, 180) cities
-                res_logits[..., 0],  # [180, 185) discard
-                robber_logits,  # [185, 204) move robber
-                steal_logits,  # [204, 208) steal
-                maritime_logits,  # [208, 283) maritime trades
-                scalar_logits[:, :7],  # [283, 290) EndTurn, BuyDev, UseDev(5)
-                res_logits[..., 1],  # [290, 295) year of plenty
-                res_logits[..., 2],  # [295, 300) monopoly
-                scalar_logits[:, 7:9],  # [300, 302) RollDice, InitiateTrade
-                proposal_logits,  # [302, 622) domestic proposals (320)
-                response_logits,  # [622, 624) accept, reject
-                partner_none_logit,  # [624, 625) select no partner
-                partner_opp_logits,  # [625, 628) select partner 1..3
-            ],
-            dim=-1,
-        )
-
-    def forward_with_belief(
-        self, state: torch.Tensor, offer_mask: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(logits (B, 628), pred_privileged (B, 33))` for PPO training."""
-        nodes, roads, tiles, players, resources, global_, _ = self.backbone(state)
-        logits = self._compute_logits(
-            state, nodes, roads, tiles, players, resources, global_, offer_mask
-        )
-        pred_priv = self.belief_head(players[:, 1:4]).reshape(
-            state.shape[0], PRIVILEGED_LEN
-        )
-        return logits, pred_priv
-
-    def forward(
-        self, state: torch.Tensor, offer_mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Return (B, 628) logits. Pass the (B, 320) direct-offer mask for
-        exact availability. The state alone omits previously failed offers."""
-        nodes, roads, tiles, players, resources, global_, _ = self.backbone(state)
-        return self._compute_logits(
-            state, nodes, roads, tiles, players, resources, global_, offer_mask
-        )
-
-
-# ===========================================================================
-# PART 9: MultiGraphCritic
-# ===========================================================================
-
-
-class MultiGraphCritic(nn.Module):
-    """GraphCritic board summary plus a shared board-grounded player encoder,
-    4-seat self-attention, and a training-only 4-player winner auxiliary head.
-
-    Each seat combines its owned settlement/city node embeddings from
-    `GraphEncoder`, its aligned player features, and a relative seat-offset
-    one-hot through a shared 2-layer SiLU encoder. A residual 4-seat
-    self-attention + FFN block lets each seat compare directly against the
-    rest of the table before:
-      - `winner_head` scores all four seats with shared weights (4-way CE
-        against the eventual game winner during training), and
-      - `value_head` (SiLU) compares `P0` against `mean(P1..3)` and
-        `max(P1..3)` alongside the pooled board vector.
-    """
-
-    def __init__(
-        self,
-        road_endpoints: torch.Tensor,
-        *,
-        hidden_size: int = GRAPH_HIDDEN_SIZE,
-        privileged: bool = True,
-    ):
-        super().__init__()
-        if PLAYER_HIDDEN_SIZE % PLAYER_ATTN_HEADS:
-            raise ValueError(
-                f"PLAYER_HIDDEN_SIZE ({PLAYER_HIDDEN_SIZE}) must be divisible "
-                f"by PLAYER_ATTN_HEADS ({PLAYER_ATTN_HEADS})"
-            )
-        self.privileged = privileged
-        self.seat_heads = PLAYER_ATTN_HEADS
-        self.seat_head_dim = PLAYER_HIDDEN_SIZE // PLAYER_ATTN_HEADS
-        state_len = STATE_LEN + (PRIVILEGED_LEN if privileged else 0)
-        self.graph_encoder = GraphEncoder(
-            road_endpoints, state_len=state_len, hidden_size=hidden_size
-        )
-        self.register_buffer(
-            "seat_onehot",
-            torch.eye(NUM_PLAYERS, dtype=torch.float32).unsqueeze(0),
-            persistent=False,
-        )
-        player_raw_dim = PLAYER_PRIV_RAW_DIM if privileged else PLAYER_RAW_DIM
-        player_input_dim = 2 * hidden_size + player_raw_dim + NUM_PLAYERS
-        self.player_encoder = nn.Sequential(
-            nn.Linear(player_input_dim, PLAYER_HIDDEN_SIZE),
-            nn.SiLU(),
-            nn.Linear(PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE),
-            nn.SiLU(),
-        )
-
-        # Residual 4-seat self-attention + FFN so seats directly compare
-        # against the threatening leader before pooling or winner scoring.
-        self.seat_attn_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
-        self.seat_qkv = nn.Linear(
-            PLAYER_HIDDEN_SIZE, 3 * PLAYER_HIDDEN_SIZE, bias=False
-        )
-        self.seat_q_norm = make_rms_norm(self.seat_head_dim)
-        self.seat_k_norm = make_rms_norm(self.seat_head_dim)
-        self.seat_out = nn.Linear(PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE)
-        self.seat_ffn_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
-        self.seat_ffn = nn.Sequential(
-            nn.Linear(PLAYER_HIDDEN_SIZE, 2 * PLAYER_HIDDEN_SIZE),
-            nn.SiLU(),
-            nn.Linear(2 * PLAYER_HIDDEN_SIZE, PLAYER_HIDDEN_SIZE),
-        )
-        self.seat_out_norm = nn.LayerNorm(PLAYER_HIDDEN_SIZE)
-
-        # Training-only shared per-seat win logit head: (B, 4, 32) -> (B, 4).
-        # No bias: a shared scalar offset cancels identically in 4-way softmax.
-        self.winner_head = nn.Linear(PLAYER_HIDDEN_SIZE, 1, bias=False)
-
-        # Pooled player summary: [P0, mean(P1..3), max(P1..3)].
-        value_input_dim = (
-            pooled_dim(state_len, hidden_size) + 3 * PLAYER_HIDDEN_SIZE
-        )
-        self.value_head = nn.Sequential(
-            nn.Linear(value_input_dim, hidden_size),
-            nn.SiLU(),
-            nn.Linear(hidden_size, 1),
-        )
-
-    def _seat_attention(self, players: torch.Tensor) -> torch.Tensor:
-        b = players.shape[0]
-        x = self.seat_attn_norm(players)
-        q, k, v = (
-            self.seat_qkv(x)
-            .unflatten(dim=-1, sizes=(3 * self.seat_heads, self.seat_head_dim))
-            .transpose(1, 2)
-            .chunk(3, dim=1)
-        )
-        q = self.seat_q_norm(q)
-        k = self.seat_k_norm(k)
-        attn = F.scaled_dot_product_attention(q, k, v)
-        out = attn.transpose(1, 2).reshape(b, NUM_PLAYERS, PLAYER_HIDDEN_SIZE)
-        return self.seat_out(out)
-
-    def _encode(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        b = state.shape[0]
-        h, _, globals_ = self.graph_encoder(state)
-        settle_owner = (
-            state[:, SETTLEMENTS].view(b, NUM_NODES, NUM_PLAYERS).to(dtype=h.dtype)
-        )
-        city_owner = (
-            state[:, CITIES].view(b, NUM_NODES, NUM_PLAYERS).to(dtype=h.dtype)
-        )
-        # Gather each player's board presence by summing the 54 intersection
-        # embeddings `h` (B, 54, H) over the nodes where that player owns a
-        # settlement or city.
-        #
-        # `settle_owner` / `city_owner` have shape (B, 54, 4) with 1.0 at
-        # `[b, n, p]` if relative seat `p` owns that building on node `n`, else
-        # 0.0. Contracting over `n` (`"bnp,bnh->bph"`) computes, for every game
-        # `b` and seat `p`:
-        #
-        #     p_settle[b, p] = sum_{n where seat p has a settlement} h[b, n] / 5.0
-        #     p_city[b, p]   = sum_{n where seat p has a city}       h[b, n] / 4.0
-        #
-        # We divide by Catan's per-player piece caps (5 settlements, 4 cities)
-        # instead of dividing by the player's current building count (a mean):
-        #   - Keeps the magnitude bounded (~unit scale, since `h` is LayerNormed)
-        #     and cleanly yields a zero vector when a seat has 0 cities.
-        #   - Preserves *how many* buildings a seat owns (under a plain mean,
-        #     1 strong settlement would look identical to 4 strong settlements).
-        p_settle = torch.einsum("bnp,bnh->bph", settle_owner, h) / 5.0
-        p_city = torch.einsum("bnp,bnh->bph", city_owner, h) / 4.0
-
-        raw_players = extract_player_features(state, privileged=self.privileged).to(
-            dtype=h.dtype
-        )
-        seat_onehot = self.seat_onehot.to(dtype=h.dtype).expand(b, -1, -1)
-        player_in = torch.cat([p_settle, p_city, raw_players, seat_onehot], dim=-1)
-        players = self.player_encoder(player_in)  # (B, 4, 32)
-        players = players + 0.1 * self._seat_attention(players)
-        players = players + self.seat_ffn(self.seat_ffn_norm(players))
-        players = self.seat_out_norm(players)
-
-        board = _pool(h, globals_)
-        p0 = players[:, 0]
-        p_opp = players[:, 1:]
-        combined = torch.cat(
-            [board, p0, p_opp.mean(dim=1), p_opp.amax(dim=1)], dim=-1
-        )
-        return combined, players
-
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """Return (B, 1) state values from the acting player's perspective."""
-        combined, _ = self._encode(state)
-        return self.value_head(combined)
-
-    def forward_with_winner(
-        self, state: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(value (B, 1), winner_logits (B, 4))` for PPO training."""
-        combined, players = self._encode(state)
-        return self.value_head(combined), self.winner_head(players).squeeze(-1)
-
-
-def hl_gauss_targets(
-    returns: torch.Tensor,
-    bin_edges: torch.Tensor,
-    sigma: float,
-) -> torch.Tensor:
-    """Project scalar returns onto HL-Gauss categorical bin probabilities.
-
-    Math (Farebrother et al., ICML 2024, "Stop Regressing"):
-        Given `K` bins defined by `K + 1` monotonically increasing `bin_edges`
-        `[e_0, e_1, ..., e_K]`, clamp `y = returns.clamp(e_0, e_K)`.
-        The probability mass in bin `k` is the Gaussian CDF integral:
-            cdf(e) = 0.5 * (1 + erf((e - y) / (sqrt(2) * sigma)))
-            p_k    = cdf(e_{k+1}) - cdf(e_k)
-        Then renormalize `p = p / p.sum(dim=-1, keepdim=True)` so truncated
-        tails at `e_0` and `e_K` still sum to exactly 1.
-
-    Args:
-        returns: (B,) float32 scalar GAE returns.
-        bin_edges: (K + 1,) float32 bin boundaries spanning [v_min, v_max].
-        sigma: float Gaussian standard deviation (`HL_GAUSS_SIGMA_RATIO * bin_width`).
-
-    Returns:
-        probs: (B, K) float32 soft target distribution summing to 1 along dim=-1.
-    """
-    edges = bin_edges.to(device=returns.device, dtype=torch.float32)
-    y = returns.to(dtype=torch.float32).clamp(edges[0], edges[-1]).unsqueeze(-1)
-    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / (math.sqrt(2.0) * sigma)))
-    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
-    return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-
-
-def hl_gauss_loss(
-    value_logits: torch.Tensor,
-    returns: torch.Tensor,
-    bin_edges: torch.Tensor,
-    sigma: float,
-) -> torch.Tensor:
-    """Cross-entropy loss between predicted bin logits and HL-Gauss targets.
-
-    Args:
-        value_logits: (B, K) raw logits from a distributional value head.
-        returns: (B,) scalar GAE return targets.
-        bin_edges: (K + 1,) bin boundaries.
-        sigma: Gaussian smoothing std.
-
-    Returns:
-        Scalar mean cross-entropy loss: `-(targets * log_softmax(logits)).sum(-1).mean()`.
-    """
-    with torch.no_grad():
-        targets = hl_gauss_targets(returns, bin_edges, sigma)
-    log_probs = F.log_softmax(value_logits.float(), dim=-1)
-    return -(targets * log_probs).sum(dim=-1).mean()
-
-
-# ===========================================================================
-# PART 10: Suggested Verification Checklist (for `test_network_multi_graph.py`)
+# Suggested Verification Checklist (for `test_entity_graph_encoder.py`)
 # ===========================================================================
 # Write unit tests as you complete each part — catching shape/mask bugs early
 # saves hours of wasted GPU runs!
@@ -2311,9 +1282,6 @@ def hl_gauss_loss(
 #      - `road_adj_roads` is symmetric, never self-adjacent, valid counts in
 #        {2, 3, 4}, and `road_adj_shared_node[r, k]` is genuinely in both
 #        `road_endpoints[r]` and `road_endpoints[adj_r]`.
-#      - `build_active_trade_offers` returns exactly 120 offers matching
-#        `TradeOffer::all_possible_offers([3, 3, 3, 3, 3])`.
-#      - `build_maritime_offers` round-trips against `action_to_index` in Rust.
 #
 #   2. State splitter (Part 2):
 #      - On real `Engine(batch_size=8).state_with_privileged()` trajectories,
@@ -2330,21 +1298,3 @@ def hl_gauss_loss(
 #        close to identity (no exploding activations at depth 4-6).
 #      - Road permutation / endpoint flip symmetry: swapping `(u, v)` of a road
 #        gives the exact same road score.
-#
-#   4. Exchange & Build-Unlock Math (Part 7):
-#      - Test `compute_build_features` on exact boundary hands (e.g., `[0,0,2,2,0]`
-#        + 1 Ore -> `newly_unlocked[City] == 1.0`; `[1,1,0,1,1]` - 1 Brick ->
-#        `lost_build[Settlement] == 1.0`; 7 -> 8 cards -> `over_7_after == 1.0`),
-#        including `float32` scaling `0.3 * 10.0`.
-#      - Verify `Accept/Reject` logits ACTUALLY CHANGE when `OFFERER` changes
-#        from a 3-VP player to a 9-VP player (confirming bilateral sensitivity!).
-#
-#   5. End-to-End Actor, Critic, & PPO Compatibility (Parts 8-9):
-#      - `MultiGraphActor(states)` outputs `(B, 628)` finite logits; works with
-#        `fold_offers` and `DirectOfferActor`.
-#      - MultiGraphCritic returns (B, 1) for both public and privileged
-#        states, pools owned node embeddings per seat, and feeds
-#        `[P0, mean(P1..3), max(P1..3)]` alongside the board summary.
-#      - Full forward + backward pass under CUDA `bfloat16` autocast AND
-#        `torch.compile(..., dynamic=True)` produces finite, non-zero gradients
-#        for EVERY parameter (zero dead/unused parameters!).

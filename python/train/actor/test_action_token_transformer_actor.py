@@ -1,31 +1,20 @@
 """Checks for `TransformerActor`.
 
-    uv run --no-sync python -m pytest -q train/test_network_transformer.py
+    uv run --no-sync python -m pytest -q train/actor/test_action_token_transformer_actor.py
 """
 
 import pytest
 import torch
 from catan_engine import Engine
 
-from train.network_graph import STATE_LEN
-from train.network_transformer import (
+from train.actor.action_token_transformer_actor import (
     GLOBAL_TOKEN,
-    NUM_ACTIONS,
     NUM_BOARD_TOKENS,
     TransformerActor,
     wired_action_sources,
 )
 from train.ppo import PPO, TRAINING_STATE, find_resume_checkpoint, load_actor
-
-
-@pytest.fixture
-def endpoints() -> torch.Tensor:
-    return torch.from_numpy(Engine.road_endpoints())
-
-
-@pytest.fixture
-def tile_nodes() -> torch.Tensor:
-    return torch.from_numpy(Engine.tile_nodes())
+from train.shared.state_action_layout import NUM_ACTIONS, STATE_LEN
 
 
 @pytest.fixture(params=[False, True], ids=["learned", "wired"])

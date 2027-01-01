@@ -126,38 +126,40 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from train.network_graph import (
-    CITIES,
-    NODE_FEATURES,
-    NUM_NODES,
-    NUM_ROADS,
-    OFFER_GIVES,
-    OFFER_WANTS,
-    ROADS,
-    SETTLEMENTS,
-    STATE_LEN,
-)
-from train.network_multi_graph import (
-    AWAITING_ROLL,
-    BANK,
-    BEFORE_ROLL_PHASE,
-    DEV_DECK_LEFT,
+from train.critic.hl_gauss import (
     HL_GAUSS_NUM_BINS,
     HL_GAUSS_SIGMA_RATIO,
     HL_GAUSS_V_MAX,
     HL_GAUSS_V_MIN,
-    NUM_PLAYERS,
-    OFFERS_LEFT_SLICE,
-    PENDING_DEV,
-    PHASE,
+)
+from train.shared.player_features import (
     PLAYER_PRIV_RAW_DIM,
     PLAYER_RAW_DIM,
+    extract_player_features,
+)
+from train.shared.rms_norm import make_rms_norm
+from train.shared.state_action_layout import (
+    AWAITING_ROLL,
+    BANK,
+    BEFORE_ROLL_PHASE,
+    CITIES,
+    DEV_DECK_LEFT,
+    NODE_FEATURES,
+    NUM_NODES,
+    NUM_PLAYERS,
+    NUM_ROADS,
+    OFFERS_LEFT_SLICE,
+    OFFER_GIVES,
+    OFFER_WANTS,
+    PENDING_DEV,
+    PHASE,
     PRIVILEGED_LEN,
+    ROADS,
+    SETTLEMENTS,
+    STATE_LEN,
     TO_DISCARD,
     TRADE_PHASE,
     USED_DEV_THIS_TURN,
-    extract_player_features,
-    make_rms_norm,
 )
 
 # Default hyperparameters validated in `python/CRITIC.md`.

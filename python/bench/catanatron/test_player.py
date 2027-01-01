@@ -13,7 +13,7 @@ from catanatron import ActionType, Color, Game
 from catanatron.registry import REGISTRY
 
 from bench.catanatron.player import RcatanPlayer
-from train.ppo import build_actor
+from train.actor.build import build_actor
 
 COLORS = [Color.RED, Color.BLUE, Color.ORANGE, Color.WHITE]
 

@@ -5,21 +5,21 @@ import pytest
 import torch
 
 from train.__main__ import init_checkpoint
-from train.network_graph import (
+from train.actor.build import build_actor
+from train.critic.build import build_critic
+from train.ppo import (
+    DEVICE,
+    INIT_TRADE_LOGIT_OFFSET,
+    PRIVILEGED_LEN,
+    PPO,
+)
+from train.shared.state_action_layout import (
     BEFORE_ROLL_STATE_LEN,
     END_TURN,
     INITIATE_TRADE,
     LEGACY_NUM_ACTIONS,
     PRE_TRADE_NUM_ACTIONS,
     STATE_LEN,
-)
-from train.ppo import (
-    DEVICE,
-    INIT_TRADE_LOGIT_OFFSET,
-    PRIVILEGED_LEN,
-    PPO,
-    build_actor,
-    build_critic,
 )
 
 # The shape of the strongest actors that never trade (20261213-092119):

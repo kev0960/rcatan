@@ -1,23 +1,16 @@
-"""Checks for train/dense_conv.py. These fail with NotImplementedError until
+"""Checks for train/shared/road_graph_conv.py. These fail with NotImplementedError until
 the layer is written; the equivalence test is the one that proves it matches
 PyG's TransformerConv."""
 
-import pytest
 import torch
-from catan_engine import Engine
 from torch_geometric.nn import TransformerConv
 
-from train.dense_conv import DenseTransformerConv, build_neighbor_table
+from train.shared.road_graph_conv import DenseTransformerConv, build_neighbor_table
 
 HEADS = 4
 CHANNELS = 32
 IN_CHANNELS = 128
 EDGE_DIM = 4
-
-
-@pytest.fixture
-def endpoints() -> torch.Tensor:
-    return torch.from_numpy(Engine.road_endpoints())
 
 
 def test_neighbor_table_covers_every_road_both_ways(endpoints):

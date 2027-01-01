@@ -7,7 +7,9 @@ import pytest
 import torch
 
 from train import __main__ as cli
-from train.network_graph import (
+from train.actor.build import build_actor
+from train.ppo import DEVICE, PPO, TRAINING_STATE, load_actor
+from train.shared.state_action_layout import (
     ACCEPT_TRADE,
     INITIATE_TRADE,
     PRE_TRADE_NUM_ACTIONS,
@@ -17,7 +19,6 @@ from train.network_graph import (
     STATE_LEN,
     TRADE_OFFERS,
 )
-from train.ppo import DEVICE, PPO, TRAINING_STATE, build_actor, load_actor
 from train.trade_schedule import resolve_trade_stages, trade_rates
 
 

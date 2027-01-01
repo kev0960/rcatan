@@ -5,7 +5,8 @@ import numpy as np
 import torch
 
 from catan_engine import Engine
-from train.ppo import ACTOR_INPUT_SIZE, PRIVILEGED_LEN, PPO, build_critic
+from train.critic.build import build_critic
+from train.ppo import ACTOR_INPUT_SIZE, PRIVILEGED_LEN, PPO
 
 RESOURCES = ["brick", "lumber", "ore", "grain", "wool"]
 PER_PLAYER = 11

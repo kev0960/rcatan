@@ -10,46 +10,39 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
-from train.config import confirm_run, parse_experiment
-from train.mixed_play import MIX_METRICS, MixedTables, resolve_mix, table_counts
-from train.network_graph import (
-    GLOBAL_DIM,
-    HIDDEN_SIZE,
-    NUM_HEADS,
-    NUM_LAYERS,
-    TRAINING_STATE_LENS,
-    global_dim,
+from train.actor.build import (
+    ACTOR_HEADS,
+    DEFAULT_ACTOR_HEAD,
+    DEFAULT_NETWORK,
+    LEGACY_ACTOR_HEAD,
+    MULTI_GRAPH_HEAD_DIM,
+    NETWORKS,
 )
-from train.network_player_critic import (
+from train.actor.entity_graph_encoder import NUM_LAYERS as MULTI_GRAPH_NUM_LAYERS
+from train.config import confirm_run, parse_experiment
+from train.critic.build import CRITIC_NETWORKS
+from train.critic.player_hl_gauss_critic import (
     PLAYER_CRITIC_HIDDEN_SIZE,
     PLAYER_CRITIC_WEIGHT_DECAY,
 )
+from train.mixed_play import MIX_METRICS, MixedTables, resolve_mix, table_counts
 from train.ppo import (
-    ACTOR_HEADS,
     ACTOR_PASSES,
     ACTOR_WEIGHT_DECAY,
     ADVANTAGES,
     BELIEF_LOSS_COEF,
     CRITIC_LR_SCALE,
-    CRITIC_NETWORKS,
     CRITIC_PASSES,
     CRITIC_PRIVILEGED,
-    DEFAULT_ACTOR_HEAD,
     DEFAULT_ADVANTAGE,
-    DEFAULT_NETWORK,
     DIRECT_OFFERS,
     DISCOUNT_FACTOR,
     ENTROPY_COEF,
     EPSILON,
     GAE_LAMBDA,
     LEARNING_RATE,
-    LEGACY_ACTOR_HEAD,
     MAX_GRAD_NORM,
     MULTI_GRAPH_CRITIC_WEIGHT_DECAY,
-    MULTI_GRAPH_HEAD_DIM,
-    MULTI_GRAPH_HIDDEN_SIZE,
-    MULTI_GRAPH_NUM_LAYERS,
-    NETWORKS,
     PPO,
     TRAINING_STATE,
     WINNER_LOSS_COEF,
@@ -58,6 +51,13 @@ from train.ppo import (
     read_resume_checkpoint,
     vp_reward_scale,
 )
+from train.shared.road_graph_encoder import (
+    HIDDEN_SIZE,
+    MULTI_GRAPH_HIDDEN_SIZE,
+    NUM_HEADS,
+    NUM_LAYERS,
+)
+from train.shared.state_action_layout import GLOBAL_DIM, TRAINING_STATE_LENS, global_dim
 from train.trade_metrics import ROLLOUT_METRICS
 from train.trade_schedule import TradeStage, resolve_trade_stages, trade_rates
 

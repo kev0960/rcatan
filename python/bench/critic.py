@@ -45,48 +45,15 @@ from catan_engine import Engine
 from torch import nn
 from tqdm import tqdm
 from train.compare import resolve_checkpoint
-from train.network_graph import (
-    CITIES,
-    END_TURN,
-    NODE_FEATURES,
-    NUM_NODES,
-    NUM_ROADS,
-    OFFER_GIVES,
-    OFFER_WANTS,
-    ROADS,
-    SETTLEMENTS,
-    STATE_LEN,
-    TRADE_OFFERS,
-    GraphCritic,
-    GraphEncoder,
-    _pool,
-    pooled_dim,
-)
-from train.network_multi_graph import (
-    AWAITING_ROLL,
-    BANK,
-    BEFORE_ROLL_PHASE,
-    DEV_DECK_LEFT,
+from train.critic.hl_gauss import (
     HL_GAUSS_NUM_BINS,
     HL_GAUSS_SIGMA_RATIO,
     HL_GAUSS_V_MAX,
     HL_GAUSS_V_MIN,
-    NUM_PLAYERS,
-    OFFERS_LEFT_SLICE,
-    PENDING_DEV,
-    PHASE,
-    PLAYER_HIDDEN_SIZE,
-    PLAYER_PRIV_RAW_DIM,
-    PRIVILEGED_LEN,
-    TO_DISCARD,
-    TRADE_PHASE,
-    USED_DEV_THIS_TURN,
-    VPS,
-    MultiGraphCritic,
-    extract_player_features,
     hl_gauss_targets,
-    make_rms_norm,
 )
+from train.critic.road_graph_critic import GraphCritic
+from train.critic.road_graph_player_critic import PLAYER_HIDDEN_SIZE, MultiGraphCritic
 from train.ppo import (
     DEVICE,
     DISCOUNT_FACTOR,
@@ -98,6 +65,35 @@ from train.ppo import (
     fold_offers,
     load_actor,
     uses_offer_mask,
+)
+from train.shared.player_features import PLAYER_PRIV_RAW_DIM, extract_player_features
+from train.shared.rms_norm import make_rms_norm
+from train.shared.road_graph_encoder import GraphEncoder, _pool, pooled_dim
+from train.shared.state_action_layout import (
+    AWAITING_ROLL,
+    BANK,
+    BEFORE_ROLL_PHASE,
+    CITIES,
+    DEV_DECK_LEFT,
+    END_TURN,
+    NODE_FEATURES,
+    NUM_NODES,
+    NUM_PLAYERS,
+    NUM_ROADS,
+    OFFERS_LEFT_SLICE,
+    OFFER_GIVES,
+    OFFER_WANTS,
+    PENDING_DEV,
+    PHASE,
+    PRIVILEGED_LEN,
+    ROADS,
+    SETTLEMENTS,
+    STATE_LEN,
+    TO_DISCARD,
+    TRADE_OFFERS,
+    TRADE_PHASE,
+    USED_DEV_THIS_TURN,
+    VPS,
 )
 
 CRITIC_INPUT_LEN = STATE_LEN + PRIVILEGED_LEN
