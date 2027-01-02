@@ -40,4 +40,8 @@
 checkpoints/20261218-161303/actor_iter_1500.pt # graph/entity-trade-shared, direct offers
 checkpoints/20261218-161303/actor_iter_4000.pt # graph/entity-trade-shared, direct offers
 checkpoints/20261205-222940/actor_iter_900.pt # graph/entity-robber, best checkpoint of 222940
-20261227-223802                               # multi_graph, 2 layers, width 96, direct offers, 1500 iterations
+checkpoints/20261227-223802/actor_iter_1500.pt # multi_graph, 2 layers, width 96, direct offers, 1500 iterations
+checkpoints/20261227-223802/actor_iter_2500.pt # multi_graph, 2 layers, width 96, direct offers, 2500 iterations
+20261229-232848                               # multi_graph, 2 layers, width 96, direct offers, multi_graph critic, 1500 iterations
+checkpoints/20261231-104150/actor_iter_3000.pt # multi_graph, 2 layers, width 96, direct offers, player_hl critic, 3000 iterations
+checkpoints/20261231-104150/actor_iter_4000.pt # multi_graph, 2 layers, width 96, direct offers, player_hl critic, 4000 iterations (1v3 non-trade mix)

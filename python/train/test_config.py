@@ -74,6 +74,9 @@ def test_no_stdin_never_implies_consent(experiment, monkeypatch):
     {"mixed_play": {"history": {"weights": [1]}}},
     {"mixed_play": {"history": {"progress": [0, 0.5]}}},
     {"mixed_play": {"history": {"interval": 0}}},
+    {"mixed_play": {"history": {"frozen_seats": 0}}},
+    {"mixed_play": {"history": {"frozen_seats": 4}}},
+    {"mixed_play": {"history": {"frozen_seats": True}}},
     {"mixed_play": {"external": {"opponents": ["missing.pt"]}}},
     {"mixed_play": {"external": {}}},
     {"mixed_play": {"combined": False}},
@@ -164,21 +167,23 @@ def test_independent_pool_clocks_and_table_ownership(experiment, tmp_path):
     assert tables.begin(499, True) == [] and tables.active is None
     assert tables.begin(500, False) == [("history", tmp_path / "actor_iter_250.pt", 16)]
     hist, ext = [pool for _, pool in tables.groups]
-    assert (hist.seats == -1).all() and ext.active is None
+    assert not hist.frozen_mask.any() and ext.active is None
     tables.advance(np.ones(128, dtype=bool))
-    old = hist.seats.copy()
+    old = hist.frozen_mask.copy()
     tables.begin(1000, False)
-    assert (hist.seats == old).all() and (ext.seats == -1).all()
+    assert np.array_equal(hist.frozen_mask, old) and not ext.frozen_mask.any()
     tables.advance(np.arange(128) >= 16)
-    assert (hist.seats == old).all() and (ext.seats >= 0).all()
+    assert np.array_equal(hist.frozen_mask, old) and (ext.frozen_mask.sum(axis=1) == 1).all()
     tables.begin(1032, False)
     assert (hist.block, ext.block) == (31, 0)
     tables.begin(1033, False)
     assert (hist.block, ext.block) == (31, 1)
+    hist_seats = hist.frozen_mask.argmax(axis=1)
+    ext_seats = ext.frozen_mask.argmax(axis=1)
     players = np.zeros(128, dtype=int)
-    players[:16] = (hist.seats + 1) % 4
-    players[16:47] = (ext.seats + 1) % 4
-    players[0], players[16] = hist.seats[0], ext.seats[0]
+    players[:16] = (hist_seats + 1) % 4
+    players[16:47] = (ext_seats + 1) % 4
+    players[0], players[16] = hist_seats[0], ext_seats[0]
     _, roles = tables.route(
         torch.zeros(128, ACTOR_OUTPUT_SIZE, device=DEVICE),
         torch.ones(128, ACTOR_INPUT_SIZE, device=DEVICE),
@@ -186,3 +191,27 @@ def test_independent_pool_clocks_and_table_ownership(experiment, tmp_path):
         players,
     )
     assert roles.tolist() == [FROZEN] + [HISTORY]*15 + [FROZEN] + [EXTERNAL]*30 + [PURE]*81
+
+
+def test_mixed_pools_with_1v3_external_allocation_and_preview(experiment, tmp_path, monkeypatch, capsys):
+    PPO(batch_size=2, network="ff").save_actor("nt.pt")
+    experiment({
+        "run": {"iterations": 1, "compile": False},
+        "ppo": {"batch_size": 128},
+        "mixed_play": {
+            "history": {"after": 1500, "fraction": 0.10, "frozen_seats": 1},
+            "external": {"after": 3000, "fraction": 0.20, "frozen_seats": 3, "opponents": ["nt.pt"]},
+        },
+    })
+    args = cli.parse_args()
+    cli.resolve_network_settings(args, None)
+    cli.resolve_training_settings(args, None)
+    pools = resolve_mix(args, None)
+    assert table_counts(pools, 128) == {"history": 10, "external": 63}
+    assert pools["history"].settings().get("frozen_seats") is None
+    assert pools["external"].settings()["frozen_seats"] == 3
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    cli.main()
+    out = capsys.readouterr().out
+    assert "63 tables (1v3)" in out and "10 tables," in out

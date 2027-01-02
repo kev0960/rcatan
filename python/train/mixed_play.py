@@ -1,4 +1,5 @@
-"""One frozen opponent per mixed table, with fixed-size rollout batches."""
+"""Mixed-play opponent pools (1, 2, or 3 frozen seats per mixed table) with
+fixed-size rollout batches."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,23 @@ MIX_METRICS = (
 )
 PURE, MIXED, FROZEN, HISTORY, EXTERNAL = range(5)
 
+# All C(4, k) seat masks of length 4 for k in {1, 2, 3} frozen seats per table.
+_SEAT_MASKS = {
+    1: np.eye(4, dtype=bool),
+    2: np.array(
+        [
+            [True, True, False, False],
+            [True, False, True, False],
+            [True, False, False, True],
+            [False, True, True, False],
+            [False, True, False, True],
+            [False, False, True, True],
+        ],
+        dtype=bool,
+    ),
+    3: ~np.eye(4, dtype=bool),
+}
+
 
 @dataclass(frozen=True)
 class MixConfig:
@@ -29,6 +47,7 @@ class MixConfig:
     fraction: float = 0.30
     interval: int = 25
     opponents: tuple[str, ...] = ()
+    frozen_seats: int = 1
 
     kind: str = "combined"
     refresh_every: int = 100
@@ -38,6 +57,8 @@ class MixConfig:
 
     def settings(self) -> dict:
         out = {"after": self.after, "fraction": self.fraction, "interval": self.interval}
+        if self.frozen_seats != 1:
+            out["frozen_seats"] = self.frozen_seats
         if self.kind != "external":
             out.update(refresh_every=self.refresh_every, progress=list(self.progress))
         if self.kind != "history":
@@ -47,8 +68,10 @@ class MixConfig:
         return out
 
     def slots(self, batch_size: int) -> int:
-        # m tables with 3 learners and B-m with 4: f = 3m / (4B - m).
-        return round(4 * batch_size * self.fraction / (3 + self.fraction))
+        # m tables with (4 - s) learners and B - m with 4:
+        # f = (4 - s) * m / (4B - s * m) => m = 4B * f / ((4 - s) + s * f).
+        s = self.frozen_seats
+        return round(4 * batch_size * self.fraction / ((4 - s) + s * self.fraction))
 
 
 def _pool(kind: str, data: dict, seed: int) -> MixConfig:
@@ -57,7 +80,7 @@ def _pool(kind: str, data: dict, seed: int) -> MixConfig:
 
     if not isinstance(data, dict):
         fail("expected an object")
-    allowed = {"after", "fraction", "interval", "weights"}
+    allowed = {"after", "fraction", "interval", "weights", "frozen_seats"}
     if kind != "external":
         allowed.update(("refresh_every", "progress"))
     if kind != "history":
@@ -69,6 +92,11 @@ def _pool(kind: str, data: dict, seed: int) -> MixConfig:
         minimum = 0 if key == "after" else 1
         if key in options and (type(options[key]) is not int or options[key] < minimum):
             fail(f"{key} must be an integer >= {minimum}")
+    if "frozen_seats" in options and (
+        type(options["frozen_seats"]) is not int
+        or not 1 <= options["frozen_seats"] <= 3
+    ):
+        fail("frozen_seats must be an integer in 1..3")
     for key in ("progress", "weights", "opponents"):
         if key in options:
             if not isinstance(options[key], (list, tuple)):
@@ -101,16 +129,23 @@ def _pool(kind: str, data: dict, seed: int) -> MixConfig:
 
 
 def table_counts(pools: dict[str, MixConfig], batch_size: int) -> dict[str, int]:
-    """Allocate disjoint slots, accounting for all the frozen seats together."""
+    """Allocate disjoint slots, accounting for all frozen seats across pools."""
     total = sum(p.fraction for p in pools.values())
     if total >= 1:
         raise SystemExit("mixed_play fractions must sum to less than 1")
+    # Pool j has s_j frozen seats and l_j = 4 - s_j learner seats per table.
+    # Requiring l_j * m_j / L = f_j with L = 4B - sum(s_j * m_j) gives
+    # L = 4B / (1 + sum(s_j * f_j / l_j)) and m_j = L * f_j / l_j.
+    denom = 1.0 + sum(
+        p.frozen_seats * p.fraction / (4 - p.frozen_seats) for p in pools.values()
+    )
+    learner_seats = 4.0 * batch_size / denom
     # Use cumulative rounding so allocated slots add up to the rounded total.
     used = 0
     target = 0.0
     counts = {}
     for name, pool in pools.items():
-        target += 4 * batch_size * pool.fraction / (3 + total)
+        target += learner_seats * pool.fraction / (4 - pool.frozen_seats)
         counts[name] = round(target) - used
         used += counts[name]
     if min(counts.values()) < 1 or used >= batch_size:
@@ -125,6 +160,7 @@ def resolve_mix(args, previous: dict | None) -> dict[str, MixConfig]:
         "fraction": args.mix_fraction,
         "interval": args.mix_interval,
         "opponents": args.mix_opponent,
+        "frozen_seats": getattr(args, "mix_frozen_seats", None),
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
     if args.mixed_play is False:
@@ -139,7 +175,9 @@ def resolve_mix(args, previous: dict | None) -> dict[str, MixConfig]:
     if not sections and args.mix_sections is not None:
         raise SystemExit("mixed_play needs a history or external section")
     # Legacy flags and flat run records rotate a single pool of opponents.
-    if not sections or set(sections) <= {"fraction", "after", "interval", "opponents"}:
+    if not sections or set(sections) <= {
+        "fraction", "after", "interval", "opponents", "frozen_seats"
+    }:
         sections = {"combined": sections}
     if set(sections) == {"combined"}:
         if not isinstance(sections["combined"], dict):
@@ -205,11 +243,13 @@ def _load_frozen(path: Path):
 
 
 class MixedPlay:
-    """The first m engine slots can have one frozen seat each.
+    """The first m engine slots can have `config.frozen_seats` (1, 2, or 3)
+    frozen seats each, all playing the active opponent for that rotation block.
 
-    A seat of -1 means the current game is entirely self-play. At a rotation,
-    let all outgoing games finish, starting pure games in the meantime. This
-    keeps just one frozen forward per step and never changes policy midgame.
+    An all-False row in `frozen_mask` means the current game in that slot is
+    pure self-play. At a rotation, let all outgoing mixed games finish,
+    starting pure games in the meantime. This keeps just one frozen forward
+    per step and never changes policy midgame.
     """
 
     def __init__(
@@ -219,7 +259,8 @@ class MixedPlay:
         self.config = config
         self.directory = directory
         self.compile = compile
-        self.seats = np.full(slots or config.slots(batch_size), -1, dtype=np.int8)
+        n = slots or config.slots(batch_size)
+        self.frozen_mask = np.zeros((n, 4), dtype=bool)
         self.rng = np.random.default_rng(config.seed)
         self.block = -1
         self.active: Path | None = None
@@ -229,6 +270,10 @@ class MixedPlay:
         # Check external actors before starting a potentially long pure stage.
         self._external = {Path(p): _load_frozen(Path(p)) for p in config.opponents}
         self._external_forwards = {}
+
+    def _sample_masks(self, count: int) -> np.ndarray:
+        choices = _SEAT_MASKS[self.config.frozen_seats]
+        return choices[self.rng.integers(len(choices), size=count)]
 
     def begin(self, completed: int, fresh_engine: bool) -> Path | None:
         """Called at rollout boundaries. Return a newly scheduled opponent."""
@@ -243,10 +288,10 @@ class MixedPlay:
             self.pending = None
             return None
         self.pending = path
-        if (self.seats < 0).all():
+        if not self.frozen_mask.any():
             self._switch()
             if fresh_engine:
-                self.seats[:] = self.rng.integers(4, size=len(self.seats))
+                self.frozen_mask[:] = self._sample_masks(len(self.frozen_mask))
         return path
 
     def _prepare(self, actor):
@@ -277,12 +322,13 @@ class MixedPlay:
 
     def route(self, live_logits, states, masks, players):
         """Select raw logits before folding trades and sampling one action."""
-        n = len(self.seats)
+        n = len(self.frozen_mask)
         roles = np.zeros(len(players), dtype=np.int8)
-        frozen = self.seats == players[:n]
+        frozen = self.frozen_mask[np.arange(n), players[:n]]
+        mixed_slot = self.frozen_mask.any(axis=1)
         use_other = torch.from_numpy(frozen).to(live_logits.device, non_blocking=True)
         role = {"history": HISTORY, "external": EXTERNAL}.get(self.config.kind, MIXED)
-        roles[:n] = np.where(frozen, FROZEN, np.where(self.seats >= 0, role, PURE))
+        roles[:n] = np.where(frozen, FROZEN, np.where(mixed_slot, role, PURE))
         # Save the live output before another compiled forward can reuse storage.
         logits = live_logits.clone()
         inputs = (states[:n],)
@@ -293,15 +339,15 @@ class MixedPlay:
         return logits, roles
 
     def advance(self, ended):
-        reset = ended[: len(self.seats)]
+        reset = ended[: len(self.frozen_mask)]
         if not reset.any():
             return
         if self.pending is not None:
-            self.seats[reset] = -1
-            if (self.seats >= 0).any():
+            self.frozen_mask[reset] = False
+            if self.frozen_mask.any():
                 return
             self._switch()
-        self.seats[reset] = self.rng.integers(4, size=int(reset.sum()))
+        self.frozen_mask[reset] = self._sample_masks(int(reset.sum()))
 
 
 class MixedTables:
@@ -324,7 +370,7 @@ class MixedTables:
         for _, group in self.groups:
             path = group.begin(completed, fresh_engine)
             if path is not None:
-                scheduled.append((group.config.kind, path, len(group.seats)))
+                scheduled.append((group.config.kind, path, len(group.frozen_mask)))
         return scheduled
 
     def route(self, live_logits, states, masks, players):

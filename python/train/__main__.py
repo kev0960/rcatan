@@ -247,6 +247,10 @@ def parse_args() -> argparse.Namespace:
         "Repeat for multiple actors. Use numbered actor checkpoints.",
     )
     parser.add_argument(
+        "--mix-frozen-seats", type=int, choices=(1, 2, 3), metavar="K",
+        help="frozen opponent seats per mixed table (1=3v1, 2=2v2, 3=1v3; default 1)",
+    )
+    parser.add_argument(
         "--mini-batch-size",
         type=int,
         help="samples per optimizer step. Bigger means fewer, less noisy "
@@ -1081,7 +1085,9 @@ def main():
             ppo.vp_reward_scale = vp_reward_scale(args.vp_reward_fade, i)
             if mix:
                 for name, path, count in ppo.mixed_play.begin(i, fresh_engine=i == start_iter):
-                    tqdm.write(f"[iter {i + 1}] {name}: {path} for {count} mixed tables")
+                    fs = mix[name].frozen_seats if name in mix else 1
+                    seating = f" ({4 - fs}v{fs})" if fs > 1 else ""
+                    tqdm.write(f"[iter {i + 1}] {name}: {path} for {count} mixed tables{seating}")
             ppo.observe(args.num_steps)
             metrics = ppo.train(
                 mini_batch_size=args.mini_batch_size,

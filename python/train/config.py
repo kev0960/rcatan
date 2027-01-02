@@ -189,8 +189,10 @@ def confirm_run(args, config, directory, start, resume, train_log, counts):
     else:
         print("\nMixed games   Target share of learner decisions")
         for name, pool in config["mixed_play"].items():
+            fs = pool.get("frozen_seats", 1)
+            seating = f" ({4 - fs}v{fs})" if fs > 1 else ""
             print(f"  {name:<13}{pool['fraction']:.1%} from iteration "
-                  f"{pool['after'] + 1:,}, {counts[name]} tables, "
+                  f"{pool['after'] + 1:,}, {counts[name]} tables{seating}, "
                   f"rotate every {pool['interval']} iterations")
             if "progress" in pool:
                 print(f"               progress {pool['progress']}, "

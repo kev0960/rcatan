@@ -1,0 +1,71 @@
+{
+  "run": {
+    "iterations": 1000,
+    "compile": true,
+    "seed": 42
+  },
+  "model": {
+    "network": "multi_graph",
+    "actor_layers": 2,
+    "hidden_size": 96,
+    "critic_network": "player_hl",
+    "critic_hidden_size": 64,
+    "critic_privileged": true,
+    "direct_offers": true
+  },
+  "ppo": {
+    "batch_size": 128,
+    "num_steps": 3000,
+    "mini_batch_size": 1024,
+    "micro_batch_size": 1024,
+    "actor_passes": 2,
+    "critic_passes": 1,
+    "advantage": "gae",
+    "gae_lambda": 0.95,
+    "discount_factor": 0.996,
+    "clip_epsilon": 0.2,
+    "max_grad_norm": 2.0,
+    "entropy_coef": 0.01,
+    "trade_proposal_entropy_coef": 0.002,
+    "belief_loss_coef": 0.1,
+    "vp_reward_fade": [450, 1500]
+  },
+  "optimizer": {
+    "actor_lr": 0.0001,
+    "actor_lr_min": 0.00003,
+    "lr_decay": "linear",
+    "lr_decay_to": 1500,
+    "critic_lr_scale": 1.0,
+    "actor_weight_decay": 0.01,
+    "critic_weight_decay": 0.01
+  },
+  "validation": {
+    "validate_every": 10,
+    "validate_matches_random": 100,
+    "validate_matches_checkpoint": 200,
+    "snapshot_every": 500,
+    "baseline_checkpoint": "checkpoints/20261218-161303/actor_iter_4000.pt"
+  },
+  "mixed_play": {
+    "history": {
+      "after": 1500,
+      "fraction": 0.1,
+      "frozen_seats": 1,
+      "interval": 25,
+      "refresh_every": 100,
+      "progress": [0.5, 0.7, 0.9],
+      "weights": [15, 25, 30]
+    },
+    "external": {
+      "after": 3000,
+      "fraction": 0.2,
+      "frozen_seats": 3,
+      "interval": 25,
+      "opponents": [
+        "checkpoints/20261213-092119/actor_iter_1500.pt",
+        "checkpoints/20261212-111037/actor_iter_1500.pt",
+        "checkpoints/20261206-215919/actor_iter_1500.pt"
+      ]
+    }
+  }
+}

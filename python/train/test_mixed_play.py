@@ -41,28 +41,31 @@ def test_rotation_waits_for_games_and_reuses_frozen_weights(tmp_path, monkeypatc
     mix = MixedPlay(MixConfig(), tmp_path, 6, False)
     assert mix.begin(999, True) is None
     assert mix.begin(1000, False) == paths[0]
-    assert mix.seats.tolist() == [-1, -1]  # pure games already in flight
+    assert not mix.frozen_mask.any()  # pure games already in flight
     mix.advance(np.array([True, True, False, False, False, False]))
-    assert (mix.seats >= 0).all()
-    seat = mix.seats[1]
+    assert (mix.frozen_mask.sum(axis=1) == 1).all()
+    seat = mix.frozen_mask[1].copy()
     param = next(mix.forward.parameters())
     assert not param.requires_grad and (param == 0).all()
     assert mix.begin(1024, False) is None
     assert mix.begin(1025, False) == paths[1]
     mix.advance(np.array([True, False, False, False, False, False]))
-    assert mix.seats.tolist() == [-1, seat]
+    assert not mix.frozen_mask[0].any()
+    assert np.array_equal(mix.frozen_mask[1], seat)
     assert mix.active == paths[0]
     assert (param == 0).all()
     mix.advance(np.array([False, True, False, False, False, False]))
     assert mix.active == paths[1]
-    assert mix.seats[0] == -1 and mix.seats[1] >= 0
+    assert not mix.frozen_mask[0].any() and mix.frozen_mask[1].sum() == 1
     assert next(mix.forward.parameters()) is param
     assert (param == 1).all()
 
 
 def test_fixed_forward_shapes_and_seat_routing(tmp_path):
     mix = MixedPlay(MixConfig(), tmp_path, 8, False)
-    mix.seats[:] = [0, 2, -1]
+    mix.frozen_mask[:] = False
+    mix.frozen_mask[0, 0] = True
+    mix.frozen_mask[1, 2] = True
     live = torch.zeros(8, ACTOR_OUTPUT_SIZE)
     states = torch.randn(8, ACTOR_INPUT_SIZE)
     masks = torch.ones_like(live, dtype=torch.bool)
@@ -86,15 +89,45 @@ def test_fixed_forward_shapes_and_seat_routing(tmp_path):
         assert torch.all(live == 0)
 
 
+@pytest.mark.parametrize("frozen_seats", [1, 2, 3])
+def test_multi_frozen_seats_slot_math_and_routing(tmp_path, frozen_seats):
+    cfg = MixConfig(after=0, fraction=0.20, frozen_seats=frozen_seats)
+    m = cfg.slots(128)
+    learners = (4 - frozen_seats) * m
+    total_learners = 4 * 128 - frozen_seats * m
+    assert abs(learners / total_learners - 0.20) < 0.01
+
+    mix = MixedPlay(cfg, tmp_path, 8, False, slots=3)
+    mix.forward = lambda s: torch.ones(len(s), ACTOR_OUTPUT_SIZE)
+    mix.needs_offers = False
+    mix.active = tmp_path / "dummy.pt"
+    mix.frozen_mask[:] = mix._sample_masks(3)
+    assert (mix.frozen_mask.sum(axis=1) == frozen_seats).all()
+
+    live = torch.zeros(8, ACTOR_OUTPUT_SIZE)
+    states = torch.randn(8, ACTOR_INPUT_SIZE)
+    masks = torch.ones_like(live, dtype=torch.bool)
+    for seat in range(4):
+        players = np.full(8, seat, dtype=np.int64)
+        logits, roles = mix.route(live, states, masks, players)
+        for i in range(3):
+            expected = FROZEN if mix.frozen_mask[i, seat] else MIXED
+            assert roles[i] == expected
+            assert torch.all(logits[i] == (1 if expected == FROZEN else 0))
+        assert (roles[3:] == PURE).all()
+
+
 @pytest.mark.parametrize("advantage", ["gae", "mc"])
-def test_only_learner_decisions_reach_updates(tmp_path, advantage):
+@pytest.mark.parametrize("frozen_seats", [1, 3])
+def test_only_learner_decisions_reach_updates(tmp_path, advantage, frozen_seats):
     # Different architectures. One minibatch so KL must be zero on live rows.
     path = tmp_path / "other.pt"
     PPO(batch_size=2, network="graph", actor_layers=1).save_actor(path)
     p = PPO(batch_size=8, network="ff", actor_passes=1, advantage=advantage)
-    cfg = MixConfig(after=0, opponents=(str(path),))
+    cfg = MixConfig(after=0, fraction=0.25, opponents=(str(path),), frozen_seats=frozen_seats)
     p.mixed_play = mix = MixedPlay(cfg, tmp_path, 8, False)
     mix.begin(0, True)
+    assert (mix.frozen_mask.sum(axis=1) == frozen_seats).all()
     old = [param.detach().clone() for param in mix.forward.parameters()]
     p.observe(8)
     p.observe(8)
