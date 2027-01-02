@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.cloudflare/
 *.tsbuildinfo
 
 # Exported by `python -m train.export_onnx`: pick what to publish there.

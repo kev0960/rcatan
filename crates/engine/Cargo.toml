@@ -2,6 +2,18 @@
 name = "rcatan"
 version = "0.1.0"
 edition = "2024"
+# `let` chains need 1.88.
+rust-version = "1.88"
+description = "Unofficial Catan rules engine: batched, seeded four-player games with legal-action lists and state encoding for reinforcement learning"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kev0960/rcatan"
+readme = "README.md"
+keywords = ["catan", "board-game", "simulation", "reinforcement-learning"]
+categories = ["simulation", "games"]
+
+# docs.rs: document the optional `view` module too.
+[package.metadata.docs.rs]
+all-features = true
 
 # The library has no benchmarks, and its built-in harness rejects Criterion's
 # flags (e.g. --save-baseline) when `cargo bench` passes them to every target.

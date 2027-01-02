@@ -101,7 +101,8 @@ header h1 { margin: 0; font-size: 22px; }
   align-items: center;
   gap: 6px;
 }
-.player-header .vp { margin-left: auto; font-weight: 600; }
+.player-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-header .vp { margin-left: auto; font-weight: 600; white-space: nowrap; }
 .badge {
   background: #eef2f7;
   border: 1px solid #cfd6e0;
@@ -264,6 +265,7 @@ header h1 { margin: 0; font-size: 22px; }
   box-shadow: 0 1px 2px rgba(0,0,0,0.05);
 }
 .winner-banner.you { background: #eaf7ee; border-color: #8cc9a0; }
+.winner-next { margin-left: auto; font-size: 13px; color: #4a5568; }
 .winner-banner .trophy { font-size: 28px; }
 .winner-title { font-size: 18px; font-weight: 700; color: #222; }
 .winner-sub { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #4a5568; }

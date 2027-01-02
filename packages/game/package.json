@@ -6,7 +6,8 @@
   "description": "Game screen shared by web/ and the in-browser client. Shipped as TypeScript source; each app's Vite compiles it.",
   "exports": {
     ".": "./src/index.ts",
-    "./local": "./src/local/index.ts"
+    "./local": "./src/local/index.ts",
+    "./online": "./src/online/index.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

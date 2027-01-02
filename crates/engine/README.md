@@ -9,8 +9,7 @@ All commands run from the repository root unless they start with `cd`.
 ## Build
 
 You need a recent stable Rust toolchain ([rustup](https://rustup.rs)). The
-engine uses `slice::split_off_mut`, so 1.87 is the minimum; 1.93 is known to
-work.
+engine uses `let` chains, so 1.88 is the minimum; 1.93 is known to work.
 
 ### The library
 

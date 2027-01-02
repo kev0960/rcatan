@@ -1,4 +1,5 @@
-// The game logic without the UI: runs in a Web Worker in play/, next to the
-// WebAssembly engine and the ONNX bot.
-export { LocalSession, type EngineLike, type Policy } from "./session";
-export { decodeAction, NUM_ACTIONS } from "./actions";
+// The game logic without the UI. In play/ it runs next to the WebAssembly
+// engine: in a Web Worker with the ONNX bot, and in the online rooms.
+export { LocalSession, ranked, positionOf, type Policy, type Position } from "./session";
+export { entryFor, maskIndices, Table, type EngineLike } from "./table";
+export { decodeAction, NUM_ACTIONS, TRADE_OFFERS } from "./actions";

@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { GamePage } from "@rcatan/game";
 import { localDriver } from "./driver";
+import { ONLINE_HASH, OnlinePage, roomFromHash } from "./online/OnlinePage";
 
 /** `models/index.json`, written by `python -m train.export_onnx`. */
 interface ModelIndex {
@@ -10,7 +11,13 @@ interface ModelIndex {
 
 const INDEX_URL = new URL("models/index.json", document.baseURI).href;
 
+function onHashChange(listener: () => void): () => void {
+  window.addEventListener("hashchange", listener);
+  return () => window.removeEventListener("hashchange", listener);
+}
+
 export default function App() {
+  const room = roomFromHash(useSyncExternalStore(onHashChange, () => location.hash));
   const [index, setIndex] = useState<ModelIndex | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modelId, setModelId] = useState<string>("");
@@ -30,12 +37,27 @@ export default function App() {
   }, []);
 
   const model = index?.models.find((m) => m.id === modelId) ?? index?.models[0];
-  const driver = useMemo(
-    () =>
-      model ? localDriver(new URL(`models/${model.file}`, document.baseURI).href) : null,
-    [model],
+  const modelUrl = model && new URL(`models/${model.file}`, document.baseURI).href;
+  const driver = useMemo(() => (modelUrl ? localDriver(modelUrl) : null), [modelUrl]);
+
+  const modelSelect = index && model && index.models.length > 1 && (
+    <label className="model-select">
+      Opponent:
+      <select value={model.id} onChange={(e) => setModelId(e.target.value)}>
+        {index.models.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.label ?? m.id}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 
+  if (!index && !loadError) return null;
+  // Only the host needs a bot, so friends can join without one.
+  if (room !== undefined) {
+    return <OnlinePage code={room} modelUrl={modelUrl ?? null} modelSelect={modelSelect} />;
+  }
   if (loadError) {
     return (
       <div className="notice">
@@ -46,25 +68,17 @@ export default function App() {
       </div>
     );
   }
-  if (!index || !driver) return null;
+  if (!model || !driver) return null;
 
   return (
     <GamePage
-      key={model!.id}
+      key={model.id}
       driver={driver}
       controls={
-        index.models.length > 1 && (
-          <label className="model-select">
-            Opponent:
-            <select value={model!.id} onChange={(e) => setModelId(e.target.value)}>
-              {index.models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label ?? m.id}
-                </option>
-              ))}
-            </select>
-          </label>
-        )
+        <>
+          <button onClick={() => (location.hash = ONLINE_HASH)}>Play with friends</button>
+          {modelSelect}
+        </>
       }
     />
   );

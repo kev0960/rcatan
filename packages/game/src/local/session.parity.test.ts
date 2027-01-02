@@ -19,7 +19,8 @@ import {
   NUM_ACTIONS,
   REJECT_TRADE,
 } from "./actions";
-import { LocalSession, type EngineLike, type Policy } from "./session";
+import { LocalSession, type Policy } from "./session";
+import type { EngineLike } from "./table";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
 

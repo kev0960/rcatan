@@ -1,11 +1,12 @@
 // Runs whole games off the main thread: the engine (WebAssembly), the bot
 // (ONNX Runtime, WebAssembly backend) and the session logic shared with the
 // server's port (@rcatan/game/local). A bot round can take a moment, and
-// the page keeps animating meanwhile.
+// the page keeps animating meanwhile. For an online game, whose engine runs
+// in the room, it only picks the bots' moves.
 
 import initEngine, { Game } from "@rcatan/engine-wasm";
 import engineWasmUrl from "@rcatan/engine-wasm/engine.wasm?url";
-import { LocalSession, type Policy } from "@rcatan/game/local";
+import { LocalSession, ranked, type Policy } from "@rcatan/game/local";
 import * as ort from "onnxruntime-web/wasm";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.mjs?url";
@@ -74,6 +75,10 @@ async function handle(req: WorkerRequest): Promise<WorkerResponse> {
     current?.engine.free();
     current = { session, engine };
     return { id: req.id, view: session.view() };
+  }
+  if (req.kind === "decide") {
+    const [best] = await ranked(await policyFor(req.modelUrl), req.position);
+    return { id: req.id, action: best.index };
   }
   if (!current || current.session.gameId !== req.gameId) {
     throw new Error("game not found: start a new one");

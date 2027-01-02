@@ -33,6 +33,9 @@ export interface PlayerInfo {
     grain: number;
     wool: number;
   };
+  // Resource cards in total. Online views send it for opponents, whose
+  // `cards` are then all zero.
+  card_count?: number;
   // Dev cards by kind: the playable hand, and those bought this turn
   // (playable from the next). Only the human's own while the game runs;
   // missing from servers built before the engine exported them.
@@ -116,10 +119,17 @@ export interface HistoryEntry {
   dice?: number;
 }
 
+/** What a step did to one hand: cards gained (or lost, negative) by resource.
+ * `hidden` counts cards whose kind the viewer may not know. */
+export type CardChange = Partial<Record<string, number>>;
+
 /** A board snapshot: the state once history reached `seq_end` entries. */
 export interface Frame {
   seq_end: number;
   state: FullState;
+  // What the step leading here did to each seat's hand. Sent with online
+  // views, where opponents' hands can't be compared across frames.
+  card_changes?: CardChange[];
 }
 
 export interface GameView {

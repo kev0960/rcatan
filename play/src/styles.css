@@ -17,3 +17,64 @@ body {
 }
 .notice code { background: #f4f5f7; padding: 1px 5px; border-radius: 3px; }
 .model-select select { margin-left: 4px; }
+
+/* ---------- online: entry form and lobby ---------- */
+.online { max-width: 460px; display: flex; flex-direction: column; gap: 14px; }
+.online h2, .online p { margin: 0; }
+.online h2 { font-size: 20px; }
+.online label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #4a5568; }
+.online label.model-select { flex-direction: row; align-items: center; }
+/* 16px keeps phones from zooming in on focus. */
+.online input {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #cfd6e0;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 16px;
+  color: #222;
+}
+.room-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; }
+.online input.room-code::placeholder { color: #b4bcc8; }
+.online button, .winner-next button {
+  padding: 8px 14px;
+  border: 1px solid #24456e;
+  border-radius: 4px;
+  background: #24456e;
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.online button:disabled { opacity: 0.45; cursor: not-allowed; }
+.online-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.online-buttons button:not(:first-child), .share button {
+  background: #fff;
+  border-color: #cfd6e0;
+  color: #222;
+}
+.share { display: flex; gap: 6px; }
+.share input { flex: 1; font-size: 14px; }
+.online-hint { font-size: 13px; color: #6a7280; }
+.online-error { font-size: 13px; color: #b03030; }
+.lobby-players { list-style: none; margin: 0; padding: 0; border-top: 1px solid #eceef2; }
+.lobby-players li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 2px;
+  border-bottom: 1px solid #eceef2;
+}
+.lobby-players li.empty { color: #8a93a0; }
+.room-tag { align-self: center; font-size: 13px; color: #4a5568; }
+.stand-in {
+  margin-left: 8px;
+  padding: 4px 10px;
+  border: 1px solid #24456e;
+  border-radius: 4px;
+  background: #24456e;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}

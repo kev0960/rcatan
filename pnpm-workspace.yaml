@@ -6,6 +6,9 @@ packages:
   - packages/*
 
 # Install scripts we don't run. protobufjs (via onnxruntime-web) only prints
-# a postinstall notice; the browser bundle doesn't need it.
+# a postinstall notice; the browser bundle doesn't need it. esbuild and workerd
+# (the Cloudflare tools) get their binaries from optional dependencies.
 allowBuilds:
+  esbuild: false
   protobufjs: false
+  workerd: false

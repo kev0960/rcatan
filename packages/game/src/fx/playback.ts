@@ -6,6 +6,10 @@
 // where that step's history entries end. For every step we pick an
 // animation from its entries (dice roll, build, robber, card movements),
 // show the frame, and wait a beat before the next one.
+//
+// Online, steps arrive one by one as they are played, often before the last
+// one has been shown. The view's `frames` then reach back past the steps
+// already shown, and the new ones join the end of the running replay.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TILE_TO_NODE } from "../board/layout";
@@ -61,6 +65,30 @@ function shownOf(view: GameView): Shown {
   return { state: view.state, historyLen: view.history?.length ?? 0 };
 }
 
+/** Cards of `kind` (a resource, or "hidden") a step gave a seat. */
+function gained(prev: Frame, next: Frame, seat: number, kind: string): number {
+  if (next.card_changes) return next.card_changes[seat][kind] ?? 0;
+  if (kind === "hidden") return 0;
+  const r = kind as (typeof RESOURCES)[number];
+  return next.state.players[seat].cards[r] - prev.state.players[seat].cards[r];
+}
+
+interface Step {
+  prev: Frame;
+  next: Frame;
+  entries: HistoryEntry[];
+}
+
+/** A replay in progress: the steps still to show. */
+interface Run {
+  cancelled: boolean;
+  steps: Step[];
+  /** The view to rest on once they have been shown. */
+  view: GameView;
+  /** Whether anyone but the human moved. */
+  othersMoved: boolean;
+}
+
 let nextKey = 1;
 const key = () => nextKey++;
 
@@ -75,7 +103,9 @@ export function usePlayback(view: GameView | null) {
     return s === 2 || s === 4 ? s : 1;
   });
   const speedRef = useRef(speed);
-  const runRef = useRef<{ cancelled: boolean } | null>(null);
+  const runRef = useRef<Run | null>(null);
+  // How far into which game the replay has got, queued steps included.
+  const seenRef = useRef<{ game: string; seq: number } | null>(null);
 
   const setSpeed = useCallback((s: Speed) => {
     speedRef.current = s;
@@ -85,13 +115,35 @@ export function usePlayback(view: GameView | null) {
 
   useEffect(() => {
     if (!view) return;
-    const run = { cancelled: false };
-    runRef.current = run;
-    const frames = view.frames;
+    const frames = view.frames ?? [];
     const history = view.history ?? [];
-    if (!frames || frames.length < 2) {
-      setShown(shownOf(view));
-      setPlaying(false);
+    const human = view.human_seat;
+
+    const seen = seenRef.current;
+    const at =
+      seen?.game === view.game_id ? frames.findIndex((f) => f.seq_end === seen.seq) : -1;
+    seenRef.current = { game: view.game_id, seq: history.length };
+    const first = Math.max(at, 0);
+    const steps = frames.slice(first + 1).map((next, i): Step => {
+      const prev = frames[first + i];
+      return { prev, next, entries: history.slice(prev.seq_end, next.seq_end) };
+    });
+    const othersMoved = steps.some((s) => s.entries.some((e) => e.seat !== human));
+
+    const running = runRef.current;
+    if (running && !running.cancelled) {
+      if (at >= 0) {
+        running.steps.push(...steps);
+        running.view = view;
+        running.othersMoved ||= othersMoved;
+        return;
+      }
+      running.cancelled = true;
+    }
+    const run: Run = { cancelled: false, steps, view, othersMoved };
+    runRef.current = run;
+    if (steps.length === 0) {
+      finish(run);
       return;
     }
 
@@ -99,14 +151,13 @@ export function usePlayback(view: GameView | null) {
       new Promise<void>((resolve) =>
         setTimeout(resolve, ms / speedRef.current),
       );
-    const human = view.human_seat;
     const dur = (ms: number) => ms / speedRef.current;
     const name = (seat: number) => (seat === human ? "You" : `P${seat}`);
 
     const showToast = (seat: number, text: string) =>
       setToast({ key: key(), seat, text });
 
-    async function playStep(prev: Frame, next: Frame, entries: HistoryEntry[]) {
+    async function playStep({ prev, next, entries }: Step) {
       const roll = entries.find((e) => e.dice !== undefined);
       const main = entries.find((e) => e.dice === undefined);
       const kind = main?.action.kind;
@@ -127,7 +178,7 @@ export function usePlayback(view: GameView | null) {
           show({ newRoad: main!.action.road_id, seat });
           shownYet = true;
           sfx.road();
-          flyCosts(prev.state, next.state, seat);
+          flyCosts(prev, next, seat);
           await wait(mine ? 450 : 650);
           break;
         }
@@ -137,9 +188,9 @@ export function usePlayback(view: GameView | null) {
           shownYet = true;
           if (kind === "build_city") sfx.city();
           else sfx.settlement();
-          flyCosts(prev.state, next.state, seat);
+          flyCosts(prev, next, seat);
           // The second setup settlement pays out its neighbouring tiles.
-          flyTransfers(prev.state, next.state, human, 250);
+          flyTransfers(prev, next, human, 250);
           await wait(mine ? 500 : 750);
           break;
         }
@@ -161,7 +212,7 @@ export function usePlayback(view: GameView | null) {
           sfx.card();
           if (!mine && kind === "maritime_trade") showToast(seat, `${name(seat)}: ${main!.action.label}`);
           if (kind === "monopoly_select") showToast(seat, `${name(seat)}: ${main!.action.label}`);
-          flyTransfers(prev.state, next.state, human);
+          flyTransfers(prev, next, human);
           await wait(kind === "discard_resource" ? 300 : mine ? 400 : 650);
           break;
         }
@@ -170,7 +221,7 @@ export function usePlayback(view: GameView | null) {
           shownYet = true;
           sfx.card();
           if (!mine) showToast(seat, `${name(seat)} bought a development card`);
-          flyCosts(prev.state, next.state, seat);
+          flyCosts(prev, next, seat);
           const from = bankPoint("dev");
           const to = seatPoint(seat);
           if (from && to) {
@@ -194,7 +245,7 @@ export function usePlayback(view: GameView | null) {
             if (from && to) {
               flyCard(from, to, { kind: "dev", duration: dur(550), arriveBank: "dev" });
             }
-            flyTransfers(prev.state, next.state, human);
+            flyTransfers(prev, next, human);
             await wait(800);
           }
           break;
@@ -216,7 +267,7 @@ export function usePlayback(view: GameView | null) {
         sfx.diceLand();
         showNext(roll.seat);
         shownYet = true;
-        setBoardFx({ key: key(), producing: flyProduction(prev.state, next.state, roll.dice!) });
+        setBoardFx({ key: key(), producing: flyProduction(prev, next, roll.dice!) });
         await wait(roll.dice === 7 ? 700 : 900);
         if (run.cancelled) return;
       }
@@ -226,14 +277,14 @@ export function usePlayback(view: GameView | null) {
     }
 
     // Resources a player paid go back to the bank.
-    function flyCosts(prev: FullState, next: FullState, seat: number) {
+    function flyCosts(prev: Frame, next: Frame, seat: number) {
       const from = seatPoint(seat);
       if (!from) return;
       let i = 0;
       for (const r of RESOURCES) {
         const to = bankPoint(r);
         if (!to) continue;
-        const lost = prev.players[seat].cards[r] - next.players[seat].cards[r];
+        const lost = -gained(prev, next, seat, r);
         for (let k = 0; k < lost; k++) {
           flyCard(from, to, {
             kind: r,
@@ -250,18 +301,18 @@ export function usePlayback(view: GameView | null) {
     // discard, year of plenty, setup payouts). Cards moving between two
     // bots show only their back.
     function flyTransfers(
-      prev: FullState,
-      next: FullState,
+      prev: Frame,
+      next: Frame,
       humanSeat: number,
       startDelay = 0,
     ) {
       let i = 0;
-      for (const r of RESOURCES) {
+      for (const r of [...RESOURCES, "hidden"]) {
         const bank = bankPoint(r);
         const losers: number[] = [];
         const gainers: number[] = [];
-        next.players.forEach((p, seat) => {
-          const d = p.cards[r] - prev.players[seat].cards[r];
+        next.state.players.forEach((_, seat) => {
+          const d = gained(prev, next, seat, r);
           for (let k = 0; k < Math.abs(d); k++) (d < 0 ? losers : gainers).push(seat);
         });
         while (losers.length || gainers.length) {
@@ -289,20 +340,20 @@ export function usePlayback(view: GameView | null) {
     // After a roll, the bank pays each owner of a building on a producing
     // tile. Returns those tiles, to highlight. Payouts are capped by what
     // each hand actually gained: the bank skips a resource it can't cover.
-    function flyProduction(prev: FullState, next: FullState, total: number): number[] {
+    function flyProduction(prev: Frame, next: Frame, total: number): number[] {
       if (total === 7) return [];
       const owners = new Map<number, { player: number; n: number }>();
-      for (const s of next.structures) {
+      for (const s of next.state.structures) {
         owners.set(s.node_id, { player: s.player, n: s.building === "city" ? 2 : 1 });
       }
-      const left = next.players.map((p, seat) => {
-        const gained: Record<string, number> = {};
-        for (const r of RESOURCES) gained[r] = p.cards[r] - prev.players[seat].cards[r];
-        return gained;
+      const left = next.state.players.map((_, seat) => {
+        const cards: Record<string, number> = {};
+        for (const r of RESOURCES) cards[r] = gained(prev, next, seat, r);
+        return cards;
       });
       const producing: number[] = [];
       let i = 0;
-      next.tiles.forEach((tile, t) => {
+      next.state.tiles.forEach((tile, t) => {
         if (tile.dice !== total || tile.has_robber || tile.resource === "desert") return;
         producing.push(t);
         const from = bankPoint(tile.resource);
@@ -312,7 +363,7 @@ export function usePlayback(view: GameView | null) {
           if (!o) continue;
           const to = seatPoint(o.player);
           if (!to) continue;
-          const n = Math.min(o.n, left[o.player][tile.resource]);
+          const n = Math.max(0, Math.min(o.n, left[o.player][tile.resource]));
           left[o.player][tile.resource] -= n;
           for (let k = 0; k < n; k++) {
             flyCard(from, to, {
@@ -341,47 +392,48 @@ export function usePlayback(view: GameView | null) {
       }
     }
 
-    setShown({ state: frames[0].state, historyLen: frames[0].seq_end });
+    setShown({ state: frames[first].state, historyLen: frames[first].seq_end });
     setPlaying(true);
     void (async () => {
-      for (let i = 1; i < frames.length; i++) {
+      for (let step = run.steps.shift(); step; step = run.steps.shift()) {
+        // Nobody is watching, and the browser slows timers down: don't fall
+        // behind an online game (the ones with `card_changes`), which goes on
+        // without us. Alone, the replay waits for the player to come back.
+        if (document.hidden && step.next.card_changes && run.steps.length > 0) continue;
+        await playStep(step);
         if (run.cancelled) return;
-        const entries = history.slice(frames[i - 1].seq_end, frames[i].seq_end);
-        await playStep(frames[i - 1], frames[i], entries);
       }
-      if (run.cancelled) return;
-      finish(view, run);
-      const botMoved = history
-        .slice(frames[0].seq_end)
-        .some((e) => e.seat !== human);
-      if (view.is_human_turn && botMoved) {
+      finish(run);
+      if (run.view.is_human_turn && run.othersMoved) {
         showToast(human, "Your turn");
-      } else if (view.finished) {
+      } else if (run.view.finished) {
         sfx.fanfare();
       }
     })();
-
-    return () => {
-      run.cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
 
-  function finish(v: GameView, run: { cancelled: boolean }) {
+  useEffect(
+    () => () => {
+      if (runRef.current) runRef.current.cancelled = true;
+      seenRef.current = null;
+    },
+    [],
+  );
+
+  function finish(run: Run) {
     run.cancelled = true;
-    setShown(shownOf(v));
+    setShown(shownOf(run.view));
     setDice(null);
     setPlaying(false);
   }
 
   const skip = useCallback(() => {
-    if (view && runRef.current) {
-      finish(view, runRef.current);
+    if (runRef.current) {
+      finish(runRef.current);
       setBoardFx({ key: key() });
       setToast(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view]);
+  }, []);
 
   return { shown, playing, boardFx, dice, toast, speed, setSpeed, skip };
 }
